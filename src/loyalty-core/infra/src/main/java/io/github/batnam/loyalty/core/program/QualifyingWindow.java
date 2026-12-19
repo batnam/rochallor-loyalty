@@ -2,9 +2,11 @@ package io.github.batnam.loyalty.core.program;
 
 import io.github.batnam.loyalty.core.domain.tier.QualifyingWindows;
 import io.github.batnam.loyalty.core.ledger.LedgerRepository;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.time.Instant;
+import java.time.ZoneId;
 import java.util.Optional;
 
 /**
@@ -19,13 +21,17 @@ public class QualifyingWindow {
 
     private final LedgerRepository ledger;
 
-    public QualifyingWindow(LedgerRepository ledger) {
+    private final ZoneId zone;
+
+    public QualifyingWindow(LedgerRepository ledger,
+            @Value("${bank.zone:UTC}") String zone) {
+        this.zone = ZoneId.of(zone);
         this.ledger = ledger;
     }
 
     /** Window lower bound at {@code now} for the metric — empty for {@code LIFETIME}. */
     public Optional<Instant> windowStart(String qualifyingMetric, Instant now) {
-        return QualifyingWindows.windowStart(qualifyingMetric, now);
+        return QualifyingWindows.windowStart(qualifyingMetric, now, zone);
     }
 
     /**

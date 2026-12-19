@@ -17,6 +17,14 @@ import javax.sql.DataSource;
 @Configuration
 public class SchedulingConfig {
 
+    @Bean(defaultCandidate = false)
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty("bank.workflow.key")
+    public org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler workflowScheduler() {
+        var scheduler = new org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler();
+        scheduler.setThreadNamePrefix("workflow-");
+        return scheduler;
+    }
+
     @Bean
     public LockProvider lockProvider(DataSource dataSource) {
         return new JdbcTemplateLockProvider(

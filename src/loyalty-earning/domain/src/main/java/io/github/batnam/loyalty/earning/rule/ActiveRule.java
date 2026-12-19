@@ -1,6 +1,7 @@
 package io.github.batnam.loyalty.earning.rule;
 
 import io.github.batnam.loyalty.earning.dsl.RuleDsl;
+import io.github.batnam.loyalty.earning.policy.Policy;
 
 /**
  * An ACTIVE Earning Rule resolved for the hot path, with its {@code dsl_json} already parsed into the
@@ -11,5 +12,8 @@ import io.github.batnam.loyalty.earning.dsl.RuleDsl;
  *               and the per-rule cap counter key.
  * @param dsl    the parsed rule grammar to feed {@code DslInterpreter}.
  */
-public record ActiveRule(long ruleId, RuleDsl dsl) {
+public record ActiveRule(long ruleId, int version, RuleDsl dsl, Policy policy, Long epoch) {
+    public ActiveRule(long ruleId, int version, RuleDsl dsl) {
+        this(ruleId, version, dsl, null, null);
+    }
 }

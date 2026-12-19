@@ -4,16 +4,20 @@
 |---|---|
 | Version | 0.1 — Initial Draft |
 | Status | DRAFT |
-| Last updated | 2026-05-26 |
+| Last updated | 2026-12-19 |
 | Author | Nam Vu |
-| Companion doc | [`docs/Digital-Loyalty-Arch.md`](../enterprise-architect.md) §11.3 |
+| Companion doc | [`docs/enterprise-architect.md`](../enterprise-architect.md) §11.3 |
 | Preceding view | [`level-2-containers.md`](level-2-containers.md) |
 | Sibling views | [`level-3-loyalty-core.md`](level-3-loyalty-core.md) |
-| Glossary | [`CONTEXT.md`](../../CONTEXT.md) |
+| Glossary | [`CONTEXT.md`](../domain-context.md) |
 
 ---
 
 ## 1. Purpose & Scope
+
+> **[Policy controls](../dsl/business-policies.md).** PolicyPreview evaluates isolated samples and history. RuleEngine keeps decisions per target and never replaces a posted grant. Only the final acknowledgement publishes the aggregate result.
+
+> **Implemented lab behavior.** The bank profile uses the transaction timestamp (`occurredAt`) to find eligible memberships. By default yesterday’s purchase cannot earn on a program joined today. A preapproved v2 exception may open a limited enrollment window. V1 selects active rules whose validity covers the event. V2 selects the published revision at event time. Freeze the original target set, rule definitions and source caps. Prepare and acknowledge each program independently so that retries cannot consume a second cap or pick up a new program. The compatibility profile retains the default program path. See the [deployment profiles](../deployments/README.md) and [API catalogue](../supporting-artifacts/api-catalogue.md).
 
 This document is the **C4 Level 3 — Component** view for the `loyalty-earning` service. Its single job is to answer:
 
@@ -30,7 +34,7 @@ It zooms inside the single `loyalty-earning` rectangle drawn at [L2 §3.1](level
 
 **Out of scope (deliberately):**
 
-- The JSON DSL grammar / authoring UX. See the planned BEP wireframes ([§11.4](../enterprise-architect.md#114-supporting-artifacts-to-build)).
+- The JSON DSL grammar / authoring UX. See the planned BEP wireframes ([§11.4](../enterprise-architect.md#104-supporting-artifacts-to-build)).
 - Schema translation from producer schemas (Payment Hub, Core Banking Adapter) into the canonical `EarnEvent`. That lives in [`loyalty-integration-bridge`](level-3-loyalty-integration-bridge.md).
 - Ledger write internals — `loyalty-earning` calls `loyalty-core`'s Ledger API; everything past that boundary is L3 of `loyalty-core`.
 - Detailed DDL — column types, indexes, partitioning strategy.
@@ -156,7 +160,7 @@ audit    --> t_audit
 relay    --> t_outbox
 
 ' Outbound
-ledger --> core    : POST /ledger/earn
+ledger --> core    : POST /ledger/earn-events
 relay  --> msk     : loyalty.earning.PointsEarned
 
 @enduml
@@ -164,7 +168,7 @@ relay  --> msk     : loyalty.earning.PointsEarned
 
 ### 3.2 Event-Driven Earn Path
 
-The hot path. Triggered every time the Bridge publishes a translated `EarnEvent`. Every step is deterministic, idempotent, and bounded in time — the only blocking I/O is the JDBC round-trip to `loyalty-earning RDS` and the REST hop to `loyalty-core`. No external API calls in the loop.
+The consumer records a source event, prepares each target in a local transaction and sends the available grants to Core outside that transaction. Core records the result before Earning acknowledges delivery.
 
 <p align="center">
   <img src="../images/level-3-loyalty-earning-event-path.svg" alt="">
@@ -172,107 +176,60 @@ The hot path. Triggered every time the Bridge publishes a translated `EarnEvent`
 
 ```plantuml
 @startuml level-3-loyalty-earning-event-path
-title C4 Level 3 — loyalty-earning — EarnEvent → Earned Ledger Entry
-
+hide footbox
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 13
+skinparam titleFontSize 19
+skinparam titleFontColor #102F47
 skinparam sequence {
-  ArrowColor       #073661
-  LifeLineBorderColor #073661
-  ParticipantBorderColor #073661
-  ParticipantBackgroundColor #e8f0fe
-  ParticipantFontColor #073661
+  ArrowColor #156A78
+  LifeLineBorderColor #92A8B0
+  ParticipantBackgroundColor #EDF7F6
+  ParticipantBorderColor #337B7B
+  ParticipantFontColor #15394C
+  ParticipantFontStyle bold
+  GroupHeaderFontColor #173450
+  GroupBackgroundColor #F3F6FA
 }
-
-queue     "MSK\nloyalty.earn.translated.v1" as msk_in
-participant "Earn Event Consumer" as consumer
-participant "Rule Engine"         as engine
-database  "earning_rule\nearn_source\nidempotency_key" as rules_db
-participant "DSL Interpreter"     as dsl
-participant "Cap Counter"         as caps
-database  "cap_counter"           as cap_db
-participant "Ledger Client"       as ledger_cli
-participant "loyalty-core\nLedger API" as core
-participant "Outbox Relay"        as relay
-queue     "MSK\nloyalty.earning.PointsEarned" as msk_out
-
-msk_in -> consumer : EarnEvent (customer-scoped)\n{eventId, customerId,\n source, payload}
-activate consumer
-consumer -> consumer : resolve customerId → Member(s);\nbroadcast to each enrolled Program\n(v1 single Program, 1:1)
-note right
-  The Bridge emits customer-scoped
-  events (no memberId/programId). Resolution
-  and per-Program fan-out happen HERE. The
-  evaluation below runs per resolved
-  (memberId, programId).
-end note
-consumer -> engine : evaluate(event, memberId, programId)
-activate engine
-
-== Idempotency gate ==
-engine -> rules_db : SELECT 1 FROM idempotency_key\nWHERE event_id = :eventId
-note right
-  Replay protection — short-circuit
-  if already processed. Same effect
-  as the (sourceRef, entryType)
-  uniqueness on the Ledger side,
-  but cheaper because it stops
-  before any rule work.
-end note
-
-== Rule resolution ==
-engine -> rules_db : SELECT … FROM earning_rule\nJOIN earn_source\nWHERE active AND earnSourceCode=:src\n  AND :now BETWEEN starts_at AND ends_at
-note right
-  Multi-rule conflict resolution
-  is **sum** — every matching rule
-  fires and contributes its own
-  Ledger entry. (CONTEXT.md "Conflict")
-end note
-
-loop for each matching rule
-    engine -> dsl : eval(rule.dsl, event, memberContext)
-    activate dsl
-    dsl --> engine : {points, qualifying, redeemable}
-    deactivate dsl
-
-    engine -> caps : tryDecrement(\n  scope=(programId, ruleId, memberId, day),\n  amount=points)
-    activate caps
-    caps -> cap_db : UPDATE cap_counter\nSET remaining = remaining − :n\nWHERE remaining ≥ :n
-    note right
-      If UPDATE affects 0 rows
-      → cap exhausted, fire is dropped
-      (or partial fire, per rule config).
-    end note
-    caps --> engine : {applied, dropped}
-    deactivate caps
-
-    alt applied > 0
-        engine -> ledger_cli : appendEarned(\n  memberId, programId,\n  qualifying_delta, redeemable_delta,\n  sourceRef = eventId + ruleId,\n  reason = ruleCode)
-        activate ledger_cli
-        ledger_cli -> core : POST /ledger/earn\n(idempotency-key header)
-        core --> ledger_cli : ledgerEntryId
-        deactivate ledger_cli
-
-        engine -> relay : enqueueEvent(PointsEarned,\n payload = {memberId, points, ruleId, ledgerEntryId})
-    end
+title Accrual by program at transaction time
+participant Bridge
+participant Earning
+database "Earning DB" as db
+participant Core
+queue Kafka
+Bridge -> Kafka : Canonical event and original time
+Kafka -> Earning : Deliver event
+Earning -> db : Record and compare source ID and payload
+alt No saved snapshot
+  Earning -> Core : Resolve memberships at occurredAt
+  Core --> Earning : Eligible targets and tier multipliers
+  Earning -> db : Freeze targets, rules and source caps
+else Snapshot exists
+  Earning -> db : Read original target set
 end
-
-engine -> rules_db : INSERT idempotency_key(event_id, processed_at)
-deactivate engine
-
-consumer -> msk_in : commit offset
-deactivate consumer
-
-== Outbox drains independently ==
-relay -> msk_out : loyalty.earning.PointsEarned
-
+alt No eligible program
+  Earning -> Core : Record no-target receipt
+else Eligible programs
+  loop Each incomplete program
+    Earning -> db : Commit cap use and pending grant set
+    Earning -> Core : POST /ledger/earn-events
+    Core -> Core : Post grants, persist receipt and check refunds
+    Core --> Earning : Entry IDs or empty receipt
+    Earning -> db : Acknowledge and stage event for posted grants
+  end
+end
+Earning -> Kafka : Publish outbox and await broker acknowledgment
 @enduml
 ```
 
 **Why these design choices:**
 
-- **Idempotency check first**, before any rule work, because Kafka delivers at-least-once. Replays must be silent and cheap.
-- **Cap Counter uses a single conditional UPDATE** (`SET … WHERE remaining ≥ :n`) so the cap decision *is* atomic with no SELECT-then-UPDATE race. The "0 rows affected" return value tells us the cap was exhausted.
-- **Multi-rule sum** ([`CONTEXT.md`](../../CONTEXT.md) "Conflict") — each rule writes its own Ledger entry with `sourceRef = eventId + ruleId`. This makes every fire individually auditable and individually reversible (e.g. on `PaymentReversed`, the Bridge can target the exact set of entries that came from the original eventId).
-- **Ledger Client is a thin REST wrapper**, not a domain component. Its sole responsibility is calling `loyalty-core`'s `POST /ledger/earn` with the right idempotency-key header — the entire Ledger semantics belong to `loyalty-core`.
+- **Replay.** Compare the source and original facts, then resume only incomplete program deliveries.
+- **Caps.** V1 per-member rule windows require the full award to fit. V2 can share a limit by priority or proportion. The source cap can reduce it. Save the final amount and cap usage with the pending request.
+- **Multiple matches.** V1 sums grants. V2 combines benefits according to group mode and keeps a ledger entry per posted benefit. Each posted target has a stable publication ID and carries the original `sourceEventId`.
+- **Ledger delivery.** Submit each target via `POST /ledger/earn-events` and keep zero-grant receipts. Independent groups may deliver in stages. A purchase with no eligible memberships gets a distinct no-target receipt.
 
 ### 3.3 Authoring & Dry-Run Paths
 
@@ -297,7 +254,7 @@ participant "Audit Log Writer"     as audit
 
 == CRUD ==
 pm -> abff : Author rule JSON in BEP\nfor earnSource=CARD_SPEND
-abff -> api : POST /rules\n{ruleDsl, programId, earnSourceId}
+abff -> api : POST /programs/{id}/rules\n{ruleDsl, programId, earnSourceId}
 api  -> registry : validateSchema(ruleDsl)
 registry -> dsl  : validateGrammar(ruleDsl)
 dsl  --> registry : OK | List<SyntaxError>
@@ -321,17 +278,27 @@ engine --> api : DryRunReport\n{n_events, n_matched,\n total_points_would_be_awa
 api  --> abff : DryRunReport
 abff --> pm   : Render dry-run preview
 
-== Activate ==
-pm   -> abff : Click "Activate"
-abff -> api  : PATCH /rules/{id}\n{status=ACTIVE}
-api  -> rules_db : UPDATE earning_rule\nSET status=ACTIVE
-api  -> audit : log(action=RuleActivated)
+== Draft activation ==
+participant "Core approvals" as approvals
+abff -> approvals : Request activation of draft
+approvals -> api : Read draft program and revision
+approvals --> abff : Pending request for independent checker
+abff -> approvals : Confirm with checker and bank evidence
+approvals -> approvals : Validate decision and persist APPLYING
+approvals -> api : GET /rules/{ruleId} and check activation receipt
+opt No receipt, expected version unchanged
+  approvals -> api : PATCH /rules/{ruleId} with approved reference, request ID and version
+  api -> rules_db : Persist ACTIVE and activation request ID
+  api -> audit : Record activation
+  api --> approvals : Activated revision
+end
+approvals --> abff : APPLIED or REVIEW
 @enduml
 ```
 
 **Notes on authoring:**
 
-- **DRAFT → ACTIVE transition is auditable** — every status change writes an `earning_audit_log` entry with the operator's `keycloak_id`, the before/after JSON, and timestamp. ≥ 7-year retention per [§7.4](../enterprise-architect.md#74-fraud--audit).
+- **DRAFT → ACTIVE transition is auditable** — every status change writes an `earning_audit_log` entry with the operator's `keycloak_id`, the before/after JSON, and timestamp. ≥ 7-year retention per [§7.4](../enterprise-architect.md#74-fraud-audit).
 - **Dry-run is read-only and side-effect-free** — it reuses the same DSL Interpreter as the hot path, so what the operator sees in the preview is exactly what will happen on the next live fire. No cap counters are decremented; no Ledger entries are written.
 - **Dry-run event source is the EarnEvent replay log**, not raw producer events. This means dry-run respects whatever translation rules the Bridge applied (e.g. PAN-stripped, currency-normalised) — same input the live engine would see.
 
@@ -353,7 +320,7 @@ api  -> audit : log(action=RuleActivated)
 
 **Notes:**
 
-- **Only Rule Engine writes `idempotency_key`** — it is the gate for the entire pipeline. Other components do not need to know about idempotency; they trust the Engine to short-circuit replays.
+- **Recovery.** A scheduled worker retries pending deliveries after consumer interruption. Acknowledging the receipt and staging any earned event share an Earning transaction.
 - **DSL Interpreter is a pure function** — it takes `(rule, event, memberContext)` and returns `{points, qualifying, redeemable}`. No I/O, no side effects. This is what makes dry-run cheap and what lets us unit-test the rule semantics in isolation.
 - **No `Rule Aggregate` per se** — Rules are configuration data, not domain entities with their own lifecycle behaviour. They live in `earning_rule` with a simple `status` column and a `dsl_json` blob. The Engine and Interpreter together provide the behaviour.
 
@@ -366,7 +333,8 @@ api  -> audit : log(action=RuleActivated)
 | **`earn_source`** | Catalogue of accepted Earn Source codes (e.g. `CARD_SPEND`, `BALANCE_THRESHOLD`). | Tied to upstream producer topics; new Earn Source = new translation in the Bridge. |
 | **`earning_rule`** | Per-Program Rules in the JSON DSL. Columns: `dsl_json`, `status`, `earn_source_id`, `program_id`, validity window. | DRAFT → ACTIVE → ARCHIVED. Never deleted (audit). |
 | **`cap_counter`** | Per-`(programId, ruleId, memberId, window)` counters for daily / per-Member / per-Source caps. | Window-keyed; nightly job purges expired counters. |
-| **`idempotency_key`** | One row per processed `eventId`. | Cheap short-circuit before any rule work. TTL-purged after 90 days (Kafka retention + grace). |
+| **`idempotency_key`** | Original compatibility keys and per-program pending or acknowledged deliveries. | Reuse the prepared payload on retry. |
+| **`earn_event_log`** | Original event and frozen evaluation inputs. | Never expand the target set on replay. |
 | **`earning_audit_log`** | Per-service audit trail for every BEP-originated Rule write. | `{actor_keycloak_id, action, entity_type, entity_id, before_json, after_json, occurred_at, prev_hash, row_hash}`. ≥ 7-year retention. **Tamper-evident**: hash-chained + DB-immutable, nightly-sealed to S3 Object Lock WORM. |
 | **`outbox`** | Transactional-outbox staging for `loyalty.earning.PointsEarned`. | Drained by Outbox Relay; rows TTL-purged after `SENT + 7d`. |
 
@@ -387,10 +355,10 @@ api  -> audit : log(action=RuleActivated)
 ## 7. Invariants & Cross-References
 
 - **DSL is constrained, not Turing-complete** — the DSL Interpreter has a small, audited surface; the alternative (full rules engine) was rejected because the trade-off between flexibility and safety/perf is wrong for a financial event path.
-- **Conflict resolution = sum** — [`CONTEXT.md`](../../CONTEXT.md) "Conflict". Each matching Rule fires independently and writes its own Ledger entry with a distinct `sourceRef`. This is why a single EarnEvent can produce multiple Ledger entries.
-- **Idempotency before work** — Rule Engine short-circuits replays via `idempotency_key` before touching the Rule cache or DSL. The Ledger's own `(sourceRef, entryType)` uniqueness is the second line of defence.
-- **No direct Ledger writes** — `loyalty-earning` is a *client* of `loyalty-core`'s Ledger API. It never touches `point_ledger` directly. ([P5](../enterprise-architect.md#3-architectural-principles).)
-- **Caps are enforced as conditional UPDATEs**, not as SELECT-then-UPDATE. This eliminates a class of race conditions under high concurrency.
+- **Conflict resolution.** Add independent rule grants under rule and source limits.
+- **Idempotency.** Validate payload equality on replay. A partially processed source can finish the remaining programs.
+- **Ledger authority.** Core alone commits the ledger, receipt and associated projections.
+- **Durability.** Cap consumption and delivery preparation commit together. A replay reads the pending request.
 
 Next L3 view: [`level-3-loyalty-redemption.md`](level-3-loyalty-redemption.md) — Reward Catalogue, Eligibility Engine, Redemption Orchestrator (saga), Fulfillment Adapter framework.
 

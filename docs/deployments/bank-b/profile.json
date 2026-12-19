@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "bankId": "bank-b",
+  "environment": "lab",
+  "zone": "America/New_York",
+  "identity": {
+    "source": "RETAIL",
+    "format": "UUID"
+  },
+  "currencies": {
+    "USD": 2
+  },
+  "programs": [
+    {
+      "id": 1,
+      "code": "RDB_REWARDS",
+      "currency": "USD",
+      "effectiveFrom": "2026-01-01"
+    }
+  ],
+  "channels": [
+    "rest",
+    "webhook"
+  ],
+  "payout": {
+    "enabled": false,
+    "mode": "callback",
+    "lookup": false,
+    "timeoutSeconds": 5
+  },
+  "security": {
+    "auth": "oauth2",
+    "approval": "bpm",
+    "roles": "roles"
+  },
+  "secrets": {
+    "selectionKey": "env:BANK_B_SELECTION_KEY",
+    "voucherKey": "env:BANK_B_VOUCHER_KEY"
+  },
+  "operations": {
+    "maxChecks": 10,
+    "delaySeconds": 30,
+    "pollSeconds": 5,
+    "owner": "payments-ops"
+  }
+}

@@ -1,5 +1,6 @@
 package io.github.batnam.loyalty.earning.dsl;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 /**
@@ -8,7 +9,7 @@ import java.util.List;
  * a constrained, non-Turing-complete DSL (L3 §7).
  *
  * <p>Matching rules: a non-{@link Wildcard} condition on an <b>absent</b> field never matches.
- * Comparisons coerce both sides to {@code double} when both are numeric; equality/membership compare
+ * Comparisons coerce both sides to decimal values when both are numeric; equality/membership compare
  * numerically when both numeric, else by string value.
  */
 public sealed interface Condition {
@@ -40,25 +41,25 @@ public sealed interface Condition {
         }
     }
 
-    record Gt(double bound) implements Condition {
-        @Override public boolean test(Object v) { return isNumber(v) && toDouble(v) > bound; }
+    record Gt(BigDecimal bound) implements Condition {
+        @Override public boolean test(Object v) { return isNumber(v) && decimal(v).compareTo(bound) > 0; }
     }
 
-    record Gte(double bound) implements Condition {
-        @Override public boolean test(Object v) { return isNumber(v) && toDouble(v) >= bound; }
+    record Gte(BigDecimal bound) implements Condition {
+        @Override public boolean test(Object v) { return isNumber(v) && decimal(v).compareTo(bound) >= 0; }
     }
 
-    record Lt(double bound) implements Condition {
-        @Override public boolean test(Object v) { return isNumber(v) && toDouble(v) < bound; }
+    record Lt(BigDecimal bound) implements Condition {
+        @Override public boolean test(Object v) { return isNumber(v) && decimal(v).compareTo(bound) < 0; }
     }
 
-    record Lte(double bound) implements Condition {
-        @Override public boolean test(Object v) { return isNumber(v) && toDouble(v) <= bound; }
+    record Lte(BigDecimal bound) implements Condition {
+        @Override public boolean test(Object v) { return isNumber(v) && decimal(v).compareTo(bound) <= 0; }
     }
 
-    record Between(double low, double high) implements Condition {
+    record Between(BigDecimal low, BigDecimal high) implements Condition {
         @Override public boolean test(Object v) {
-            return isNumber(v) && toDouble(v) >= low && toDouble(v) <= high;
+            return isNumber(v) && decimal(v).compareTo(low) >= 0 && decimal(v).compareTo(high) <= 0;
         }
     }
 
@@ -66,7 +67,7 @@ public sealed interface Condition {
 
     private static boolean equalsCoerced(Object a, Object b) {
         if (isNumber(a) && isNumber(b)) {
-            return toDouble(a) == toDouble(b);
+            return decimal(a).compareTo(decimal(b)) == 0;
         }
         return String.valueOf(a).equals(String.valueOf(b));
     }
@@ -74,13 +75,12 @@ public sealed interface Condition {
     static boolean isNumber(Object o) {
         if (o instanceof Number) return true;
         if (o instanceof String s) {
-            try { Double.parseDouble(s); return true; } catch (NumberFormatException e) { return false; }
+            try { new BigDecimal(s); return true; } catch (NumberFormatException e) { return false; }
         }
         return false;
     }
 
-    static double toDouble(Object o) {
-        if (o instanceof Number n) return n.doubleValue();
-        return Double.parseDouble(String.valueOf(o));
+    static BigDecimal decimal(Object value) {
+        return value instanceof BigDecimal number ? number : new BigDecimal(value.toString());
     }
 }

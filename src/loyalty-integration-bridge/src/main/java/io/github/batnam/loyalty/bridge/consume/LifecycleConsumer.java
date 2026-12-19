@@ -7,7 +7,6 @@ import io.github.batnam.loyalty.bridge.config.BridgeTopics;
 import io.github.batnam.loyalty.bridge.ingress.CustomerLifecycleIngress;
 import io.github.batnam.loyalty.bridge.translate.LifecycleTranslator;
 import io.github.batnam.loyalty.bridge.validate.IngressSchemaValidator;
-import com.networknt.schema.ValidationMessage;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.header.Header;
@@ -51,11 +50,11 @@ public class LifecycleConsumer {
         try {
             node = mapper.readTree(record.value());
         } catch (Exception parseError) {
-            toDlq(record, "unparseable JSON: " + parseError.getMessage());
+            toDlq(record, "INVALID_JSON");
             return;
         }
 
-        Set<ValidationMessage> errors = validator.validateLifecycle(node);
+        Set<String> errors = validator.validateLifecycle(node);
         if (!errors.isEmpty()) {
             toDlq(record, "schema validation failed: " + errors);
             return;
@@ -69,7 +68,7 @@ public class LifecycleConsumer {
                 String.valueOf(lifecycle.customerId()),
                 mapper.writeValueAsString(lifecycle));
         propagateHeaders(record, out);
-        kafka.send(out);
+        kafka.send(out).join();
         log.debug("translated lifecycle eventId={} type={}", lifecycle.eventId(), lifecycle.lifecycleType());
     }
 
@@ -83,10 +82,10 @@ public class LifecycleConsumer {
     }
 
     private void toDlq(ConsumerRecord<String, String> record, String reason) {
-        log.warn("routing lifecycle to DLQ: {} (key={})", reason, record.key());
+        log.warn("routing lifecycle to DLQ: {}", reason);
         ProducerRecord<String, String> dlq =
                 new ProducerRecord<>(topics.lifecycleDlq(), record.key(), record.value());
         dlq.headers().add("dlq-reason", reason.getBytes(StandardCharsets.UTF_8));
-        kafka.send(dlq);
+        kafka.send(dlq).join();
     }
 }

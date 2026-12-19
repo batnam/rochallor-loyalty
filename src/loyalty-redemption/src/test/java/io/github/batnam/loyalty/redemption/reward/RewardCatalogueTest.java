@@ -33,7 +33,7 @@ class RewardCatalogueTest {
 
     private Reward draftReward() {
         Reward r = Reward.draft(1L, "CASHBACK", "VND 50k", 5000, "{}");
-        when(rewards.findById(7L)).thenReturn(Optional.of(r));
+        when(rewards.findByRewardId(7L)).thenReturn(Optional.of(r));
         when(rewards.save(any(Reward.class))).thenAnswer(i -> i.getArgument(0));
         return r;
     }
@@ -83,7 +83,7 @@ class RewardCatalogueTest {
 
     @Test
     void unknownRewardIs404() {
-        when(rewards.findById(404L)).thenReturn(Optional.empty());
+        when(rewards.findByRewardId(404L)).thenReturn(Optional.empty());
         assertThatThrownBy(() -> catalogue.updateReward("op", 404L, RewardStatus.ARCHIVED, null, null))
                 .isInstanceOf(RedemptionException.class)
                 .hasFieldOrPropertyWithValue("status", org.springframework.http.HttpStatus.NOT_FOUND);

@@ -7,7 +7,6 @@ import io.github.batnam.loyalty.bridge.config.BridgeTopics;
 import io.github.batnam.loyalty.bridge.ingress.ReversalIngress;
 import io.github.batnam.loyalty.bridge.translate.ReversalTranslator;
 import io.github.batnam.loyalty.bridge.validate.IngressSchemaValidator;
-import com.networknt.schema.ValidationMessage;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.header.Header;
@@ -52,11 +51,11 @@ public class ReversalConsumer {
         try {
             node = mapper.readTree(record.value());
         } catch (Exception parseError) {
-            toDlq(record, "unparseable JSON: " + parseError.getMessage());
+            toDlq(record, "INVALID_JSON");
             return;
         }
 
-        Set<ValidationMessage> errors = validator.validateReversal(node);
+        Set<String> errors = validator.validateReversal(node);
         if (!errors.isEmpty()) {
             toDlq(record, "schema validation failed: " + errors);
             return;
@@ -70,7 +69,7 @@ public class ReversalConsumer {
                 String.valueOf(reversal.customerId()),
                 mapper.writeValueAsString(reversal));
         propagateHeaders(record, out);
-        kafka.send(out);
+        kafka.send(out).join();
         log.debug("translated reversal eventId={} originalEventId={}",
                 reversal.eventId(), reversal.originalEventId());
     }
@@ -85,10 +84,10 @@ public class ReversalConsumer {
     }
 
     private void toDlq(ConsumerRecord<String, String> record, String reason) {
-        log.warn("routing reversal to DLQ: {} (key={})", reason, record.key());
+        log.warn("routing reversal to DLQ: {}", reason);
         ProducerRecord<String, String> dlq =
                 new ProducerRecord<>(topics.reversalDlq(), record.key(), record.value());
         dlq.headers().add("dlq-reason", reason.getBytes(StandardCharsets.UTF_8));
-        kafka.send(dlq);
+        kafka.send(dlq).join();
     }
 }

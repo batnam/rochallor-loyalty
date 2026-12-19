@@ -45,8 +45,10 @@ docker compose down -v                # stop and wipe the database volume
 - The four JPA services (core, earning, redemption, campaign) create their own schema
   via Flyway on startup; the databases only need to exist (created by
   `docker/postgres-init.sql`).
-- `loyalty-redemption` calls an external Payment Hub and a 3rd-party voucher provider
-  that have no local stub, so those redemption flows fail locally. Everything else —
-  membership, ledger, earning, campaigns/drawings, and BFF aggregation — runs fully.
-- No service ships Spring Boot Actuator, so there are no `/actuator/health` endpoints;
-  startup ordering is gated only on Postgres and Kafka being healthy.
+- All seven services expose `/actuator/health`. Compose checks PostgreSQL and Kafka before
+  starting dependents. Wait for application health as well before accepting traffic.
+- The development project has no payment or voucher simulators. Run the [E2E suite](../e2e/README.md)
+  on free ports for payment faults, voucher webhooks and reconciliation. Never attach real bank accounts.
+- [Profile runs](../docs/deployments/README.md) create separate loopback-only projects with synthetic
+  credentials. Each run removes its own volumes. A configured Core pins its bank, source, zone and
+  program registry. Preserve its data and use reviewed migrations to change those values.

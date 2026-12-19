@@ -23,6 +23,15 @@ public class MemberClient {
         this.core = coreRestClient;
     }
 
+    public record ExternalCustomer(String source, Object externalId) {}
+    private record Customer(long customerId) {}
+
+    public List<MemberSummary> findMembers(ExternalCustomer identity) {
+        var customer = core.post().uri("/v2/customer-identities/lookup")
+                .body(identity).retrieve().body(Customer.class);
+        return findMembers(customer.customerId());
+    }
+
     public List<MemberSummary> findMembers(long customerId) {
         return core.get()
                 .uri(uri -> uri.path("/members").queryParam("customerId", customerId).build())

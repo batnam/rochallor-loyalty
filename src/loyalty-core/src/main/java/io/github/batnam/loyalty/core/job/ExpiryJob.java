@@ -28,7 +28,7 @@ public class ExpiryJob {
         this.processor = processor;
     }
 
-    @Scheduled(cron = "${core.expiry.cron}")
+    @Scheduled(cron = "${core.expiry.cron}", zone = "${bank.zone:UTC}")
     @SchedulerLock(name = "pointExpiry", lockAtMostFor = "PT30M")
     public void run() {
         Instant now = Instant.now();

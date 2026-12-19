@@ -11,6 +11,7 @@ import io.github.batnam.loyalty.earning.replay.DryRunService;
 import io.github.batnam.loyalty.earning.source.EarnSourceRegistry;
 import io.github.batnam.loyalty.earning.source.EarningRule;
 import io.github.batnam.loyalty.earning.source.RuleStatus;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -32,11 +33,14 @@ import java.util.List;
 @RestController
 public class RuleController {
 
+    private final String programCode;
     private final EarnSourceRegistry registry;
     private final DryRunService dryRun;
     private final ObjectMapper mapper;
 
-    public RuleController(EarnSourceRegistry registry, DryRunService dryRun, ObjectMapper mapper) {
+    public RuleController(EarnSourceRegistry registry, DryRunService dryRun, ObjectMapper mapper,
+                            @Value("${earning.default-program-code}") String programCode) {
+        this.programCode = programCode;
         this.registry = registry;
         this.dryRun = dryRun;
         this.mapper = mapper;
@@ -47,7 +51,7 @@ public class RuleController {
                                           @RequestParam(required = false) RuleStatus status,
                                           @RequestParam(required = false) Long earnSourceId) {
         return registry.listRules(programId, status, earnSourceId).stream()
-                .map(r -> EarningRuleResponse.from(r, mapper)).toList();
+                .map(r -> EarningRuleResponse.from(r, mapper, programCode)).toList();
     }
 
     @PostMapping("/programs/{programId}/rules")
@@ -58,12 +62,12 @@ public class RuleController {
         // (networknt) validator + storage via the app's Jackson-2 ObjectMapper.
         EarningRule rule = registry.createRule(actor, programId, req.earnSourceId(),
                 mapper.valueToTree(req.dslJson()), req.effectiveFrom(), req.effectiveTo(), req.campaignId());
-        return ResponseEntity.status(HttpStatus.CREATED).body(EarningRuleResponse.from(rule, mapper));
+        return ResponseEntity.status(HttpStatus.CREATED).body(EarningRuleResponse.from(rule, mapper, programCode));
     }
 
     @GetMapping("/rules/{ruleId}")
     public EarningRuleResponse get(@PathVariable long ruleId) {
-        return EarningRuleResponse.from(registry.getRule(ruleId), mapper);
+        return EarningRuleResponse.from(registry.getRule(ruleId), mapper, programCode);
     }
 
     @PatchMapping("/rules/{ruleId}")
@@ -76,13 +80,17 @@ public class RuleController {
         } catch (IllegalArgumentException e) {
             throw EarningException.conflict("ILLEGAL_TRANSITION", "unknown status: " + req.status());
         }
-        EarningRule rule = registry.transitionStatus(actor, ruleId, target, req.bepApprovalRef());
-        return EarningRuleResponse.from(rule, mapper);
+        EarningRule rule = registry.transitionStatus(actor, ruleId, target, req.bepApprovalRef(),
+                req.approvalRequestId(), req.expectedVersion());
+        return EarningRuleResponse.from(rule, mapper, programCode);
     }
 
     @PostMapping("/programs/{programId}/rules/{ruleId}/dry-run")
     public DryRunReport dryRun(@PathVariable long programId, @PathVariable long ruleId,
                                @RequestBody DryRunRequest req) {
-        return dryRun.dryRun(ruleId, req.from(), req.to());
+        if (registry.getRule(ruleId).getProgramId() != programId) {
+            throw EarningException.notFound("RULE_NOT_FOUND", "rule is outside the program");
+        }
+        return dryRun.dryRun(programId, ruleId, req.from(), req.to());
     }
 }

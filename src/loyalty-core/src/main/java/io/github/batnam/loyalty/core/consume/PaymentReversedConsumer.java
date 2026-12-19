@@ -12,7 +12,7 @@ import org.springframework.stereotype.Component;
 /**
  * Consumes {@code loyalty.payment.reversed.v1} produced by {@code loyalty-integration-bridge}. The
  * event carries the original earn event's id ({@code originalEventId}); the clawback reverses every
- * {@code Earned} entry that event produced. Reversal of an event that never earned is a silent no-op.
+ * {@code Earned} entry that event produced. Early refunds wait for the complete earn evaluation.
  */
 @Component
 public class PaymentReversedConsumer {
@@ -32,10 +32,17 @@ public class PaymentReversedConsumer {
         JsonNode node = mapper.readTree(record.value());
         String originalEventId = node.path("originalEventId").asText(null);
 
-        if (originalEventId == null || originalEventId.isBlank()) {
-            log.warn("ignoring reversal with no originalEventId");
+        String reversalEventId = node.path("reversalEventId").asText("");
+        if (originalEventId == null || originalEventId.isBlank() || reversalEventId.isBlank()
+                || !node.path("customerId").isIntegralNumber()) {
+            log.warn("ignoring reversal without event ids or customerId");
             return;
         }
-        reversal.reversePaymentEvent(originalEventId);
+        if (node.hasNonNull("amount") && !node.get("amount").isNumber()) {
+            throw new IllegalArgumentException("refund amount must be numeric");
+        }
+        reversal.reversePaymentEvent(originalEventId, reversalEventId, node.get("customerId").longValue(),
+                node.hasNonNull("amount") ? node.get("amount").decimalValue() : null,
+                node.path("currency").asText(null));
     }
 }

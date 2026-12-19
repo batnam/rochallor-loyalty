@@ -4,20 +4,22 @@
 |---|---|
 | Version | 0.1 — Initial Draft |
 | Status | DRAFT |
-| Last updated | 2026-05-26 |
+| Last updated | 2026-12-19 |
 | Author | Nam Vu |
-| Companion doc | [`docs/Digital-Loyalty-Arch.md`](../enterprise-architect.md) §11.1 |
-| Glossary | [`CONTEXT.md`](../../CONTEXT.md) |
+| Companion doc | [`docs/enterprise-architect.md`](../enterprise-architect.md) §11.1 |
+| Glossary | [`CONTEXT.md`](../domain-context.md) |
 
 ---
 
 ## 1. Purpose & Scope
 
+> **Implemented lab behavior.** Each lab deployment serves one bank. Profiles A, B and C exercise VND, USD and THB, respectively. The integration boundary is a versioned ingress contract and a bank adapter. Bank services, IAM, partner systems, cloud commitments and availability figures in this view are target dependencies. The lab uses simulators. See the [deployment profiles](../deployments/README.md) and [API catalogue](../supporting-artifacts/api-catalogue.md).
+
 This document is the **C4 Level 1 — System Context** view of the Rochallor Loyalty Platform. Its single job is to answer:
 
 > **Who and what does the Rochallor Loyalty Platform interact with at the system boundary, and to what business end?**
 
-It draws **one** system in focus — the Rochallor Loyalty Platform — and shows every Person and external System it exchanges value with. It is descriptive (what the system context is), not argumentative (why the architecture is shaped that way) — rationale lives in [`docs/Digital-Loyalty-Arch.md`](../enterprise-architect.md).
+It draws **one** system in focus — the Rochallor Loyalty Platform — and shows every Person and external System it exchanges value with. It is descriptive (what the system context is), not argumentative (why the architecture is shaped that way) — rationale lives in [`docs/enterprise-architect.md`](../enterprise-architect.md).
 
 **In scope:**
 
@@ -142,16 +144,16 @@ Six persona boxes. The Member sits outside the BEP Operators boundary because th
 
 | Persona | Goal | Primary surface | Glossary cross-ref |
 |---|---|---|---|
-| **Member** | Earn points on bank activity; check balance and tier progress; redeem points for rewards. | Mobile Banking App | [Member](../../CONTEXT.md#language) |
-| **Program Manager** | Configure Programs, Earning Rules, Reward catalogue, Tier ladder. | BEP | [Program](../../CONTEXT.md#language), [Earning Rule](../../CONTEXT.md#language) |
-| **Campaign Manager** | Author Campaigns and time-bounded Drawings. | BEP | [Drawing](../../CONTEXT.md#language) |
-| **CS Maker** | Initiate manual Point adjustments for customer-service cases. | BEP | [Maker-Checker](../../CONTEXT.md#language), [Manual Adjustment](../../CONTEXT.md#language) |
-| **CS Checker** | Approve/reject manual adjustments under the 4-eyes workflow. | BEP | [Maker-Checker](../../CONTEXT.md#language) |
+| **Member** | Earn points on bank activity; check balance and tier progress; redeem points for rewards. | Mobile Banking App | [Member](../domain-context.md#language) |
+| **Program Manager** | Configure Programs, Earning Rules, Reward catalogue, Tier ladder. | BEP | [Program](../domain-context.md#language), [Earning Rule](../domain-context.md#language) |
+| **Campaign Manager** | Author Campaigns and time-bounded Drawings. | BEP | [Drawing](../domain-context.md#language) |
+| **CS Maker** | Initiate manual Point adjustments for customer-service cases. | BEP | [Maker-Checker](../domain-context.md#language), [Manual Adjustment](../domain-context.md#language) |
+| **CS Checker** | Approve/reject manual adjustments under the 4-eyes workflow. | BEP | [Maker-Checker](../domain-context.md#language) |
 | **Fraud Ops** | Monitor velocity anomalies and cap breaches; suspend Members where warranted. | BEP | — |
 
 **Personas deliberately not shown:**
 
-- **"Customer"** as a separate person — per [`CONTEXT.md`](../../CONTEXT.md), a Customer is a prerequisite identity owned by the Host Bank Platform; a human interacts with the Loyalty platform *as a Member*, not as a Customer. Showing both would imply two distinct interaction paths where only one exists.
+- **"Customer"** as a separate person — per [`CONTEXT.md`](../domain-context.md), a Customer is a prerequisite identity owned by the Host Bank Platform; a human interacts with the Loyalty platform *as a Member*, not as a Customer. Showing both would imply two distinct interaction paths where only one exists.
 - **Loyalty SRE / Engineer** — operates the platform; doesn't interact with it as a business actor.
 - **3rd-Party Voucher Partner Operator** — the partner's humans don't touch Loyalty; their system does.
 
@@ -216,9 +218,9 @@ Loyalty does not own a notification channel. It publishes its own domain events 
 
 ## 7. Cross-References
 
-- **Roadmap & context:** [`docs/Digital-Loyalty-Arch.md`](../enterprise-architect.md) §11.1 — this file is the §11.1 deliverable.
-- **Touchpoint catalogue:** [`docs/Digital-Loyalty-Arch.md`](../enterprise-architect.md) §8 — the full T-01…T-13 register.
-- **Glossary:** [`CONTEXT.md`](../../CONTEXT.md) — canonical definitions for *Member*, *Program*, *Point Ledger*, *Reward*, *Maker-Checker*, etc.
+- **Roadmap & context:** [`docs/enterprise-architect.md`](../enterprise-architect.md) §11.1 — this file is the §11.1 deliverable.
+- **Touchpoint catalogue:** [`docs/enterprise-architect.md`](../enterprise-architect.md) §8 — the full T-01…T-13 register.
+- **Glossary:** [`CONTEXT.md`](../domain-context.md) — canonical definitions for *Member*, *Program*, *Point Ledger*, *Reward*, *Maker-Checker*, etc.
 - **Next levels (forthcoming):**
   - [`level-2-containers.md`](level-2-containers.md) — C4 Level 2 Container Diagram.
   - `level-3-components-<service>.md` — C4 Level 3 component diagrams per high-complexity service.

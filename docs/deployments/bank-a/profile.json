@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "bankId": "bank-a",
+  "environment": "lab",
+  "zone": "Asia/Ho_Chi_Minh",
+  "identity": {
+    "source": "CIF",
+    "format": "CIF"
+  },
+  "currencies": {
+    "VND": 0
+  },
+  "programs": [
+    {
+      "id": 1,
+      "code": "RDB_REWARDS",
+      "currency": "VND",
+      "effectiveFrom": "2026-01-01"
+    }
+  ],
+  "channels": [
+    "kafka"
+  ],
+  "payout": {
+    "enabled": true,
+    "mode": "sync",
+    "lookup": true,
+    "timeoutSeconds": 5,
+    "endpoint": "http://payment-hub:8080"
+  },
+  "security": {
+    "auth": "oidc",
+    "approval": "bep",
+    "roles": "roles"
+  },
+  "secrets": {
+    "selectionKey": "env:BANK_A_SELECTION_KEY",
+    "voucherKey": "env:BANK_A_VOUCHER_KEY",
+    "cashbackKey": "env:BANK_A_CASHBACK_KEY"
+  },
+  "operations": {
+    "maxChecks": 10,
+    "delaySeconds": 30,
+    "pollSeconds": 5,
+    "owner": "payments-ops"
+  }
+}

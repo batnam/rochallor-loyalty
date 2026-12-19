@@ -12,6 +12,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Transactional-outbox relay (L3 §3.2, component 12). Two responsibilities:
@@ -60,8 +61,10 @@ public class OutboxRelay {
     public void drain() {
         List<OutboxEntry> batch = outbox.findByStatusOrderByCreatedAtAsc(
                 OutboxEntry.Status.PENDING, Limit.of(batchSize));
+        CompletableFuture.allOf(batch.stream()
+                .map(e -> kafka.send(e.getTopic(), e.getPartitionKey(), e.getPayload()))
+                .toArray(CompletableFuture[]::new)).join();
         for (OutboxEntry e : batch) {
-            kafka.send(e.getTopic(), e.getPartitionKey(), e.getPayload());
             e.markSent();
             log.debug("relayed outbox id={} eventType={} topic={}", e.getId(), e.getEventType(), e.getTopic());
         }

@@ -1,6 +1,9 @@
 # Rochallor Loyalty Platform — Customer Journey Maps
 
-> **Artifact §11.4** of [`enterprise-architect.md`](../enterprise-architect.md#114-supporting-artifacts-to-build).
+These journeys describe proposed bank app experiences. Protected Mobile currently supports opt-in, balance, transactions, redemption and order status. Tier, catalogue and drawing screens need separate bank integration. For bank profiles, a purchase before enrollment earns zero even when delivered later. Use `occurredAt` when explaining a missing award.
+
+
+> **Artifact §10.4** of [`enterprise-architect.md`](../enterprise-architect.md#104-supporting-artifacts-to-build).
 > Detailed maps for the four member-critical journeys — **Earn, Redeem, Tier Up, Sweepstakes Win** — expanding the single overview in [§3.3](../enterprise-architect.md#33-customer-journey-map-persona-retail-loyalty-member). Each map ties the *frontstage* (what the member does/feels) to the *backstage* (the §4.6 flows, the events in [`event-catalogue.md`](event-catalogue.md), and the endpoints in [`api-catalogue.md`](api-catalogue.md)).
 
 ---
@@ -71,9 +74,9 @@ end note
 | **Doing** | Taps card / pays online | (nothing — lives her life) | (nothing) | Sees a push: "You earned 180 points!" | Opens loyalty screen to see balance |
 | **Touchpoint** | Merchant POS / online | — | — | Push notification | Mobile App loyalty tab |
 | **Thinking & Feeling** | 😐 "just paying" | 😐 | 😐 | 🙂 "oh nice, that was automatic" | 😀 "balance went up, and I can see why" |
-| **Backstage** | Card system → Payment Hub | `paymenthub.card_spend.v1` | Bridge → `loyalty.earn.translated.v1` → earning Rule Engine (DSL) → core `POST /ledger/earn` (Earned entry, cohort, balances) | earning emits `loyalty.earning.points_earned.v1` → notification-service | mobile-bff `GET /me/programs/{id}/balance` + `/transactions` |
-| **Pain points** | — | latency if consumer lags (>60s alert, §7.2) | silent drop if T&Cs not accepted on an auto-enrolled program | over-notifying (every swipe) is annoying (R7) | balance stale / "—" if Loyalty is down |
-| **Opportunities** | — | surface a "pending points" hint | non-dismissable "Accept T&Cs to start earning" banner | **batch low-value earns into a daily summary** (R7) | graceful degradation: cached balance + "as of HH:MM", never an error (P9) |
+| **Backstage** | Bank transaction time | Adapter sends v1 or v2 ingress | Bridge → Earning → Core batch per program | Post only awarded events | Verify the scoped balance |
+| **Pain points** | Purchase before joining | Delivery delay | Zero award or partial cap | Excessive notifications | Wrong program selected |
+| **Opportunities** | Show enrollment time | Explain bank posting delay | Explain eligibility using transaction time | Group messages | Show program and date |
 
 **Moments that matter:** (1) the **first** earn after opt-in — proves the welcome promise; (2) the push that explains *why* points arrived (transaction-linked). **Anti-pattern:** notifying on every micro-swipe — throttle/batch (R7).
 
@@ -87,16 +90,16 @@ end note
 
 | Stage | 1. Browse | 2. Choose | 3. Confirm | 4a. Sync fulfil | 4b. Async fulfil | 5. Enjoy |
 |---|---|---|---|---|---|---|
-| **Doing** | Scrolls reward catalogue | Taps "Redeem $5 cashback" | (high-value) enters transaction-PIN | Sees "Done — $5 in your account" | Sees "Processing…", navigates away | Gets cashback / voucher code |
+| **Doing** | Selects reward | Checks account, points and cash value | Authorizes protected cashback | Receives a final decision | Sees processing status | Checks bank credit or voucher |
 | **Touchpoint** | Mobile rewards list | Reward detail | tx-PIN step-up dialog | Success screen | Pending screen + later push | CASA / voucher push |
 | **Thinking & Feeling** | 🙂 "what can I get?" | 😟 "will it actually work?" | 😐 "extra step, but I get it — it's money" | 😀 "instant!" | 😐 "hope it comes through" | 😀 "it worked" |
-| **Backstage** | mobile-bff `GET /rewards` (eligibility-filtered) | — | mobile-bff ↔ Authentication Service tx-PIN (T-07); `403 STEP_UP_REQUIRED` if missing | `POST /redemptions` → reserve→commit (CashbackAdapter→Payment Hub) → `200 COMPLETED`; `loyalty.redemption.completed.v1` | `202 PENDING`; partner webhook → `loyalty.fulfillment.resume.v1` → commit; or TTL release → `redemption.failed.v1` + points returned | notification-service push |
+| **Backstage** | Bank app selects an enabled offer | Bind revision and account | Verify ownership and proof | 200 terminal response | 202 and scoped polling | Verify outcome before settlement |
 | **Pain points** | ineligible rewards shown then rejected | unclear point cost vs balance | step-up friction / forgotten PIN | — | "stuck processing" anxiety; partner outage | negative balance after a refund clawback feels punitive |
-| **Opportunities** | pre-filter by eligibility + effective balance (deduct holds) | show "after this you'll have N" | only challenge above the configured threshold; remember device | reflect the reservation immediately (balance drops on tap) | clear "we'll notify you" + auto-refund messaging on failure | **polite negative-balance copy**: "Points: 0 — pending adjustment of −250" |
+| **Opportunities** | Show effective balance | Preview the quote | Explain authorization | Show a receipt | Keep order ID accessible | Offer a case reference |
 
-**Moments that matter:** (1) the **confirm tap** — two-phase makes the balance drop instantly so it feels real; (2) the **async wait** — explicit "Processing… we'll notify you" plus guaranteed auto-refund on TTL expiry removes the fear; (3) **redeeming does not drop her tier** — the quiet reason she redeems at all.
+**When the outcome is uncertain**, display “We’re checking your payment. Your points are reserved.” Keep polling the same order. Do not invite a second purchase or promise automatic release after a timer. A confirmed decline can restore the balance. A late voucher needs separate review.
 
-**Edge cases surfaced to UX:** step-up required (`403 STEP_UP_REQUIRED`); ineligible/negative balance (`403`); idempotent retry on poor connectivity (same `Idempotency-Key` → no double spend).
+**Retry behavior.** Use the same idempotency key and order facts. Changing the target account, program or quote requires fresh authorization.
 
 **KPIs:** redeem success rate; sync commit p95; async completion time + failure/refund rate; step-up abandonment; catalogue→redeem conversion.
 
@@ -158,8 +161,8 @@ end note
 
 | Journey | Flow (§4.6) | Key events | Key endpoints |
 |---|---|---|---|
-| Earn | §4.6.1 | `earn.translated`, `earning.points_earned` | `GET /balance`, `/transactions` |
-| Redeem | §4.6.2 / §4.6.3 | `redemption.completed/failed`, `fulfillment.resume` | `POST /redemptions`, `GET /redemptions/{id}` |
+| Earn | §4.6.1 | `earn.translated`, `earning.points_earned` | `GET /v2/me/programs/{programId}/balance` and `/transactions` under that program |
+| Redeem | §4.6.2 / §4.6.3 | `redemption.completed/failed`, `fulfillment.resume` | `POST /v2/redemptions`, `GET /v2/me/programs/{programId}/redemptions/{id}` |
 | Tier Up/Down | (projection) | `member.tier_changed`, `member.tier_at_risk` | `GET /me/programs/{id}/tier` |
 | Sweepstakes | §4.6.5 | `campaign.drawing_completed`, `campaign.winner_selected` | `POST /redemptions`, `GET /campaigns`, `/drawing-entries` |
 

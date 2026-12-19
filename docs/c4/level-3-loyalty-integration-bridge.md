@@ -4,18 +4,20 @@
 |---|---|
 | Version | 0.2 |
 | Status | DRAFT — fully reframed as an ingress gateway: all prose (§1–§7) + both diagrams redrawn. |
-| Last updated | 2026-05-29 |
+| Last updated | 2026-12-19 |
 | Author | Nam Vu |
-| Companion doc | [`docs/Digital-Loyalty-Arch.md`](../enterprise-architect.md) §11.3 |
+| Companion doc | [`docs/enterprise-architect.md`](../enterprise-architect.md) §11.3 |
 | Preceding view | [`level-2-containers.md`](level-2-containers.md) |
 | Sibling views | [`level-3-loyalty-core.md`](level-3-loyalty-core.md), [`level-3-loyalty-earning.md`](level-3-loyalty-earning.md), [`level-3-loyalty-redemption.md`](level-3-loyalty-redemption.md) |
-| Glossary | [`CONTEXT.md`](../../CONTEXT.md) |
+| Glossary | [`CONTEXT.md`](../domain-context.md) |
 
 ---
 
 > **⚠️ THE INTEGRATION DIRECTION WAS INVERTED.** Loyalty no longer consumes bank-native events and translates them. Instead Loyalty **authors an inbound contract** (`loyalty.ingress.*`, see [`loyalty-ingress.yaml`](../asyncapi/loyalty-ingress.yaml)) and each Host Bank builds a **bank-side adapter** that conforms to it. This Bridge is now an **ingress-validation gateway** — *validate `loyalty.ingress.*` → stamp canonical `source` → produce* — **not** a per-producer Anti-Corruption translator. The whole document (prose + both diagrams) reflects this model; the superseded `EnumTranslator` / `*.mapping.yaml` / `paymenthub.*`-inbound framing has been removed.
 
 ## 1. Purpose & Scope
+
+> **Implemented lab behavior.** The bank adapter publishes a supported version of the ingress contract. Preserve source, transaction time, currency, customer identity and original event IDs through translation. Bridge does no enrollment lookup. Earning resolves targets through Core. Refunds reference the original transaction and Core reconciles them against recorded grants. The simulator exercises Kafka, HTTP, SOAP and SFTP at the adapter boundary. See the [deployment profiles](../deployments/README.md) and [API catalogue](../supporting-artifacts/api-catalogue.md).
 
 This document is the **C4 Level 3 — Component** view for the `loyalty-integration-bridge` service. Its single job is to answer:
 
@@ -35,7 +37,7 @@ It zooms inside the single `loyalty-integration-bridge` rectangle drawn at [L2 �
 
 - The **bank-side adapter** and the bank's native schemas (Payment Hub, Core Banking, Customer Service) — those live in the deployment's adapter repo; the Bridge owns the contract, not bank-native translation.
 - How `loyalty-earning` evaluates the translated events — see [`level-3-loyalty-earning.md`](level-3-loyalty-earning.md).
-- Fraud-Ops UX — that is `loyalty-admin-bff` reading `loyalty.fraud.alert.*` from MSK.
+- Fraud operations use Admin to query the per-program alert projection in Core.
 
 ---
 
@@ -337,7 +339,7 @@ All inbound `loyalty.ingress.*` channels are the **Loyalty-authored contract** (
 - **The Bridge never writes to the Ledger and owns no clawback logic** — it publishes `loyalty.payment.reversed.v1` and lets `loyalty-core` write the compensating entries against its own `point_ledger`. Preserves the single-writer invariant on `point_ledger`.
 - **Velocity Anomaly is a degraded-availability feature** — fraud alerts may be late during a Bridge restart's rebuild window. The Ledger / Earning hot path is unaffected.
 
-Next L3 view: [`level-3-loyalty-mobile-bff.md`](level-3-loyalty-mobile-bff.md) — the customer edge: identity resolution + aggregation. See [`docs/Digital-Loyalty-Arch.md` §10.3](../enterprise-architect.md#103-c4-level-3--component-diagrams--delivered) for the full index.
+Next L3 view: [`level-3-loyalty-mobile-bff.md`](level-3-loyalty-mobile-bff.md) — the customer edge: identity resolution + aggregation. See [`docs/enterprise-architect.md` §10.3](../enterprise-architect.md#103-c4-level-3-component-diagrams-delivered) for the full index.
 
 ---
 

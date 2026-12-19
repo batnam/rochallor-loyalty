@@ -6,6 +6,8 @@ the domain events ([`asyncapi/loyalty-redemption.yaml`](../../docs/asyncapi/loya
 
 ---
 
+> **[Policy controls](../../docs/dsl/business-policies.md).** EligibilityEngine checks optional `minTenureDays` against the membership supplied by Core. Missing tenure cannot satisfy a minimum. In-flight reservations count toward per-member limits until released.
+
 ## 0. What this service is
 
 The two-phase **redemption Saga**. A Member taps "Redeem" in the app → Mobile BFF calls
@@ -42,7 +44,8 @@ Fulfillment) are co-deployed so adapter dispatch is an in-process call.
 ## 2. The Saga state machine (the heart of the service)
 
 ```
-RESERVED ──▶ FULFILLING ──▶ COMMITTED   (reserve → fulfil → commit)
+RESERVED ──▶ RECONCILING ──▶ COMMITTED or FAILED (protected cashback)
+   ├───────▶ FULFILLING ──▶ COMMITTED   (reserve → fulfil → commit)
    │             │      └──▶ RELEASED    (TTL expiry during async wait)
    │             └─────────▶ FAILED      (adapter / partner failure → release)
    ├──▶ RELEASED                         (released before fulfilment)
@@ -79,7 +82,12 @@ changes.
 
 ---
 
-## 4. The sync path — `submit()` → Cashback example
+## 4. Cashback submission and recovery
+
+An eligible request captures the selected reward revision, point cost, payout in minor
+units, account tag, program, member and stable UUID. With IAM enabled, verify the
+customer's authority over the account and the one-use step-up proof before creating
+the saga. A replay must match the original request. Never log the proof or raw account.
 
 <p align="center">
   <img src="images/redemption-dd-seq-sync.svg" alt="Sync redemption Saga sequence (Cashback)">
@@ -87,105 +95,65 @@ changes.
 
 ```plantuml
 @startuml redemption-dd-seq-sync
-title loyalty-redemption — Sync redemption Saga (Cashback example)
-
-participant mbff   as "loyalty-mobile-bff"
-participant api    as "RedemptionController"
-participant orch   as "RedemptionOrchestrator"
-participant cat    as "RewardCatalogue"
-participant elig   as "EligibilityEngine"
-participant ledger as "LedgerClient"
-participant core   as "loyalty-core"
-participant adp    as "CashbackAdapter"
-participant payhub as "Payment Hub"
-participant relay  as "OutboxRelay"
-database    db     as "redemption RDS (1 txn)"
-
-mbff -> api : POST /redemptions {memberId, programId, rewardId}\n(Idempotency-Key)
-api -> orch : submit(...)
-activate orch
-
-== Idempotency replay ==
-orch -> db : exists redemption_idempotency(key)?
-alt key already processed
-  orch -> db : load original saga
-  orch --> api : RedemptionResult(original, replayed=true)
-  api --> mbff : 200 OK {status, ledgerEntryId}
+hide footbox
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 13
+skinparam titleFontSize 19
+skinparam titleFontColor #102F47
+skinparam sequence {
+  ArrowColor #156A78
+  LifeLineBorderColor #92A8B0
+  ParticipantBackgroundColor #EDF7F6
+  ParticipantBorderColor #337B7B
+  ParticipantFontColor #15394C
+  ParticipantFontStyle bold
+  GroupHeaderFontColor #173450
+  GroupBackgroundColor #F3F6FA
+}
+title Cashback with a recoverable bank order
+participant Mobile
+participant Redemption
+participant Core
+participant "Bank adapter" as Bank
+Mobile -> Redemption : Program, reward, account, key and proof
+Redemption -> Bank : Verify ownership and step-up in protected mode
+Redemption -> Redemption : Save order ID, terms and inventory claim
+Redemption -> Core : Reserve points for the same order
+Core --> Redemption : Protected hold
+Redemption -> Redemption : Persist dispatch claim
+Redemption -> Bank : Submit order once
+alt Unknown or pending outcome
+  Redemption --> Mobile : 202 pending
+  loop Until a decision or manual review
+    Redemption -> Bank : Look up the original order
+  end
 end
-
-== Eligibility gate (cheap rejects, no row yet) ==
-orch -> cat : get(rewardId)
-cat --> orch : Reward {type=CASHBACK, pointCost, fulfillmentParams}
-orch -> ledger : projection(memberId, programId)
-ledger -> core : GET member projection
-core --> ledger : {redeemableBalance}
-orch -> elig : check(active, rules, member, cost, priorRedemptions)
-elig --> orch : eligible | RejectedReason
-note right of orch : not eligible -> 409 <reason>
-
-== Inventory hold (atomic) ==
-orch -> cat : tryReserveInventory(rewardId)
-cat -> db : conditional UPDATE reward_inventory
-cat --> orch : true | false
-note right of orch : false -> 409 INVENTORY_EXHAUSTED
-
-== Phase 1 — reserve points ==
-orch -> ledger : reserve(memberId, programId, cost, rewardId, key)
-ledger -> core : POST /reservations
-core --> ledger : reservationId, status=HELD
-note right of orch : core 409 -> restoreInventory + 409 INSUFFICIENT_BALANCE
-orch -> db : INSERT redemption_saga (RESERVED) -> FULFILLING
-
-== Phase 2 — fulfil (in-process) ==
-orch -> adp : fulfil(SagaContext)
-activate adp
-adp -> payhub : disburse(memberId, amount, currency)
-payhub --> adp : success(externalRef)
-adp --> orch : FulfilmentResult.SUCCESS(externalRef)
-deactivate adp
-
-== Phase 3 — commit ==
-orch -> ledger : commit(reservationId, externalRef)
-ledger -> core : POST /reservations/{id}/commit
-core --> ledger : ledgerEntryId
-orch -> db : UPDATE saga = COMMITTED, external_ref
-orch -> relay : enqueue RedemptionCompleted (in txn)
-orch -> db : INSERT redemption_idempotency(key -> sagaId)
-orch --> api : RedemptionResult(COMMITTED, ledgerEntryId)
-deactivate orch
-api --> mbff : 200 OK {status=COMMITTED, ledgerEntryId}
-
-== Failure compensation (adapter FAILURE) ==
-note over orch, core
-  fulfil() returns FAILURE:
-    ledger.release(reservationId)   -> core POST /reservations/{id}/release
-    cat.restoreInventory(rewardId)
-    saga.fail("PARTNER_FAILURE")    -> FAILED
-    enqueue RedemptionFailed
-  All inside the one Saga transaction.
-  An Idempotency-Key replay returns the same FAILED outcome.
-end note
+alt Confirmed paid
+  Redemption -> Core : Commit the matching reservation
+  Core --> Redemption : Ledger entry
+  Redemption -> Redemption : Complete and enqueue terminal event
+else Confirmed decline
+  Redemption -> Core : Release the matching reservation
+  Redemption -> Redemption : Return inventory and record failure
+else Unresolved
+  Redemption -> Redemption : Keep the hold and expose a review case
+end
 @enduml
 ```
 
-```
-POST /redemptions {memberId, programId, rewardId}  (Idempotency-Key header)
-  ├─ idempotency replay?  → return original saga
-  ├─ Eligibility.check(reward, member projection, priorRedemptions)  → 409 on reject
-  ├─ reward_inventory: atomic conditional decrement                  → 409 INVENTORY_EXHAUSTED
-  ├─ core POST /reservations                                          → 409 INSUFFICIENT_BALANCE (restore inv)
-  ├─ saga = RESERVED → FULFILLING
-  ├─ CashbackAdapter.fulfil → Payment Hub disburse → SUCCESS(ref)
-  ├─ core POST /reservations/{id}/commit → ledgerEntryId
-  ├─ saga.commit(entryId, ref) → COMMITTED ; outbox RedemptionCompleted
-  └─ 200 {status: COMMITTED, ledgerEntryId}
-```
+A dispatch claim is durable before the outbound request. A crash before dispatch can
+be resolved through the hold lookup and cancellation. After dispatch use status lookup
+only. A pending result, timeout or unreadable receipt keeps the hold. The worker stores
+a terminal decision before retrying settlement in Core. Only a confirmed decline or a
+safe pre-dispatch cancellation permits release. Manual review uses
+`GET /reconciliation/cashback`. Do not resubmit a payment to clear the queue.
 
-On adapter FAILURE: `release` the reservation, restore inventory, `saga.fail` → `FAILED`, outbox
-`RedemptionFailed`. The in-process commit/release HTTP calls run inside the Saga transaction — the
-design choice that keeps the sub-second paths consistent.
-
----
+Partner vouchers have a different lifecycle. A late delivery after release is recorded
+for operations and does not reopen a terminal saga. List cases with
+`GET /reconciliation/vouchers`. Use the per-case lookup only with a provider that
+supports it. V4–V7 cover order recovery, late evidence, amount units and activation receipts.
 
 ## 5. The async path — 3rd-Party Voucher
 
@@ -309,21 +277,21 @@ audit -> db : prevHash = last row hash;\n rowHash = SHA-256(prev ‖ actor ‖ a
 deactivate cat
 api --> abff : 201 Created {status=DRAFT}
 
-== Update (approval-gated) ==
-abff -> api : PATCH /rewards/{id}\n{status?, pointCost?, inventoryTotal?, bepApprovalRef?}
-api -> cat : updateReward(actor, ...)
-activate cat
-note right of cat
-  needsApproval = (status == ACTIVE) OR (pointCost != null)
-  needsApproval && blank bepApprovalRef -> 409 MISSING_APPROVAL
-  ARCHIVED + inventory bumps apply directly (no gate)
-  a pointCost change bumps reward_revision
-end note
-cat -> db : changePointCost / activate / archive / UPDATE inventory
-cat -> audit : record(actor, UPDATE, Reward, id, before, after)
-audit -> db : append hash-chained row (insert-only trigger)
-deactivate cat
-api --> abff : 200 OK {updated reward}
+== Draft activation ==
+participant "Core approvals" as approvals
+abff -> approvals : Request activation of draft
+approvals -> api : Read draft program and revision
+approvals --> abff : Pending request for independent checker
+abff -> approvals : Confirm with checker and bank evidence
+approvals -> approvals : Validate decision and persist APPLYING
+approvals -> api : GET /rewards/{rewardId} and check activation receipt
+opt No receipt, expected version unchanged
+  approvals -> api : PATCH /rewards/{rewardId} with approved reference, request ID and version
+  api -> db : Persist ACTIVE and activation request ID
+  api -> audit : Record activation
+  api --> approvals : Activated revision
+end
+approvals --> abff : APPLIED or REVIEW
 
 == Eligible read (read-only projection) ==
 abff -> api : GET /programs/{id}/rewards/eligible?memberId=
@@ -336,9 +304,8 @@ api --> abff : 200 OK [rewards the member can redeem]
 ```
 
 - `POST /programs/{id}/rewards` creates a Reward as **DRAFT**.
-- `PATCH /rewards/{id}` — `status=ACTIVE` or any `pointCost` change is **approval-gated**: it requires a
-  `bepApprovalRef` (else `409 MISSING_APPROVAL`), mirroring core/earning's confirm seam. `ARCHIVED` and
-  inventory bumps apply directly. A `pointCost` change bumps `reward_revision`.
+- **Activation.** An Admin PATCH to `ACTIVE` opens a pending approval. After independent confirmation Core supplies the public reference, `approvalRequestId` and `expectedVersion`. The owner returns `activationRequestId` on reads so Core can distinguish a lost response from a conflicting change. Archiving applies directly.
+- The Admin route accepts status only. The internal update contract also describes price and inventory operations.
 - `GET /programs/{id}/rewards/eligible?memberId=` runs the active catalogue through the Eligibility
   Engine for one member (read-only).
 - Every admin write is recorded in `redemption_audit_log` — SHA-256 hash-chained + DB-immutable

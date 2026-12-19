@@ -1,8 +1,15 @@
 package io.github.batnam.loyalty.redemption.fulfil.client;
 
+import io.github.batnam.loyalty.redemption.fulfil.PartnerOutcome;
+import io.github.batnam.loyalty.redemption.fulfil.VoucherProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
+
+import java.util.Map;
+import java.util.Optional;
 
 /**
  * Thin client to the external 3rd-Party Voucher provider used by {@code ThirdPartyVoucherAdapter}
@@ -11,11 +18,14 @@ import org.springframework.web.client.RestClient;
  * by WireMock in tests.
  */
 @Component
-public class VoucherPartnerClient {
+public class VoucherPartnerClient implements VoucherProvider {
 
     private final RestClient http;
+    private final boolean lookupEnabled;
 
-    public VoucherPartnerClient(@Qualifier("voucherPartnerRestClient") RestClient voucherPartnerRestClient) {
+    public VoucherPartnerClient(@Qualifier("voucherPartnerRestClient") RestClient voucherPartnerRestClient,
+                                @Value("${redemption.voucher-partner.lookup-enabled:false}") boolean lookupEnabled) {
+        this.lookupEnabled = lookupEnabled;
         this.http = voucherPartnerRestClient;
     }
 
@@ -23,14 +33,38 @@ public class VoucherPartnerClient {
     public String provision(String sku, String customerRef) {
         ProvisionResponse resp = http.post()
                 .uri("/provision")
+                .header("Idempotency-Key", customerRef)
                 .body(new ProvisionRequest(sku, customerRef))
                 .retrieve()
                 .body(ProvisionResponse.class);
-        if (resp == null || resp.externalRef() == null) {
+        if (resp == null || resp.externalRef() == null || resp.externalRef().isBlank() || resp.externalRef().length() > 255) {
             throw new IllegalStateException("voucher partner returned no correlation reference");
         }
         return resp.externalRef();
     }
+
+    @Override
+    public boolean supportsLookup() { return lookupEnabled; }
+
+    @Override
+    public Optional<PartnerOutcome> lookup(String ref) {
+        if (!lookupEnabled || ref == null || ref.isBlank()) return Optional.empty();
+        try {
+            var status = http.get().uri("/provision/{ref}", ref).retrieve().body(ProvisionStatus.class);
+            if (status == null || !ref.equals(status.externalRef())) return Optional.empty();
+            if ("READY".equals(status.status()) && status.voucherCode() != null && !status.voucherCode().isBlank()) {
+                return Optional.of(new PartnerOutcome(true, ref, Map.of("voucherCode", status.voucherCode())));
+            }
+            if ("FAILED".equals(status.status()) && status.voucherCode() == null) {
+                return Optional.of(new PartnerOutcome(false, ref, Map.of()));
+            }
+        } catch (RestClientException unavailable) {
+            // A lookup failure is not a final rejection.
+        }
+        return Optional.empty();
+    }
+
+    private record ProvisionStatus(String externalRef, String status, String voucherCode) {}
 
     public record ProvisionRequest(String sku, String customerRef) {
     }

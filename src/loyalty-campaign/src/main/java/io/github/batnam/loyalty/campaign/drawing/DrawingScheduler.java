@@ -29,7 +29,7 @@ public class DrawingScheduler {
         this.selection = selection;
     }
 
-    @Scheduled(cron = "${campaign.scheduler.poll-cron}")
+    @Scheduled(cron = "${campaign.scheduler.poll-cron}", zone = "${bank.zone:UTC}")
     @SchedulerLock(name = "campaign-drawing-scheduler")
     public void fireDueDrawings() {
         List<Drawing> due = drawings.findByStatusAndDrawAtLessThanEqualOrderByDrawingIdAsc(

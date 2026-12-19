@@ -4,13 +4,15 @@
 
 **Contributor**: Nam Vu
 
-**Status**: Draft v0.1
+**Status** — Reference architecture and implementation snapshot, 2026-12-19
+
+> **Scope of validation.** The [deployment profiles](deployments/README.md) exercise three simulated banks with seven services, Kafka and four PostgreSQL databases. Bank A uses VND, B uses USD and C uses THB. The default Compose stack remains a single-program compatibility fixture. See the [operator guide](USER-GUIDE.md) for protected requests and the [test strategy](supporting-artifacts/test-strategy.md) for evidence and open checks. Production BEP, IAM, mTLS, managed infrastructure, DR and service levels below are target requirements. No live bank has been certified.
 
 ---
 
 ## Table of Contents
 
-1. [Context & Objectives](#1-context--objectives)
+1. [Context & Objectives](#1-context-objectives)
 2. [Architectural Principles](#2-architectural-principles)
 3. [Business Architecture](#3-business-architecture)
 4. [Application Architecture](#4-application-architecture)
@@ -18,8 +20,8 @@
 6. [Technology Architecture](#6-technology-architecture)
 7. [Cross-cutting Concerns](#7-cross-cutting-concerns)
 8. [Touchpoints with Bank's Ecosystem](#8-touchpoints-with-banks-ecosystem)
-9. [Risks & Cross-Team Dependencies](#9-risks--cross-team-dependencies)
-10. [Next Steps — C4 Roadmap & Supporting Artifacts](#10-next-steps--c4-roadmap--supporting-artifacts)
+9. [Risks & Cross-Team Dependencies](#9-risks-cross-team-dependencies)
+10. [Next Steps — C4 Roadmap & Supporting Artifacts](#10-next-steps-c4-roadmap-supporting-artifacts)
 
 ---
 
@@ -42,10 +44,10 @@ The platform must:
 
 **In-Scope (v1)**:
 
-- Single seeded Program (name set per deployment in `deployments/<bank>/DEPLOYMENT.md`) — with the architecture treating `Program` as a first-class aggregate (multi-program ready).
+- One default program in the compatibility stack. Bank profiles can exercise one, three or two active programs respectively. Each program has separate membership and a separate ledger history.
 - **Member lifecycle**: self-service opt-in via the Mobile Banking App, T&Cs acceptance, opt-out, reactivation.
 - **Earning Framework** with configurable Earn Source registry; v1 launch consumes **`CardSpendPosted`** (Payment Hub) and **`MemberOptedIn`** (internal welcome bonus). Additional sources (transfers, bill payments, balance-held, referrals, etc.) are *modelled* and admin-activatable as their producer-side events become available.
-- **Earning Rule** authoring (constrained JSON DSL + decision-table BEP UI) per Earn Source per Program, with rule conflict resolution by summing and per-rule + per-source caps.
+- **Earning Rule** authoring (constrained JSON DSL + decision-table BEP UI) per Earn Source per Program, with additive v1 rules, grouped v2 benefits and source caps.
 - **Point Ledger** (append-only, dual-balance: Qualifying + Redeemable) with FIFO expiry (default 24 months from earn date, Tier-overridable).
 - **Tier framework**: Program-configurable Tier Ladder + Qualifying Metric (LIFETIME / ROLLING_12_MONTHS / CALENDAR_YEAR — v1 default ROLLING_12).
 - **Reward Catalogue** with 4 Reward Types live at v1: `CASHBACK_TO_CASA`, `BILL_PAYMENT_VOUCHER`, `THIRD_PARTY_VOUCHER`, `SWEEPSTAKES_ENTRY`. Reward Type framework supports also `MATERIAL_GOODS`, `CHARITY_DONATION`, `TIER_BOOST` (not activated in v1).
@@ -64,7 +66,7 @@ The platform must:
 - **BI-driven eligibility evaluation** — opt-in is universal in v1. Data model leaves an `eligibility_status` field defaulting to `ELIGIBLE` as an extension point.
 - **`MATERIAL_GOODS`** and **`CHARITY_DONATION`** Reward Types (physical fulfillment, charity-partner integration).
 - **Multi-region active-active** deployment (cross-region warm standby is in-scope).
-- **Multi-program activation** (the model supports it; v1 ships exactly one Program seeded). The API contract is forward-compatible — every Points-bearing payload carries `program_id` from v1 even though clients ignore it until v2. The activation framework covers Program lifecycle authority, earn-event routing, cross-Program conversion (deferred), enrollment models, and primary-as-UX-construct.
+- **Cross-program conversion** and shared balances. Current processing selects each eligible program independently at transaction time.
 - **CS-rep-initiated opt-in** and **auto-opt-in** (legally risky in the v1 deployment's jurisdiction — without explicit consent; deployment-specific posture).
 - **Advanced fraud ML scoring** (v1 uses rule-based velocity + caps; ML-based scoring is v2).
 
@@ -78,14 +80,14 @@ The following principles govern all design decisions. Each is **opinionated and 
 
 | # | Principle | Implication |
 |---|---|---|
-| **P1** | **Loyalty as a Satellite Domain** | Loyalty consumes producer-emitted domain events from the Host Bank Platform (Payment Hub, Core Banking Adapter, Customer Service). It never sits on the critical payment path and never owns customer PII. The HBP is the System of Record for Customer identity; the core banking system for bank balance; Payment Hub for payments. Loyalty owns Points, Tiers, Rewards. |
+| **P2** | **Configuration ownership** | Core owns bank identity mapping, program terms and tiers. Earning owns sources, caps and rule definitions. Redemption owns reward terms and adapters. Campaign owns drawings. Admin supports selected operations. The [v2 policy service](dsl/business-policies.md) evaluates earning and pins grant terms. Each domain service retains its own financial constraints. New fulfillment types still require development. |
 | **P2** | **Config-Driven Extensibility** | Earn Sources, Earning Rules, Reward Types, Rewards, Tiers, Campaigns are all **first-class registry/catalog entities managed by admins through BEP** — never hardcoded enums in code. Adding a new rule or reward to react to business needs must be a config push, not an engineering cycle. New Earn Sources whose underlying Domain Event already exists are config-only; ones that need new producer events still require cross-team work. |
 | **P3** | **Bounded Contexts with No Shared Models** | Loyalty's 8 bounded contexts (Membership, Ledger, Earning, Reward, Fulfillment, Campaign, Integration Bridge, BFF) own their own data. No cross-service Postgres joins. Cross-context interaction is via Kafka events or domain APIs only. Managed-Postgres-per-service is enforced infrastructurally to make this physical. |
 | **P4** | **Domain Events over CDC for Cross-Team Integration** | Earn integration with Payment Hub and Core Banking Adapter uses **explicit, producer-owned, versioned domain events** on Kafka — not database CDC tailing. The event contract is the boundary; the producer's DB schema is not Loyalty's concern. |
 | **P5** | **Append-Only Ledger as Source of Truth for Points** | The Point Ledger is the immutable source of truth for every Point movement. Corrections are *new compensating entries*, never UPDATE/DELETE. Balance columns on `Member` are projections — single-writer (the Ledger Service), maintained atomically with each insert. Idempotency-key is mandatory on every entry. |
 | **P6** | **Two-Phase Redemption** | Every Redemption is `reserve()` → `commit()` / `release()`. Reservations live in a separate `point_reservation` table (transient state — *not* immutable Ledger entries). Only `commit()` writes a permanent `Redeemed` Ledger Entry. Fulfillment Adapters implement a uniform three-method interface regardless of sync/async fulfillment latency. |
 | **P7** | **Anti-Corruption Layer for All External Systems** | Payment Hub, the Core Banking Adapter, Customer Service, the Authentication Service, `notification-service`, and partner systems (3rd-party voucher provider) are all reached only via internally-owned adapters that translate external schemas into Loyalty's domain language. No internal service imports a vendor SDK directly. |
-| **P8** | **Approval (4-eyes) for All BEP Money-Equivalent Actions, via BEP's Workflow** | Every BEP-initiated money-equivalent action (manual adjustment; economic config activation) requires approval. Loyalty does **not** implement maker-checker — it delegates routing, Job Roles, 4-eyes, and caps to the bank's existing **BEP Approval Workflow**, exposing a generic *create approval-request → confirm* integration and storing a `bep_approval_ref`. |
+| **P8** | **Independent approval** | BEP routes decisions. Admin verifies the actor and program. Core enforces distinct maker and checker identities, verifies bank evidence in protected deployments and records application or review. |
 | **P9** | **Loyalty is Tier-2: Mobile App Must Degrade Gracefully** | Loyalty's uptime target is **99.95%**, deliberately one tier below the Host Bank Platform's 99.99%. The Mobile Banking App must show cached loyalty balance with a "last updated" timestamp, suppress the Redeem CTA, and never block any critical-path flow on a Loyalty BFF call when Loyalty is unavailable. This is a contract, not a slide-deck NFR. |
 | **P10** | **Cloud-Native, Container-First, GitOps-Deployed** | Loyalty runs on a dedicated managed-Kubernetes cluster (sister to the Host Bank Platform's, not shared), GitOps-deployed via a GitOps controller from the platform's source-control system. All services are containerized, all infrastructure is declared as code. Observability is instrumented from day one with the same stack the Host Bank Platform uses (Loki, Prometheus, Grafana). (v1 HBP deployment: AWS EKS + ArgoCD + GitLab + Terraform — see `deployments/hbp/DEPLOYMENT.md`.) |
 
@@ -99,7 +101,7 @@ The Digital Loyalty business capability tree consists of seven Level-1 capabilit
 
 | Level-1 Capability | Level-2 Sub-Capabilities | Build Priority |
 |---|---|---|
-| **Program Management** | Program Setup; Tier Ladder Configuration; Qualifying Metric Selection; Program T&Cs Management; Program Lifecycle (draft / live / closed) | **v1 — Build (single program seeded)** |
+| **Program Management** | Program registry, tiers, terms, currency, calendar and effective dates | **Implemented through profiles, Core migrations and scoped APIs** |
 | **Member Management** | Opt-In / Opt-Out; T&Cs Acceptance & Versioning; Member Profile & Preferences; Tier State; Eligibility Status (extension point); Member Search & Detail (BEP) | **v1 — Build** |
 | **Points & Ledger** | Earning Calculation; Ledger Posting; Balance Projection (Redeemable + Qualifying); Reservation Lifecycle; Expiry Processing (FIFO); Idempotency & Replay; Refund Clawback | **v1 — Build (core)** |
 | **Earning Framework** | Earn Source Registry; Earning Rule Authoring (DSL + Decision Table); Rule Engine; Rule Conflict Resolution; Caps (per-Rule, per-Source, per-Member); Rule Sandbox / Dry-Run | **v1 — Build** |
@@ -300,36 +302,21 @@ end note
 
 ```plantuml
 @startuml RedemptionStateMachine
-title Redemption — Lifecycle State Machine
-
-[*] --> PENDING_RESERVATION : Member taps Redeem\n(idempotency key submitted)
-
-PENDING_RESERVATION --> RESERVED : Points + inventory\nreserved atomically
-PENDING_RESERVATION --> REJECTED : Insufficient points,\ninventory out,\nor not eligible
-
-RESERVED --> FULFILLING : Fulfillment Adapter\ninvoked
-
-FULFILLING --> COMMITTED : Adapter returns success;\nRedeemed Ledger Entry\nwritten
-FULFILLING --> RELEASED : Adapter returns failure\nor timeout
-FULFILLING --> RELEASED : Reservation TTL expired
-
+skinparam shadowing false
+title Redemption lifecycle
+[*] --> RESERVED
+RESERVED --> RECONCILING : protected cashback
+RESERVED --> FULFILLING : ordinary fulfillment
+RESERVED --> RELEASED : cancelled
+RESERVED --> FAILED : preparation failed
+RECONCILING --> COMMITTED : bank paid and Core committed
+RECONCILING --> FAILED : confirmed failure
+FULFILLING --> COMMITTED : delivered
+FULFILLING --> RELEASED : timeout or cancellation
+FULFILLING --> FAILED : fulfillment failed
 COMMITTED --> [*]
-REJECTED --> [*]
+FAILED --> [*]
 RELEASED --> [*]
-
-note right of FULFILLING
-  Sub-second for sync adapters
-  (Cashback, Bill-Payment Voucher,
-  Sweepstakes Entry).
-  Multi-second to minutes for
-  3rd-Party Voucher partner API.
-end note
-
-note left of RELEASED
-  Compensating action returns
-  reserved points + inventory.
-  No permanent Ledger Entry written.
-end note
 @enduml
 ```
 
@@ -341,23 +328,19 @@ end note
 
 ```plantuml
 @startuml ReservationStateMachine
-title Reservation — Lifecycle State Machine
-
-[*] --> HELD : reserve() succeeded
-
-HELD --> COMMITTED : commit() — Redeemed\nLedger Entry written
-HELD --> RELEASED : release() — fulfillment failed
-HELD --> RELEASED : TTL expired\n(sweeper job)
-
+skinparam shadowing false
+title Core reservation lifecycle
+[*] --> HELD : ordinary
+[*] --> RECONCILING : protected bank order
+HELD --> COMMITTED : fulfilled
+HELD --> RELEASED : cancelled or expired
+RECONCILING --> COMMITTED : payment verified
+RECONCILING --> RELEASED : declined or cancelled before dispatch
+note right of RECONCILING
+  No TTL release while payment is uncertain
+end note
 COMMITTED --> [*]
 RELEASED --> [*]
-
-note right of HELD
-  Effective Redeemable Balance =
-    Member.redeemable_balance −
-    SUM(reservedPoints WHERE status = HELD)
-  Mobile shows the effective balance.
-end note
 @enduml
 ```
 
@@ -763,7 +746,7 @@ Only components requiring **special architectural attention** are detailed here.
 |---|---|---|---|
 | **Membership Aggregate** | `loyalty-core` | Owns Program, Member, opt-in lifecycle, T&Cs versioning, Tier projection. | Single writer to `Member`. Tier is a projection of the Ledger + Program config, not a separate service. |
 | **Point Ledger** | `loyalty-core` | Append-only ledger of all Point movements (Qualifying + Redeemable deltas). | **Source of truth for Points.** Immutable. `(sourceRef, entryType)` uniqueness enforces idempotency. |
-| **Point Reservation Table** | `loyalty-core` | Transient holds on Redeemable Balance during the two-phase redemption flow. | Separate table — not part of the immutable Ledger. TTL sweeper auto-releases stale `HELD` rows. |
+| **Point Reservation Table** | `loyalty-core` | Ordinary and protected holds on redeemable points. | The sweeper releases expired `HELD` rows. A protected `RECONCILING` hold survives its TTL until the order is settled. |
 | **Point Cohort Projection** | `loyalty-core` | Tracks per-`Earned` cohort consumption to support FIFO expiry. | Rebuildable from Ledger. Used only by Expiry Job and FIFO redemption matcher. |
 | **Earn Source Registry** | `loyalty-earning` | Catalogue of supported Earn Sources. **v1 catalogue is fixed at five active sources**: `CARD_SPEND`, `BILL_PAYMENT`, `FUND_TRANSFER` (also routes `P2P_TRANSFER` + `QR_PAYMENT` via canonical-`paymentType` DSL discrimination), `TOPUP`, `TERM_DEPOSIT_OPENED` — plus `PAYMENT_COMPLETED` as inactive fallback for unmapped producer `paymentType` values, and `MANUAL_ADJUSTMENT` for Maker-Checker adjustments. Engagement (`OPT_IN_BONUS`, `PROFILE_COMPLETED`, etc.), state-derived (`MIN_BALANCE_HELD`, `BALANCE_THRESHOLD`), and `REFERRAL_COMPLETED` are **deferred**. | First-class entity; adding a new source whose Domain Event already exists is config-only; deferred families need their own decision before activation. |
 | **Rule Engine** | `loyalty-earning` | Interprets the constrained JSON DSL; evaluates active Earning Rules against incoming Earn Events; computes deltas; calls Ledger API. | **No Drools / no scripted runtime**. Stateless except for rule cache and rate-limit counters. |
@@ -773,7 +756,7 @@ Only components requiring **special architectural attention** are detailed here.
 | **Campaign Aggregate** | `loyalty-campaign` | Bundles time-bounded Earning Rules + Rewards + targeting; manages Drawing for sweepstakes. | Coordinates with Earning and Reward services to activate/deactivate Campaign content. |
 | **Integration Bridge** | `loyalty-integration-bridge` | **Ingress gateway**: consumes the **Loyalty-authored** inbound contract `loyalty.ingress.*` (which each Host Bank's own adapter produces — the adapter, not the Bridge, absorbs bank-native schemas), validates it against the bundled JSON Schema (invalid → per-channel DLQ), stamps the canonical `source`, and re-emits Canonical Loyalty Events. Portability now comes from every bank conforming to the contract; the per-bank YAML mapping seam moved bank-side. Also hosts the cross-cutting consumers (Velocity Anomaly, voucher webhook). | **Stateless, no database.** Customer-scoped output (no member/program resolution — that is `loyalty-earning`'s job). Idempotent producer; downstream dedups by `eventId`. Unmapped discriminator values use `EMIT_FALLBACK_AND_ALERT`. |
 | **Maker-Checker Workflow** | `loyalty-admin-bff` + `loyalty-core` | All Manual Adjustments require disjoint maker + checker. Both identities populated on the `Adjusted` Ledger Entry. | Per-role caps. |
-| **Velocity Anomaly Consumer** | `loyalty-integration-bridge` | Streaming consumer of Ledger events flagging unusual earn rates per Member. | Non-blocking; emits alerts to fraud ops queue. |
+| **Velocity Anomaly Consumer** | `loyalty-integration-bridge` | Checks the rate of translated earn events per customer. | Core consumes the alerts and stores one record per matching membership. |
 
 ### 4.4 Anti-Corruption Layer Pattern
 
@@ -877,7 +860,7 @@ end note
 
 ### 4.5 Two-Phase Redemption Pattern
 
-The unified redemption flow used by every Reward Type, regardless of fulfillment latency.
+Ordinary reservations use this flow. Cashback has a protected hold and a separate recovery path in §4.6.2.
 
 <p align="center">
   <img src="images/TwoPhaseRedemption.svg" alt="">
@@ -968,49 +951,51 @@ End-to-end target: **95% of Earn Events credit Points within 10 seconds of the o
 
 ```plantuml
 @startuml EarningHappyPath
-title Earning — Happy Path (Card Spend)
-
-actor Member
-participant "Mobile Banking App\n(passive)" as App
-participant "Card System" as Card
-participant "Payment Hub" as PH
-queue "loyalty.ingress.card_spend.v1" as K1
-participant "loyalty-integration-bridge" as Bridge
-participant "loyalty-earning\n(Rule Engine)" as Earn
-participant "loyalty-core\n(Ledger)" as Ledger
-queue "loyalty.earning.points_earned.v1" as K2
-participant "notification-service" as Notif
-
-Member -> Card : POS / online card spend
-Card -> PH : Transaction completes
-PH -> PH : Settle, post to core banking
-PH -> K1 : bank-side adapter publishes\nloyalty.ingress.card_spend.v1\n{eventId, customerId, occurredAt,\namount, currency, mcc, merchantId}\n(adapter is bank-owned)
-
-K1 -> Bridge : consume
-Bridge -> Bridge : validate JSON Schema\n(invalid → DLQ),\nstamp source=CARD_SPEND\n(no member/program resolution)
-Bridge -> Earn : EarnEvent (customer-scoped)\n{eventId, customerId,\nsource=CARD_SPEND, payload=...}
-
-Earn -> Earn : Resolve customerId → Member(s),\nbroadcast to each enrolled Program;\nper (programId, source=CARD_SPEND) look up\nactive Earning Rules, evaluate, compute deltas
-
-loop For each matching rule
-  Earn -> Ledger : appendEntry({\n  memberId, programId,\n  qualifying_delta=+N,\n  redeemable_delta=+N,\n  entryType=Earned,\n  sourceRef=eventId+":rule:"+ruleId,\n  expires_at=now()+programExpiry,\n  ruleId})
-  Ledger -> Ledger : Insert Ledger row\nUpdate Member.qualifying_balance,\nMember.redeemable_balance\nUpdate Point Cohort projection
-  Ledger --> Earn : entryId
+hide footbox
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 13
+skinparam titleFontSize 19
+skinparam titleFontColor #102F47
+skinparam sequence {
+  ArrowColor #156A78
+  LifeLineBorderColor #92A8B0
+  ParticipantBackgroundColor #EDF7F6
+  ParticipantBorderColor #337B7B
+  ParticipantFontColor #15394C
+  ParticipantFontStyle bold
+  GroupHeaderFontColor #173450
+  GroupBackgroundColor #F3F6FA
+}
+title Accrual by program at transaction time
+participant Bridge
+participant Earning
+database "Earning DB" as db
+participant Core
+queue Kafka
+Bridge -> Kafka : Canonical event and original time
+Kafka -> Earning : Deliver event
+Earning -> db : Record and compare source ID and payload
+alt No saved snapshot
+  Earning -> Core : Resolve memberships at occurredAt
+  Core --> Earning : Eligible targets and tier multipliers
+  Earning -> db : Freeze targets, rules and source caps
+else Snapshot exists
+  Earning -> db : Read original target set
 end
-
-Earn -> K2 : publish PointsEarned\n{memberId, programId, totalDelta,\nentryIds, sourceEventId}
-
-K2 -> Notif : consume → send in-app push\n"You earned X points!"
-Notif -> Member : Push notification
-
-note over Earn, Ledger
-  Idempotency invariant: if eventId
-  has already been processed, the
-  UNIQUE constraint on
-  (sourceRef, entryType) makes the
-  ledger insert a no-op silently.
-end note
-
+alt No eligible program
+  Earning -> Core : Record no-target receipt
+else Eligible programs
+  loop Each incomplete program
+    Earning -> db : Commit cap use and pending grant set
+    Earning -> Core : POST /ledger/earn-events
+    Core -> Core : Post grants, persist receipt and check refunds
+    Core --> Earning : Entry IDs or empty receipt
+    Earning -> db : Acknowledge and stage event for posted grants
+  end
+end
+Earning -> Kafka : Publish outbox and await broker acknowledgment
 @enduml
 ```
 
@@ -1018,9 +1003,9 @@ end note
 - `CardSpendPosted` published → `PointsEarned` Ledger entries written: **p95 < 10s, p99 < 30s**
 - Customer push notification arrival: **< 10s** after `PointsEarned`
 
-#### 4.6.2 Redemption — Cashback to CASA (Sync)
+#### 4.6.2 Redemption — Cashback to CASA and pending settlement
 
-End-to-end target: **`reserve()` + `commit()` complete within 1.5 s p95 for sync adapters.**
+A synchronous response has a p95 target of 1.5 seconds. A missing response leaves the order pending. Check the original bank order before any settlement attempt. Keep the hold when the outcome is uncertain. A confirmed decline or cancellation before dispatch permits release.
 
 <p align="center">
   <img src="images/RedemptionCashback.svg" alt="">
@@ -1028,45 +1013,51 @@ End-to-end target: **`reserve()` + `commit()` complete within 1.5 s p95 for sync
 
 ```plantuml
 @startuml RedemptionCashback
-title Redemption — Cashback to CASA (Sync Adapter)
-
-actor Member
-participant "Mobile Banking App" as App
-participant "loyalty-mobile-bff" as BFF
-participant "loyalty-redemption\n(Reward Orchestrator)" as Reward
-participant "loyalty-core\n(Ledger)" as Ledger
-participant "CashbackAdapter" as Adp
-participant "Payment Hub" as PH
-queue "loyalty.* Kafka" as K
-participant "notification-service" as Notif
-
-Member -> App : Tap "Redeem $5 cashback"\n(reward costs 5000 points)
-App -> BFF : POST /redeem\n{rewardId, idempotencyKey}\nAuthorization: Bearer <JWT>
-BFF -> BFF : Validate JWT (Authentication Service),\ncheck high-value threshold:\n$5 < $50 → no tx-PIN required
-
-BFF -> Reward : redeem(rewardId, memberId,\nidempKey)
-Reward -> Reward : Reward.eligibility check\n(tier, segment, validity, cap)
-Reward -> Ledger : reserve(memberId,\npoints=5000, idempKey)
-Ledger -> Ledger : effective_balance check\n(must be >= 5000 + held)\nInsert point_reservation\n(status=HELD)
-Ledger --> Reward : reservationId
-
-Reward -> Adp : adapter.commit(\n  reservationId, rewardId,\n  fulfillmentParams={\n    amount: 5.00,\n    currency: USD,\n    targetCASA: <customer's primary CASA>\n  })
-Adp -> PH : disburse(customerId,\namount=5 USD, idempKey)
-PH -> PH : Credit Customer's CASA\n(via core banking)
-PH --> Adp : success(txnRef)
-Adp --> Reward : success(txnRef)
-
-Reward -> Ledger : commit(reservationId, externalRef=txnRef)
-Ledger -> Ledger : Insert Redeemed Ledger Entry\n(qualifying_delta=0,\nredeemable_delta=-5000,\nsourceRef=reservationId)\nMark reservation COMMITTED
-Ledger --> Reward : committed
-
-Reward -> K : publish RedemptionCompleted
-Reward --> BFF : 200 OK\n{status=COMPLETED, txnRef}
-BFF --> App : 200 OK
-
-K -> Notif : consume
-Notif -> Member : Push: "5 USD cashback credited"
-
+hide footbox
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 13
+skinparam titleFontSize 19
+skinparam titleFontColor #102F47
+skinparam sequence {
+  ArrowColor #156A78
+  LifeLineBorderColor #92A8B0
+  ParticipantBackgroundColor #EDF7F6
+  ParticipantBorderColor #337B7B
+  ParticipantFontColor #15394C
+  ParticipantFontStyle bold
+  GroupHeaderFontColor #173450
+  GroupBackgroundColor #F3F6FA
+}
+title Cashback with a recoverable bank order
+participant Mobile
+participant Redemption
+participant Core
+participant "Bank adapter" as Bank
+Mobile -> Redemption : Program, reward, account, key and proof
+Redemption -> Bank : Verify ownership and step-up in protected mode
+Redemption -> Redemption : Save order ID, terms and inventory claim
+Redemption -> Core : Reserve points for the same order
+Core --> Redemption : Protected hold
+Redemption -> Redemption : Persist dispatch claim
+Redemption -> Bank : Submit order once
+alt Unknown or pending outcome
+  Redemption --> Mobile : 202 pending
+  loop Until a decision or manual review
+    Redemption -> Bank : Look up the original order
+  end
+end
+alt Confirmed paid
+  Redemption -> Core : Commit the matching reservation
+  Core --> Redemption : Ledger entry
+  Redemption -> Redemption : Complete and enqueue terminal event
+else Confirmed decline
+  Redemption -> Core : Release the matching reservation
+  Redemption -> Redemption : Return inventory and record failure
+else Unresolved
+  Redemption -> Redemption : Keep the hold and expose a review case
+end
 @enduml
 ```
 
@@ -1140,6 +1131,8 @@ end
 
 #### 4.6.4 Refund Clawback (PaymentReversed)
 
+A refund references the original transaction. Core can receive it first, wait for receipts and process each original program independently. A purchase made before enrollment stays ineligible even when delivered after enrollment. The recorded no-target result resolves the refund without a debit. Partial refunds apply only the incremental reversal against recorded grants.
+
 When Payment Hub emits a `PaymentReversed` event for a payment that previously earned Points, Loyalty claws back the originally-earned Points — even if the Member has already spent them (Redeemable Balance may go negative).
 
 <p align="center">
@@ -1148,46 +1141,44 @@ When Payment Hub emits a `PaymentReversed` event for a payment that previously e
 
 ```plantuml
 @startuml RefundClawback
-title Refund Clawback — PaymentReversed Handling
-
-participant "Payment Hub" as PH
-queue "loyalty.ingress.reversal.v1" as K1
-participant "loyalty-integration-bridge" as Bridge
-queue "loyalty.payment.reversed.v1" as K2
-participant "loyalty-core\n(Ledger + Reversal Consumer)" as Ledger
-queue "loyalty.ledger.points_clawed_back.v1" as K3
-participant "notification-service" as Notif
-actor Member
-
-PH -> K1 : bank-side adapter publishes\nloyalty.ingress.reversal.v1\n{originalEventId, reversalEventId,\ncustomerId, amount, reversedAt}\n(adapter is bank-owned)
-
-K1 -> Bridge : consume
-note right of Bridge
-  Validate + emit canonical reversal
-  (no stream-join, no member resolution).
-  Customer-scoped; core matches by
-  source_ref.
-end note
-Bridge -> K2 : ReversalEvent (customer-scoped)\n{customerId, originalEventId,\nreversalEventId, ...}
-
-K2 -> Ledger : consume (Reversal Consumer)
-Ledger -> Ledger : queryEntriesBySourceRef(\n  sourceRef LIKE\n  "<originalEventId>:rule:%")\n(its own ledger — all Programs)
-
-loop For each original Earned entry (any Program)
-  Ledger -> Ledger : appendEntry({\n  memberId, programId,\n  qualifying_delta=-original_qd,\n  redeemable_delta=-original_rd,\n  entryType=Reversed,\n  sourceRef=reversalEventId+":entry:"+originalEntryId})\nbalance may go NEGATIVE (allowed)
+hide footbox
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 13
+skinparam titleFontSize 19
+skinparam titleFontColor #102F47
+skinparam sequence {
+  ArrowColor #156A78
+  LifeLineBorderColor #92A8B0
+  ParticipantBackgroundColor #EDF7F6
+  ParticipantBorderColor #337B7B
+  ParticipantFontColor #15394C
+  ParticipantFontStyle bold
+  GroupHeaderFontColor #173450
+  GroupBackgroundColor #F3F6FA
+}
+title Cumulative refunds against posted grants
+participant Bridge
+participant Core
+database Ledger
+participant "Operations" as Ops
+Bridge -> Core : Reversal ID, source ID, identity and amount
+Core -> Ledger : Lock source and compare prior refund evidence
+alt Source or program receipt still pending
+  Core -> Ledger : Record WAITING for missing work
+else No eligible targets
+  Core -> Ledger : Record NO_POINTS
+else Conflicting or insufficient evidence
+  Core -> Ledger : Preserve REJECTED or REVIEW reason
+  Ops -> Core : Inspect refund queue
+else Complete grant evidence
+  loop Each original program and grant
+    Core -> Core : Calculate cumulative share after caps
+    Core -> Ledger : Append only the additional reversal
+  end
+  Core -> Ledger : Mark applied and retain source links
 end
-
-Ledger -> K3 : publish PointsClawedBack
-K3 -> Notif : consume
-Notif -> Member : Push: "Some points were\nreversed due to a refund."
-
-note over Ledger
-  Core-driven: core reverses its OWN
-  entries — single-writer (P5), per-Program coverage
-  automatic. Negative balance intentional; Member
-  cannot redeem until balance ≥ 0.
-end note
-
 @enduml
 ```
 
@@ -1256,7 +1247,9 @@ end note
 @enduml
 ```
 
-#### 4.6.6 Manual Point Adjustment — BEP-delegated approval
+#### 4.6.6 Manual adjustments and draft activation
+
+A checker must be different from the maker. A confirmed adjustment and its ledger entry commit in one Core transaction. A draft activation also needs an application receipt from Earning or Redemption. Retry an interrupted confirmation with the same checker and proof. Changed terms require review. The response exposes the public reference, never the bank proof.
 
 <p align="center">
   <img src="images/MakerCheckerFlow.svg" alt="">
@@ -1264,41 +1257,51 @@ end note
 
 ```plantuml
 @startuml MakerCheckerFlow
-title Manual Point Adjustment — delegated to BEP Approval Workflow
-
-actor "CS Maker\n(BEP user)" as Maker
-participant "BEP\n(Approval Workflow:\nJob Roles, 4-eyes, caps)" as BEP
-participant "loyalty-admin-bff" as ABFF
-participant "loyalty-core\n(Ledger)" as Core
-queue "loyalty.ledger.* Kafka" as K
-participant "notification-service" as Notif
-
-== Raise ==
-Maker -> BEP : Submit adjustment\n{memberId, +/-N points, reason, caseRef}
-BEP -> ABFF : POST /approval-requests\n{type=ADJUSTMENT, payload}
-ABFF -> Core : createApprovalRequest(payload)
-Core -> Core : Insert approval_request\n(status=PENDING)
-Core --> ABFF : requestId
-ABFF --> BEP : requestId (PENDING)
-
-== Approve (entirely inside BEP) ==
-note over BEP
-  BEP's Approval Workflow routes per its
-  Job Roles, enforces 4-eyes (distinct
-  approver) and per-role caps. Loyalty
-  does none of this.
-end note
-
-== Confirm ==
-BEP -> ABFF : POST /approval-requests/{id}/confirm\n{decision=APPROVED, bepApprovalRef}\n(mTLS + verifiable BEP assertion)
-ABFF -> Core : confirm(requestId, bepApprovalRef)
-Core -> Core : Begin DB txn:\n  1. Insert Adjusted Ledger Entry\n     (deltas, sourceRef="manual:"+requestId,\n      approval_request_id=requestId)\n  2. Update member_program balances\n  3. approval_request -> APPLIED\n     (bep_approval_ref)\nCommit
-Core -> K : publish ManualAdjustmentApplied
-Core --> ABFF : applied
-ABFF --> BEP : Approved & applied
-
-K -> Notif : (configurable) notify\nMember of adjustment
-
+hide footbox
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 13
+skinparam titleFontSize 19
+skinparam titleFontColor #102F47
+skinparam sequence {
+  ArrowColor #156A78
+  LifeLineBorderColor #92A8B0
+  ParticipantBackgroundColor #EDF7F6
+  ParticipantBorderColor #337B7B
+  ParticipantFontColor #15394C
+  ParticipantFontStyle bold
+  GroupHeaderFontColor #173450
+  GroupBackgroundColor #F3F6FA
+}
+title Independent approval and recovery
+actor Maker
+participant Admin
+participant Core
+participant "Bank IAM" as IAM
+actor Checker
+participant "Draft owner" as Owner
+Maker -> Admin : Request draft activation
+Admin -> Core : Authenticated actor and target
+Core -> Owner : Read draft, program and revision
+Core -> Core : Store PENDING request
+Core --> Admin : Request ID
+Admin --> Maker : 202 pending
+Checker -> Admin : Decision and bank proof
+Admin -> Core : Verify program and checker role
+Core -> Core : Reject self-approval or changed revision
+Core -> IAM : Validate bound proof when configured
+alt Approved activation
+  Core -> Core : Commit APPLYING with proof fingerprint
+  Core -> Owner : Check activation receipt
+  opt No receipt and revision still current
+    Core -> Owner : Activate with request ID and expected version
+  end
+  Core -> Core : Record APPLIED or REVIEW after conflict
+else Rejected
+  Core -> Core : Record REJECTED and audit
+end
+Core --> Admin : State and public reference
 @enduml
 ```
 
@@ -1726,7 +1729,7 @@ RDS ..> DRTopology : async replication
 | 16 | Point Expiry | **Fixed expiry from earn date with FIFO consumption + Tier-level overrides** | Industry standard; auditable; bounded liability |
 | 17 | Service Decomposition | **8 bounded contexts deployed as 7 services (hybrid)** | Membership + Ledger share txn boundary; Earning, Reward+Fulfillment, Campaign, Bridge isolated; 2 BFFs |
 | 18 | Availability Tier | **Tier-2: 99.95% with mobile graceful-degradation contract** | Loyalty is not on critical payment path; mobile must degrade cleanly |
-| 19 | Manual Adjustments | **Approval delegated to BEP's Approval Workflow (4-eyes/roles/caps); negative balances allowed on clawback** | Reuse the bank's existing approval engine; clean balance invariant on reversal |
+| 19 | Manual Adjustments | **Independent approval with bank evidence** | BEP routes decisions. Core checks separation and posts an adjustment once. A clawback can make the balance negative. |
 | 20 | DR Posture | **Cross-region warm standby (Sydney); RPO 15 min / RTO 60 min** | Loyalty is tier-2; tighter targets would 3× infra cost for marginal value |
 
 ---
@@ -1768,9 +1771,9 @@ Gateway ..> Audit
 ```
 
 **Authentication & Authorization:**
-- **Customer:** Reuse the Authentication Service `retail-banking` realm. Loyalty BFFs validate the JWT issued by the HBP's OAuth flow. No separate login for loyalty.
-- **Bank employee (BEP):** Authentication Service, `business-employee-portal` realm. Loyalty-specific roles: `loyalty-admin`, `loyalty-cs-maker`, `loyalty-cs-checker`, `loyalty-campaign-manager`, `loyalty-fraud-ops`, `loyalty-readonly`.
-- **Service-to-service:** mTLS within the managed-Kubernetes cluster.
+- **Customer.** The protected Mobile BFF validates the bearer through the bank context service, matches both identity headers and resolves the member for the requested program. Protected cashback also verifies the account and step-up proof.
+- **Employee.** Protected Admin derives roles and program grants from IAM. Caller identity query parameters are disabled. The lab uses an opaque bearer and simulated IAM. Integration with the bank’s token issuer and BEP is a rollout dependency.
+- **Service-to-service.** The target is mTLS inside the managed cluster. Isolate internal APIs and IAM service credentials in the lab.
 - **High-value redemption:** transaction-PIN re-auth via the Authentication Service for cashback > USD 50 (configurable per Program).
 - **Manual adjustments:** Maker-Checker workflow with per-role caps.
 
@@ -1825,7 +1828,7 @@ Gateway ..> Audit
 - **Source-Aggregate Caps** per Earn Source per Program (e.g. 1,000 points/day/Member from `CARD_SPEND`).
 - **Per-Rule Caps** authored by BEP within the DSL.
 - **Per-Member Daily Cap** at the Program level (configurable hard ceiling).
-- **Velocity Anomaly Consumer** in `loyalty-integration-bridge` flags unusual earn rates per Member (1-hour vs 30-day average); writes to a fraud-ops review queue.
+- **Velocity alerts.** Bridge monitors translated earn events. Core projects alerts by member and Admin authorizes each program-filtered read.
 - **Refund Clawback** triggered by `PaymentReversed` Domain Events; written as compensating Ledger Entries.
 - **Negative Balance Policy** — allowed. Member cannot redeem until balance ≥ 0; CS may issue a goodwill Adjusted entry via Maker-Checker.
 - **Transaction-PIN re-auth** via the Authentication Service for high-value redemptions (default threshold: cashback > USD 50; configurable per Program).
@@ -1890,7 +1893,7 @@ A C4 Level 2 Container diagram, maintained at [`docs/c4/level-2-containers.md`](
 - Transport on every edge (REST/JSON, Kafka topic, JDBC, OIDC) — the mechanism deliberately omitted at L1.
 
 ### 10.3 C4 Level 3 — Component Diagrams  ✅ Delivered
-One C4 Level 3 file per high-complexity service, maintained under [`docs/c4/`](../public/docs/c4/). Each file follows the same shape: Purpose & Scope → Reading the Diagrams → 2–3 PlantUML sub-views (static topology, hot path, scheduled/async) → Component Inventory → Owned Tables → External Edges Re-exposed from L2 → Invariants & Cross-References.
+One C4 Level 3 file per high-complexity service, maintained under [`docs/c4/`](https://github.com/batnam/rochallor-loyalty/tree/main/docs/c4). Each file follows the same shape: Purpose & Scope → Reading the Diagrams → 2–3 PlantUML sub-views (static topology, hot path, scheduled/async) → Component Inventory → Owned Tables → External Edges Re-exposed from L2 → Invariants & Cross-References.
 
 | Service | L3 file | Headline components |
 |---|---|---|
@@ -1898,22 +1901,22 @@ One C4 Level 3 file per high-complexity service, maintained under [`docs/c4/`](.
 | **`loyalty-earning`** | [`level-3-loyalty-earning.md`](c4/level-3-loyalty-earning.md) | Earn Source Registry, Rule Engine, DSL Interpreter, Cap Counter, Earn Event Consumer, Ledger Client, Outbox Relay |
 | **`loyalty-redemption`** | [`level-3-loyalty-redemption.md`](c4/level-3-loyalty-redemption.md) | Reward Catalogue, Eligibility Engine, Redemption Orchestrator (Saga), Adapter Framework / SPI + 4 Adapters (Cashback, Bill-Payment Voucher, 3rd-Party Voucher, Sweepstakes), Resume Consumer |
 | **`loyalty-campaign`** | [`level-3-loyalty-campaign.md`](c4/level-3-loyalty-campaign.md) | Campaign Aggregate, Drawing Aggregate, Entry Service, Drawing Scheduler, Winner Selection (seeded-RNG) |
-| **`loyalty-integration-bridge`** | [`level-3-loyalty-integration-bridge.md`](c4/level-3-loyalty-integration-bridge.md) | Per-producer Consumers + Translators (Payment Hub, Core Banking, Customer-Lifecycle), Velocity Anomaly Consumer, Refund Clawback Consumer, Voucher Webhook Endpoint, idempotent Kafka Producer |
-| **`loyalty-mobile-bff`** | [`level-3-loyalty-mobile-bff.md`](c4/level-3-loyalty-mobile-bff.md) | Caller Identity Resolver (JWT sub→customerId), Program/Reward/Campaign Controllers, three Anti-Corruption clients (Core/Redemption/Campaign), Upstream Error Handler, Problem Advice |
-| **`loyalty-admin-bff`** | [`level-3-loyalty-admin-bff.md`](c4/level-3-loyalty-admin-bff.md) | Employee Identity Resolver (sub + realm roles), Role Gate, six controllers (Members/Approvals/Earning Rules/Rewards/Campaigns/Fraud), six Anti-Corruption clients, Upstream Error Handler, Problem Advice |
+| **`loyalty-integration-bridge`** | [Integration Bridge](c4/level-3-loyalty-integration-bridge.md) | Versioned ingress validation, source translation, reversal forwarding, voucher callbacks and alerts |
+| **`loyalty-mobile-bff`** | [Mobile BFF](c4/level-3-loyalty-mobile-bff.md) | Verified identity, membership resolution, balance, opt-in and protected redemption with status lookup |
+| **`loyalty-admin-bff`** | [Admin BFF](c4/level-3-loyalty-admin-bff.md) | Employee context, program access, approval queue, draft activation, operations and error mapping |
 
 **BFFs now have L3 files too.** Earlier drafts omitted them — the BFFs are pure aggregation layers with no datastore and no Kafka. Once implemented as Spring services they acquired a distinct set of stateless components worth a component view: an identity-resolution seam (and, for the admin BFF, role gating), per-tag controllers, per-upstream Anti-Corruption clients, and an upstream-error translator. The L3 files document *how a request becomes a fan-out*; they have **no "Owned Tables" section** (neither BFF owns one).
 
 ### 10.4 Supporting Artifacts to Build
-- **Data Catalogue**  ✅ Delivered — Per-service, per-table logical data model with sensitivity classification, maintained at [`docs/data-catalogue.md`](supporting-artifacts/data-catalogue.md). Reconciles the conceptual model (§5.2) and the per-service L3 "Owned Tables" lists into a single per-table reference, and records the member/`member_program` split, the `shedlock`-everywhere and status-enum reconciliations.
-- **Full DDL**  ✅ Delivered — Per-service Flyway migrations embedded in [`data-catalogue.md` §10](supporting-artifacts/data-catalogue.md#10-embedded-ddl-full-sql) (`loyalty-core`, `loyalty-earning`, `loyalty-redemption`, `loyalty-campaign`; the integration bridge has no database). PostgreSQL 16; validated by applying each migration to a throwaway instance with `ON_ERROR_STOP`.
-- **Event Catalogue**  ✅ Delivered — Per-channel contract for every Loyalty Domain Event (15 loyalty-owned + 5 consumed external), maintained at [`docs/event-catalogue.md`](supporting-artifacts/event-catalogue.md) with AsyncAPI 2.6.0 specs per application under [`docs/asyncapi/`](../public/docs/asyncapi/). Validated with `asyncapi validate` (0 errors). Records the topic-naming normalization (`loyalty.<context>.<event_type>.v<n>`), the `PointsEarned` three-way name reconciliation, the `customer.*` ACL gap, and the clawback-path TBD.
-- **API Catalogue**  ✅ Delivered — OpenAPI 3.0.3 contracts for both tiers, maintained at [`docs/api-catalogue.md`](supporting-artifacts/api-catalogue.md). **Edge tier** at [`docs/openapi/`](../public/docs/openapi/): `loyalty-mobile-bff` (14 ops) + `loyalty-admin-bff` (21 ops), JWT-secured via API Gateway. **Internal tier** at [`docs/openapi/internal/`](../public/docs/openapi/internal/): `loyalty-core` (5), `loyalty-earning` (6), `loyalty-redemption` (8), `loyalty-campaign` (9) — mTLS-only, in-cluster, every op `x-internal: true`. 63 ops, validated with `redocly lint` (0 errors). Covers Authentication Service realm/role auth, tx-PIN step-up, idempotent redemption, the approval-gated change pattern, the Ledger / Reservation contract, and the per-Program scoping. `loyalty-integration-bridge` is AsyncAPI-only.
+- [Data catalogue](supporting-artifacts/data-catalogue.md) lists the tables, keys and columns verified on PostgreSQL 16.
+- [Flyway migrations](supporting-artifacts/data-catalogue.md#10-flyway-migrations) link to all 33 versioned scripts for the four owning services.
+- [Event catalogue](supporting-artifacts/event-catalogue.md) covers versioned ingress, translated events, scoped grant notifications, refunds and recovery.
+- [API catalogue](supporting-artifacts/api-catalogue.md) lists the 139 Spring operations and five bank adapter operations. Internal contracts use OpenAPI 3.1.0 for mutual TLS declarations. Use the contract version in each file for generation.
 - **Threat Model**  ✅ Delivered — STRIDE analysis with a points-fraud focus, maintained at [`docs/threat-model.md`](supporting-artifacts/threat-model.md): trust-boundary DFD, attack-surface/entry-point catalogue, a 21-item threat register mapping each threat to its existing control (§) and residual risk, a points-fraud lifecycle deep dive (earn/redeem/adjust/clawback/sweepstakes/insider), and 7 prioritized gaps (audit hash-chaining, producer-identity attestation, config-activation governance, step-up binding, webhook replay/rotation, velocity cold-start, secrets/key management).
 - **Test Pyramid Plan**  ✅ Delivered — Verification strategy across unit / contract / integration / E2E / load, maintained at [`docs/test-strategy.md`](supporting-artifacts/test-strategy.md). Consumes the OpenAPI + AsyncAPI contracts (contract tier), the DDL invariants via Testcontainers (integration tier), the five §4.6 flows (E2E), the §4.6/§7.2 SLAs (load), and the threat-model abuse cases (security tests). Includes a per-service coverage matrix, CI/CD gate mapping, and a schema backward-compat gate.
 - **Customer Journey Maps**  ✅ Delivered — Detailed maps for Earn, Redeem, Tier Up, Sweepstakes Win, maintained at [`docs/customer-journey-maps.md`](supporting-artifacts/customer-journey-maps.md). Persona-driven (retail member + saver/deal-seeker variants), frontstage/backstage lanes with emotion arcs, moments-that-matter, per-journey KPIs, and journey→system traceability. Surfaces the key UX messages: graceful degradation (P9), responsive two-phase redeem + async "we'll notify you" + auto-refund, redeem-doesn't-drop-tier, polite negative-balance copy, and auditable sweepstakes fairness.
 - **BEP UX wireframes**  ✅ Delivered — Low-fidelity PlantUML `salt` wireframes for the four BEP admin screens (Earning-Rule decision-table editor, Reward catalogue editor, Campaign editor incl. Drawings/Winners, Maker-Checker queue), maintained at [`docs/bep-wireframes.md`](supporting-artifacts/bep-wireframes.md). Each annotated with its role, backing `loyalty-admin-bff` endpoint, fields/validations, and design notes; the rule editor renders the DSL grammar with dry-run + raw-JSON escape hatch. All salt blocks render clean under `plantuml`.
-- **Sample DSL library**  ✅ Delivered — Canonical Earning-Rule examples per Earn Source with documented behaviour, maintained at [`docs/sample-dsl-library.md`](supporting-artifacts/sample-dsl-library.md). Also *defines* the DSL grammar: a decision-table canonical form formalised as a JSON Schema ([`docs/dsl/schema/`](../public/docs/dsl/schema/)) with 7 example rules ([`docs/dsl/examples/`](../public/docs/dsl/examples/)) covering RATE/FIXED, FIRST/COLLECT, tier multiplier, caps (event/day/month/lifetime), exclusion, banding, and campaign stacking. Schema validated; malformed rules (incl. a `SCRIPT` earn type) provably rejected.
+- **Sample DSL library**  ✅ Delivered — Canonical Earning-Rule examples per Earn Source with documented behaviour, maintained at [`docs/sample-dsl-library.md`](supporting-artifacts/sample-dsl-library.md). Also *defines* the DSL grammar: a decision-table canonical form formalised as a JSON Schema ([`docs/dsl/schema/`](https://github.com/batnam/rochallor-loyalty/tree/main/docs/dsl/schema)) with 7 example rules ([`docs/dsl/examples/`](https://github.com/batnam/rochallor-loyalty/tree/main/docs/dsl/examples)) covering RATE/FIXED, FIRST/COLLECT, tier multiplier, caps (event/day/month/lifetime), exclusion, banding, and campaign stacking. Schema validated; malformed rules (incl. a `SCRIPT` earn type) provably rejected.
 
 ---
 

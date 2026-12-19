@@ -7,7 +7,6 @@ import io.github.batnam.loyalty.bridge.config.BridgeTopics;
 import io.github.batnam.loyalty.bridge.ingress.TermDepositIngress;
 import io.github.batnam.loyalty.bridge.translate.TermDepositTranslator;
 import io.github.batnam.loyalty.bridge.validate.IngressSchemaValidator;
-import com.networknt.schema.ValidationMessage;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.header.Header;
@@ -54,11 +53,11 @@ public class TermDepositConsumer {
         try {
             node = mapper.readTree(record.value());
         } catch (Exception parseError) {
-            toDlq(record, "unparseable JSON: " + parseError.getMessage());
+            toDlq(record, "INVALID_JSON");
             return;
         }
 
-        Set<ValidationMessage> errors = validator.validateTermDeposit(node);
+        Set<String> errors = validator.validateTermDeposit(node);
         if (!errors.isEmpty()) {
             toDlq(record, "schema validation failed: " + errors);
             return;
@@ -72,7 +71,7 @@ public class TermDepositConsumer {
                 String.valueOf(earn.customerId()),   // partition key = customerId
                 mapper.writeValueAsString(earn));
         propagateHeaders(record, out);
-        kafka.send(out);
+        kafka.send(out).join();
         log.debug("translated term_deposit eventId={} customerId={}", earn.eventId(), earn.customerId());
     }
 
@@ -86,10 +85,10 @@ public class TermDepositConsumer {
     }
 
     private void toDlq(ConsumerRecord<String, String> record, String reason) {
-        log.warn("routing term_deposit to DLQ: {} (key={})", reason, record.key());
+        log.warn("routing term_deposit to DLQ: {}", reason);
         ProducerRecord<String, String> dlq =
                 new ProducerRecord<>(topics.termDepositDlq(), record.key(), record.value());
         dlq.headers().add("dlq-reason", reason.getBytes(StandardCharsets.UTF_8));
-        kafka.send(dlq);
+        kafka.send(dlq).join();
     }
 }

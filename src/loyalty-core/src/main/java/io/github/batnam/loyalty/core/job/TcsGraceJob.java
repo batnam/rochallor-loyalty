@@ -39,7 +39,7 @@ public class TcsGraceJob {
         this.graceDays = props.tcs().graceDays();
     }
 
-    @Scheduled(cron = "${core.tcs.cron}")
+    @Scheduled(cron = "${core.tcs.cron}", zone = "${bank.zone:UTC}")
     @SchedulerLock(name = "tcsGrace", lockAtMostFor = "PT30M")
     public void run() {
         Instant now = Instant.now();

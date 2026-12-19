@@ -10,7 +10,7 @@ truth for a Member's points; `loyalty-earning` writes earn entries to it, `loyal
 reserves against it, both BFFs read balance/tier/ledger from it, and it consumes the
 `loyalty.member.lifecycle.v1` events `loyalty-integration-bridge` produces.
 
-> **New here?** Read [`DETAILED-DESIGN.md`](DETAILED-DESIGN.md) — a self-contained design + user
+> **New here?** Read [`DETAILED-DESIGN.md`](https://github.com/batnam/rochallor-loyalty/blob/main/src/loyalty-core/DETAILED-DESIGN.md) — a self-contained design + user
 > guide (concepts, the commit write-path, per-flow walkthroughs, data/config reference, run &
 > operate). You should not need to read the code to understand the service.
 
@@ -26,24 +26,64 @@ reserves against it, both BFFs read balance/tier/ledger from it, and it consumes
 - **Transactional outbox** — `loyalty.ledger.*` / `loyalty.member.*` events are staged in the same
   transaction as the business write and relayed to MSK separately (at-least-once; dedup by `eventId`).
 
+## Payment reversals
+
+Use the full Core migration chain through V22 for this release. V9 added the legacy lookup index. Drain legacy writers before accepting amount-bearing refunds.
+An event ID identifies one source event across its targets. Earning submits grants after caps to `POST /ledger/earn-events`.
+A final receipt proves the evaluation finished, even for zero grants. A partial receipt
+can only gain additional grants. An incoming refund covers posted grants immediately.
+Core applies the cumulative refund to any later supplements in the posting transaction. The older single-entry
+API remains available for existing callers. It cannot establish the original payment amount.
+When legacy grants exist without a complete receipt, Core rejects a new evaluation with
+`EARN_CONFLICT`, including a changed rule set or an empty result. Keep the pending request
+for reconciliation against the old event and granted entries. Never bypass this check by
+changing the event ID. Plan the V9 ledger index build during the writer drain.
+
+Core serializes grants and refunds by event ID. For each original rule grant, it calculates the
+floor of the refunded fraction times the actual grant, separately for each balance. It posts only
+the difference from the previous target and links the compensating entry to the original entry and
+refund ID. The original cohort and qualifying window apply. Spent points may produce debt.
+By default the cap stays spent. With `restoreCap`, Earning receives a deduplicated release
+for the recovered amount. Optional recovery floors protect held points and record shortfalls.
+See [policy settings and recovery](../../docs/dsl/business-policies.md).
+
+Operations can page through `GET /reconciliation/refunds?after=0` by ID. Investigate old `WAITING`
+cases against ingress using the original event ID. Check `REJECTED` reasons and conflicting replays
+against the bank statement. `REVIEW` covers partial refunds with missing evidence, fixed awards
+or amount thresholds, and refunds involving already expired points. Preserve the original rows.
+Do not send an amountless reversal to clear a disputed partial refund.
+
 ## Slice status
 
 | Slice | Status |
 |---|---|
-| Ledger earn write path (`POST /ledger/earn`) → balance + cohort + tier + outbox | ✅ scaffolded |
-| Two-phase reservation (`POST /reservations`, `/commit`, `/release`) + FIFO cohort consume | ✅ scaffolded |
-| Member projection read (`GET /members/{id}/programs/{pid}/projection`) | ✅ scaffolded |
-| Membership opt-in / opt-out + Member-Lifecycle Consumer (`loyalty.member.lifecycle.v1` → close) | ✅ scaffolded |
-| Tier Projection (recompute on `qualifyingDelta ≠ 0`) | ✅ scaffolded |
-| Outbox Relay (`@Scheduled` drain → MSK) | ✅ scaffolded |
-| Expiry Job (nightly, ShedLock + per-Program advisory lock) | ✅ scaffolded |
-| Reservation TTL Sweeper (60s, ShedLock) | ✅ scaffolded |
-| Approval Request Store + Adjusted entry (4-eyes delegated to BEP) + hash-chained Audit Log | ✅ scaffolded |
+| Ledger earn write path (`POST /ledger/earn`) → balance + cohort + tier + outbox | Implemented |
+| Two-phase reservation (`POST /reservations`, `/commit`, `/release`) + FIFO cohort consume | Implemented |
+| Member projection read (`GET /members/{id}/programs/{pid}/projection`) | Implemented |
+| Membership opt-in / opt-out + Member-Lifecycle Consumer (`loyalty.member.lifecycle.v1` → close) | Implemented |
+| Tier Projection (recompute on `qualifyingDelta ≠ 0`) | Implemented |
+| Outbox Relay (`@Scheduled` drain → MSK) | Implemented |
+| Expiry Job (nightly with ShedLock and program lock, on re-enrollment with member lock) | Implemented |
+| Reservation TTL Sweeper (60s, ShedLock) | Implemented |
+| Approval Request Store + Adjusted entry (4-eyes delegated to BEP) + hash-chained Audit Log | Implemented |
 
-**Deferred from this scaffold:** Program/Tier config ownership in `loyalty-earning` (core uses a
-seeded local copy — see [`V2`](src/main/resources/db/migration/V2__seed_program.sql)); Qualifying
-Balance windowing for `ROLLING_12_MONTHS`/`CALENDAR_YEAR`; S3 WORM sealing of the audit archive;
-mTLS wiring (left to cluster infra).
+## Bank deployments
+
+Core registers an exact external identity pair and uses a separate member ID per program.
+The deployment pins identity source, format, zone and program registry. Terms, tiers and
+expiry live here. On a bank profile, `GET /members/earn-targets` returns the programs
+active at `occurredAt`. Missing pre-migration history returns a conflict by default.
+With `includeGaps=true`, only the affected program returns `HISTORY_UNKNOWN`.
+A closed identity requires fresh bank evidence at `POST /members/reverification` followed
+by explicit enrollment. Rejoining triggers a tier review.
+An event with no eligible membership gets a durable no-target receipt. A later enrollment
+cannot make it eligible on replay.
+
+Protected cashback holds remain in available-balance calculations beyond the normal TTL.
+Only the matching order can settle them. Check the independent bank outcome before release.
+Core stores the maker, checker and protected proof fingerprint, locks the approved target
+revision and resumes interrupted activations by checking the owner's receipt. Cluster mTLS
+and external audit archival remain deployment responsibilities.
 
 ## Build & run
 

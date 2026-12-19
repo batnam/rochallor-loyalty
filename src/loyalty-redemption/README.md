@@ -3,15 +3,13 @@
 The **two-phase redemption Saga** — turns a Member's "Redeem" tap into committed points + a fulfilled
 reward ([C4 L3 `loyalty-redemption`](../../docs/c4/level-3-loyalty-redemption.md)).
 
-It exposes `POST /redemptions` (called by `loyalty-mobile-bff`): the Saga gates **Eligibility**,
-reserves points in `loyalty-core`, dispatches a **Fulfillment Adapter** by Reward Type, then commits
-(or releases on failure). Three adapters run **in-process** for the sub-second paths (Cashback,
-Bill-Payment Voucher, Sweepstakes); the partner-dependent **3rd-Party Voucher** path returns
-`FULFILLING` and is resumed asynchronously when the partner webhook lands
-(`loyalty.fulfillment.resume.v1` → Resume Consumer). Outcomes publish on `loyalty.redemption.*`. It
-co-locates the **Reward** and **Fulfillment** bounded contexts so the in-process dispatch stays cheap.
+The Mobile BFF submits a redemption with a stable key. Cashback uses a durable bank order,
+a protected Core hold and status lookup after an uncertain response. A successful response
+can be synchronous. Pending bank or Core settlement returns HTTP 202. The third-party
+voucher path waits for a signed partner webhook through Bridge. Late delivery enters a
+separate operations queue. Terminal events are published through the transactional outbox.
 
-> **New here?** Read [`DETAILED-DESIGN.md`](DETAILED-DESIGN.md) — a self-contained design + user guide
+> **New here?** Read [`DETAILED-DESIGN.md`](https://github.com/batnam/rochallor-loyalty/blob/main/src/loyalty-redemption/DETAILED-DESIGN.md) — a self-contained design + user guide
 > (the Saga state machine, the SPI, the sync/async flows, authoring + approval gate, data/config
 > reference, run & operate).
 
@@ -35,27 +33,80 @@ co-locates the **Reward** and **Fulfillment** bounded contexts so the in-process
 - **Transactional outbox** — `loyalty.redemption.{completed,failed}.v1` is staged in the Saga's
   transaction and relayed to MSK separately (at-least-once; dedup downstream by `eventId`).
 
+## Bank controls
+
+Eligibility can require `minTenureDays`. Missing tenure fails that check. Per-member limits
+include in-flight reservations so a second request cannot reuse a pending slot.
+
+An external payout uses the original source and identifier resolved through Core. The
+provider must verify the selected account. With bank IAM enabled, verify step-up against
+the customer, account, program, reward ID, revision, point cost, amount and currency
+before creating an order. The configured adapter receives minor units. Only Bank A's base
+profile enables payout. Callback and batch adapters for B and C require the simulator overlay.
+The reward owner records the activation request ID with the effective revision.
+
+A customer confirms `rewardRevision` at submission. Omitting it selects revision 1. A changed
+price returns `409 QUOTE_CHANGED` before inventory or points are held. An original key replays
+the accepted order. V8 keeps earlier activation receipts across subsequent approvals. To pause,
+submit `status=DRAFT` with the current `expectedVersion` and optional new `pointCost`. Obtain a
+new `REWARD_CHANGE` approval before resuming.
+
+## Recovering cashback
+
+Deploy Core across all pods before enabling Redemption V4. Drain old writers first. Set a stable
+deployment secret in `REDEMPTION_CASHBACK_ACCOUNT_KEY`. The Compose defaults are for local tests.
+A keyed account tag links replays without persisting the raw account. Keep the key while replays
+are supported. Pre-V4 keys still return the old saga and cannot verify a changed account.
+
+1. Persist inventory, the request key, reward revision, point cost and payout inputs in one transaction.
+   Core then reserves points under the same bank order ID. Its `RECONCILING` hold survives TTL.
+2. Claim dispatch and send `POST /disbursements` once with a UUID in `orderId` and `Idempotency-Key`.
+   A legacy synchronous receipt may contain only `externalRef`. Otherwise the bank returns the matching
+   order ID and `PAID` with a reference, `DECLINED` without one, or `PENDING`.
+3. After a lost response, Mobile receives 202. Recovery uses only `GET /disbursements/{orderId}`
+   for a dispatched order. A missing or unreadable response keeps the hold. Once a terminal decision
+   is durable, recovery repeats only Core settlement. A stranded pre-dispatch reservation can be
+   cancelled because the claim transaction excludes any later bank call.
+4. Payments Operations monitors the internal `GET /reconciliation/cashback?after=0` queue.
+   Filter for `manualReview` after ten unsuccessful checks (30 seconds apart by default).
+   Correlate logs by saga ID, compare the bank statement by order ID and preserve the hold while
+   evidence is inconclusive. Escalate conflicting results to the bank and Core owners. There is no
+   operator override for issuing money or writing ledger balances.
+
+On rollback, stop submissions and retain the recovery-capable version until all protected holds
+have settled. Old Core versions omit protected holds from available balance. Never delete the order
+mapping or replay a payment POST to resolve a timeout.
+
+## Late vouchers
+
+Voucher Operations checks `GET /reconciliation/vouchers?after=0` for the first confirmed delivery
+after a reservation was released. Continue with the last redemption ID as the cursor. Compare the
+partner's job history against the saga and Core release. Request partner cancellation or escalate
+to the operations approver. Duplicate callbacks preserve the first observation, the returned stock
+and the released points. Keep vouchers out of case logs. The original failure remains terminal.
+
 ## Slice status
 
 | Slice | Status |
 |---|---|
-| Saga state machine (`RESERVED → FULFILLING → COMMITTED \| RELEASED \| FAILED`, pure) | ✅ scaffolded (TDD) |
-| Eligibility Engine (pure: tier / segment / currency / tenure / per-Member cap / balance) | ✅ scaffolded (TDD) |
-| Fulfillment SPI + Adapter Registry (dispatch by Reward Type) | ✅ scaffolded (TDD) |
-| Reward Catalogue (CRUD, approval-gated ACTIVE/pointCost, atomic inventory) | ✅ scaffolded (TDD gate) |
-| Ledger Client (reserve / commit / release / projection → core) | ✅ scaffolded |
-| Redemption Orchestrator (eligibility → reserve → dispatch → commit/release; resume) | ✅ scaffolded (TDD) |
-| Four Adapters (Cashback, Bill-Payment Voucher, 3rd-Party Voucher async, Sweepstakes) | ✅ scaffolded |
-| Resume Consumer (`loyalty.fulfillment.resume.v1`) + Outbox Relay + Completed/Failed events | ✅ scaffolded |
-| REST API (submit/poll, reward-types, reward CRUD + eligible + PATCH gate), hash-chained audit | ✅ scaffolded |
+| Saga states include FULFILLING for vouchers and RECONCILING for cashback | Implemented |
+| Eligibility Engine (pure: tier / segment / currency / tenure / per-Member cap / balance) | Implemented |
+| Fulfillment SPI + Adapter Registry (dispatch by Reward Type) | Implemented |
+| Reward Catalogue (pause for repricing, fresh approval, revision receipts, atomic inventory) | Implemented |
+| Ledger Client (reserve / commit / release / projection → core) | Implemented |
+| Redemption Orchestrator (eligibility → reserve → dispatch → commit/release; resume) | Implemented |
+| Cashback, bill-payment voucher, third-party voucher, sweepstakes and tier boost | Tier boost grants qualifying points inside Core's debit transaction |
+| Material goods and charity donations | Provider unavailable. The saga releases points and inventory. |
+| Resume Consumer (`loyalty.fulfillment.resume.v1`) + Outbox Relay + Completed/Failed events | Implemented |
+| REST API (submit/poll, reward-types, reward CRUD + eligible + PATCH gate), hash-chained audit | Implemented |
 
-**Deferred from this scaffold:** real **S3** voucher-PDF rendering + pre-signed URLs (Bill-Payment emits
-a synthetic voucher artifact); the 4-eyes `REWARD_CHANGE` workflow (delegated to
-admin-bff — redemption only hardens the `confirm` seam with `bepApprovalRef`); Reservation **TTL
-sweeping** (lives in `loyalty-core`); `stepUpToken` enforcement (accepted, forwarded, not validated
-here); mTLS wiring (cluster infra). v1 core's projection exposes balance + tier only, so the
-segment / currency / tenure / tier-ordinal eligibility gates are wired-and-tested but dormant until the
-projection is enriched.
+Core publishes reservation releases. Redemption uses them to fail timed-out voucher orders
+and restore inventory once, including when the partner sends a late webhook. Eligibility checks
+use the available balance after holds, the current tier ordinal and active membership.
+
+External dependencies still include real bill-payment PDF storage, logistics and donation
+providers, a bank-operated step-up provider and mTLS. Segment, currency and tenure restrictions
+fail closed when the member projection lacks those attributes.
 
 ## Build & run
 

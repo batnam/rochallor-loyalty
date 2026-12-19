@@ -4,16 +4,20 @@
 |---|---|
 | Version | 0.1 — Initial Draft |
 | Status | DRAFT |
-| Last updated | 2026-05-26 |
+| Last updated | 2026-12-19 |
 | Author | Nam Vu |
-| Companion doc | [`docs/Digital-Loyalty-Arch.md`](../enterprise-architect.md) §11.3 |
+| Companion doc | [`docs/enterprise-architect.md`](../enterprise-architect.md) §11.3 |
 | Preceding view | [`level-2-containers.md`](level-2-containers.md) |
 | Sibling views | [`level-3-loyalty-core.md`](level-3-loyalty-core.md), [`level-3-loyalty-redemption.md`](level-3-loyalty-redemption.md) |
-| Glossary | [`CONTEXT.md`](../../CONTEXT.md) |
+| Glossary | [`CONTEXT.md`](../domain-context.md) |
 
 ---
 
 ## 1. Purpose & Scope
+
+> **[Policy controls](../dsl/business-policies.md).** EntryService serializes budget checks by drawing. The drawing and member limits count entries. Weights affect selection only.
+
+> **Implemented lab behavior.** Campaign and drawing records belong to a program. Use the program-scoped reward and membership when recording a drawing entry. Bank profiles supply the business calendar. The test deployments use synthetic data and the local audit infrastructure. External archive and production scheduler requirements below describe the target environment. See the [deployment profiles](../deployments/README.md) and [API catalogue](../supporting-artifacts/api-catalogue.md).
 
 This document is the **C4 Level 3 — Component** view for the `loyalty-campaign` service. Its single job is to answer:
 

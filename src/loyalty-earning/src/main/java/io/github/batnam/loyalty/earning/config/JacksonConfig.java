@@ -22,6 +22,7 @@ public class JacksonConfig {
     public ObjectMapper appObjectMapper() {
         return JsonMapper.builder()
                 .addModule(new JavaTimeModule())
+                .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
                 .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
                 .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
                 .build();

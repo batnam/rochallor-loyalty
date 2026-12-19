@@ -1,11 +1,13 @@
 package io.github.batnam.loyalty.redemption.config;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 
 import java.net.http.HttpClient;
+import java.time.Duration;
 
 /**
  * The four outbound {@link RestClient}s redemption needs (Anti-Corruption boundaries — redemption is a
@@ -23,31 +25,35 @@ import java.net.http.HttpClient;
 @Configuration
 public class RestClientConfig {
 
-    private static RestClient http11(String baseUrl) {
-        HttpClient httpClient = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+    private static RestClient http11(String baseUrl, int readSeconds) {
+        var client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1);
+        if (readSeconds > 0) client.connectTimeout(Duration.ofSeconds(3));
+        JdkClientHttpRequestFactory factory = new JdkClientHttpRequestFactory(client.build());
+        if (readSeconds > 0) factory.setReadTimeout(Duration.ofSeconds(readSeconds));
         return RestClient.builder()
                 .baseUrl(baseUrl)
-                .requestFactory(new JdkClientHttpRequestFactory(httpClient))
+                .requestFactory(factory)
                 .build();
     }
 
     @Bean
     public RestClient coreRestClient(RedemptionProperties props) {
-        return http11(props.core().baseUrl());
+        return http11(props.core().baseUrl(), 5);
     }
 
     @Bean
-    public RestClient paymentHubRestClient(RedemptionProperties props) {
-        return http11(props.paymentHub().baseUrl());
+    public RestClient paymentHubRestClient(RedemptionProperties props,
+                                          @Value("${redemption.cashback.timeout-seconds:5}") int timeoutSeconds) {
+        return http11(props.paymentHub().baseUrl(), timeoutSeconds);
     }
 
     @Bean
     public RestClient voucherPartnerRestClient(RedemptionProperties props) {
-        return http11(props.voucherPartner().baseUrl());
+        return http11(props.voucherPartner().baseUrl(), 5);
     }
 
     @Bean
     public RestClient campaignRestClient(RedemptionProperties props) {
-        return http11(props.campaign().baseUrl());
+        return http11(props.campaign().baseUrl(), 0);
     }
 }

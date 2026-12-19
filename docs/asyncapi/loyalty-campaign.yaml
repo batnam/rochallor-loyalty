@@ -1,15 +1,22 @@
 asyncapi: '2.6.0'
+id: https://github.com/batnam/rochallor-loyalty/blob/main/docs/asyncapi/loyalty-campaign.yaml
+tags:
+  - name: loyalty-campaign
 info:
   title: loyalty-campaign — Domain Events
   version: '0.1.0'
   description: |
     Events **published** by `loyalty-campaign`. A `subscribe` operation describes a
     message this application emits (AsyncAPI 2.x client-centric convention). Consumption
-    is mapped in [`docs/event-catalogue.md`](../event-catalogue.md).
+    is mapped in [Event catalogue](../supporting-artifacts/event-catalogue.md).
 
     Transport: shared MSK (Kafka). Topic naming: `loyalty.<context>.<event_type>.v<n>`.
+  license:
+    name: Apache License 2.0
+    url: https://github.com/batnam/rochallor-loyalty/blob/main/LICENSE
   contact:
-    name: Loyalty Platform — 
+    name: Rochallor Loyalty Platform
+    url: https://github.com/batnam/rochallor-loyalty/issues
 defaultContentType: application/json
 
 servers:

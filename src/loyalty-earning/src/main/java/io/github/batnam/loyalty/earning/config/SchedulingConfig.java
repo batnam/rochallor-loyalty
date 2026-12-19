@@ -18,6 +18,11 @@ import javax.sql.DataSource;
 public class SchedulingConfig {
 
     @Bean
+    public java.time.Clock policyClock() {
+        return java.time.Clock.systemUTC();
+    }
+
+    @Bean
     public LockProvider lockProvider(DataSource dataSource) {
         return new JdbcTemplateLockProvider(
                 JdbcTemplateLockProvider.Configuration.builder()

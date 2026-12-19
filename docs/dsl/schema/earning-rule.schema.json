@@ -146,7 +146,7 @@
         "perMemberPerRule": {
           "type": ["integer", "null"],
           "minimum": 0,
-          "description": "Lifetime cap per member for this rule. 1 models a one-time award (welcome bonus); null = unlimited."
+          "description": "Lifetime point limit per member for this rule. For a fixed 1000-point welcome award set this to 1000. Null means unlimited."
         }
       }
     }

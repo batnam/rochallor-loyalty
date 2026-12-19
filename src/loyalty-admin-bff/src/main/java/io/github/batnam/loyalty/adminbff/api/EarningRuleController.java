@@ -1,11 +1,13 @@
 package io.github.batnam.loyalty.adminbff.api;
 
+import io.github.batnam.loyalty.adminbff.api.dto.AdminDtos.ApprovalCreateRequest;
 import io.github.batnam.loyalty.adminbff.api.dto.AdminDtos.DryRunResult;
 import io.github.batnam.loyalty.adminbff.api.dto.AdminDtos.EarnSource;
 import io.github.batnam.loyalty.adminbff.api.dto.AdminDtos.EarningRule;
 import io.github.batnam.loyalty.adminbff.api.dto.AdminDtos.RuleCreateRequest;
 import io.github.batnam.loyalty.adminbff.api.dto.AdminDtos.RuleDryRunRequest;
 import io.github.batnam.loyalty.adminbff.api.dto.AdminDtos.RuleStatusRequest;
+import io.github.batnam.loyalty.adminbff.client.ApprovalClient;
 import io.github.batnam.loyalty.adminbff.client.EarningClient;
 import io.github.batnam.loyalty.adminbff.security.EmployeeIdentity;
 import io.github.batnam.loyalty.adminbff.security.Roles;
@@ -19,6 +21,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * Earning Rules (loyalty-admin-bff.yaml). Earn Source registry + Earning Rule authoring, dry-run, and
@@ -30,7 +33,10 @@ public class EarningRuleController {
 
     private final EarningClient earning;
 
-    public EarningRuleController(EarningClient earning) {
+    private final ApprovalClient approvals;
+
+    public EarningRuleController(EarningClient earning, ApprovalClient approvals) {
+        this.approvals = approvals;
         this.earning = earning;
     }
 
@@ -42,7 +48,7 @@ public class EarningRuleController {
 
     @GetMapping("/programs/{programId}/rules")
     public List<EarningRule> listRules(EmployeeIdentity caller, @PathVariable long programId) {
-        caller.requireAnyRole(Roles.CAMPAIGN_MANAGER, Roles.READONLY);
+        caller.requireAnyRole(Roles.CAMPAIGN_MANAGER, Roles.READONLY, Roles.CS_CHECKER);
         return earning.listRules(programId);
     }
 
@@ -61,9 +67,15 @@ public class EarningRuleController {
     }
 
     @PatchMapping("/rules/{ruleId}")
-    public EarningRule updateRuleStatus(EmployeeIdentity caller, @PathVariable long ruleId,
-                                        @RequestBody RuleStatusRequest req) {
+    public ResponseEntity<?> updateRuleStatus(EmployeeIdentity caller, @PathVariable long ruleId,
+                                        @RequestBody RuleStatusRequest req,
+                                               @org.springframework.web.bind.annotation.RequestHeader(
+                                                       value = "Idempotency-Key", required = false) String key) {
         caller.requireAnyRole(Roles.CAMPAIGN_MANAGER);
-        return earning.updateRuleStatus(caller.userId(), ruleId, req);
+        if ("ACTIVE".equals(req.status())) {
+            var request = new ApprovalCreateRequest("RULE_ACTIVATION", Map.of("ruleId", ruleId));
+            return ResponseEntity.accepted().body(approvals.create(caller.userId(), request, key, req.expectedVersion()));
+        }
+        return ResponseEntity.ok(earning.updateRuleStatus(caller.userId(), ruleId, req));
     }
 }

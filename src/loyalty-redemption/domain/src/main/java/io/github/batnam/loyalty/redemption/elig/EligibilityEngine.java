@@ -20,7 +20,7 @@ public class EligibilityEngine {
 
     /**
      * Member attributes the gates compare against. Built from core's Member projection; attributes core
-     * does not expose in v1 (segment, currency, tier ordinal, tenure) arrive {@code null} and simply
+     * does not expose in v1 (segment, currency, tenure) arrive {@code null} and simply
      * cause the corresponding gate — if the Reward even sets one — to reject (fail-closed).
      */
     public record MemberSnapshot(

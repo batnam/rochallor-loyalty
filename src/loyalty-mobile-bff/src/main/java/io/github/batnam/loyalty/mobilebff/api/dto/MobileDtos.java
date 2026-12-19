@@ -46,14 +46,14 @@ public final class MobileDtos {
     }
 
     public record RewardSummary(Long programId, String programCode, Long rewardId, String name,
-                                String rewardTypeCode, Long pointCost, Long inventoryRemaining) {
+                                String rewardTypeCode, Long pointCost, Integer rewardRevision, Long inventoryRemaining) {
     }
 
     public record RewardPage(List<RewardSummary> items, String nextCursor) {
     }
 
     public record Reward(Long programId, String programCode, Long rewardId, String name,
-                         String rewardTypeCode, Long pointCost, Long inventoryRemaining,
+                         String rewardTypeCode, Long pointCost, Integer rewardRevision, Long inventoryRemaining,
                          Object fulfillmentParams, Instant validityFrom, Instant validityTo) {
     }
 
@@ -71,6 +71,13 @@ public final class MobileDtos {
 
     // --- request bodies ------------------------------------------------------
 
+    public static long requireCif(Long customerId) {
+        if (customerId == null || customerId < 0) {
+            throw new IllegalArgumentException("a non-negative bank CIF is required");
+        }
+        return customerId;
+    }
+
     public record TcsRequest(Long customerId, Integer tcsVersion) {
     }
 
@@ -79,8 +86,8 @@ public final class MobileDtos {
      * identifier — whose points to spend and whose CASA receives a cashback credit) and
      * {@code accountNumber} (the CASA the customer picked; one CIF may own several; null for reward types
      * that don't credit an account). No Loyalty {@code memberId} crosses this boundary — the BFF maps
-     * {@code customerId} to the internal member identity (v1 1:1).
+     * {@code customerId} to the internal member identity through Core.
      */
-    public record RedeemRequest(Long customerId, String accountNumber, Long programId, Long rewardId) {
+    public record RedeemRequest(Long customerId, String accountNumber, Long programId, Long rewardId, Integer rewardRevision) {
     }
 }

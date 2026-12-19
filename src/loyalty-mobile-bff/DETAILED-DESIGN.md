@@ -39,47 +39,22 @@ because it *has* no data.
 
 ---
 
-## 2. Identity — `customerId` arrives on the request; the BFF does no token handling
+## 2. Customer identity and program access
 
-The BFF **never sees or decodes a JWT**. At the edge, the gateway **Authentication Service** (a Lambda)
-verifies the customer token and **injects the customer identity into the request** before it reaches the
-BFF. The edge identity is **`customerId`** — the Host Bank CIF. The mobile-bff edge **never** uses
-Loyalty's internal `memberId` (that term is internal-only).
+A protected deployment accepts the five v2 operations documented in the
+[Mobile OpenAPI](../../docs/openapi/loyalty-mobile-bff.yaml). Supply one source and one
+external customer ID header. The BFF checks the verified principal and program set.
+A missing credential fails with 401. Mismatched identifiers or another program fail
+with 403. Enrollment registers the identity. Other reads use lookup, then resolve the
+membership for the program. Account and reward authorization remain with Redemption.
 
-`customerId` reaches the BFF as part of the request itself:
-
-| Endpoint group | How `customerId` arrives |
-|---|---|
-| GET reads (`/me/programs`, …/`balance`, …/`transactions`, …/`tier`, …/`expiring-points`, …/`rewards`, …/`drawing-entries`) | query param `?customerId=` |
-| `opt-in`, `tcs-acceptance` (writes) | `customerId` field in the request body (`TcsRequest{customerId, tcsVersion}`) |
-| `opt-out` | query param `?customerId=` |
-| `POST /redemptions` (redeem) | request body `RedeemRequest{customerId, accountNumber, programId, rewardId}` |
-
-There is **no `HandlerMethodArgumentResolver` and no `CallerIdentity`**. Read controllers (and `opt-out`)
-take `@RequestParam long customerId`; `opt-in`, `tcs-acceptance`, and `redeem` read `customerId` from
-their body DTO. (`config/WebConfig.java`, which registered the old resolver, was deleted.) A missing
-required `customerId` is a normal Spring missing-parameter **`400`** — the BFF does no auth and never
-issues a `401` of its own; auth is the Authentication Service's job upstream.
-
-Internally, when the BFF calls `loyalty-core` / `loyalty-redemption` it maps `customerId → memberId`
-(v1 is 1:1). Those **internal** service APIs still speak `memberId` (and `customerId`) — they are not
-Host-Bank touch points, so they keep their names. The point is only that the **edge** speaks `customerId`.
-
-```
-request  customerId=42  (query param or body — injected by the gateway Auth Service)
-              │
-   controller ▼  @RequestParam long customerId  /  req.customerId()
-              │
-   internal call to core/redemption: memberId = customerId   (v1 1:1)
-```
-
----
+The unprotected local compatibility stack accepts a numeric CIF as a query parameter
+or in the v1 body. A member key comes from Core and may differ from the customer key.
 
 ## 3. Aggregated reads — fan-out keyed by `customerId`
 
-The read endpoints (`/me/programs`, …/`balance`, …/`tier`, …/`transactions`, …/`expiring-points`) share
-one shape: take the `?customerId=` the request carries, call `loyalty-core` (mapping `customerId → memberId`,
-v1 1:1), return the upstream body. The cursor/limit pagination is forwarded verbatim.
+Core returns the member projection, expiry or ledger page for the resolved membership.
+The BFF preserves pagination. The diagram illustrates the protected v2 balance path.
 
 <p align="center">
   <img src="images/mobile-bff-dd-seq-read.svg" alt="Identity resolution and aggregated read sequence">
@@ -87,34 +62,39 @@ v1 1:1), return the upstream body. The cursor/limit pagination is forwarded verb
 
 ```plantuml
 @startuml mobile-bff-dd-seq-read
-title loyalty-mobile-bff — Aggregated read (keyed by customerId)
-
-actor       app    as "RDB Mobile App"
-participant gw     as "AWS API Gateway\n+ Authentication Service"
-participant ctl    as "ProgramController"
-participant client as "CoreClient"
-participant core   as "loyalty-core"
-
-app -> gw : GET /api/loyalty/mobile/me/programs/{id}/balance\n(customer token)
-activate gw
-gw -> gw : Authentication Service verifies token;\n inject customerId; rate limit; strip /api/loyalty/mobile
-gw -> ctl : GET /me/programs/{id}/balance?customerId=42
-deactivate gw
-activate ctl
-ctl -> ctl : @RequestParam long customerId = 42\n(missing → 400; no auth/401 here)
-ctl -> client : getBalance(customerId=42, programId)
-client -> client : memberId = customerId  (v1 1:1)
-client -> core : GET /members/42/programs/{id}/balance
-core --> client : Balance {programId, programCode,\n redeemable, effectiveRedeemable, qualifying}
-client --> ctl : Balance
-ctl --> app : 200 OK Balance
-deactivate ctl
-
-note over ctl, core
-  Same shape for /me/programs (list), /tier, /transactions (cursor+limit),
-  /expiring-points. The edge is always keyed by customerId (the CIF);
-  the BFF maps it to the internal memberId when it calls core.
-end note
+hide footbox
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 13
+skinparam titleFontSize 19
+skinparam titleFontColor #102F47
+skinparam sequence {
+  ArrowColor #156A78
+  LifeLineBorderColor #92A8B0
+  ParticipantBackgroundColor #EDF7F6
+  ParticipantBorderColor #337B7B
+  ParticipantFontColor #15394C
+  ParticipantFontStyle bold
+  GroupHeaderFontColor #173450
+  GroupBackgroundColor #F3F6FA
+}
+title Customer identity and program-scoped balance
+actor Customer
+participant "Mobile BFF" as Mobile
+participant "Bank IAM" as IAM
+participant Core
+Customer -> Mobile : GET /v2/me/programs/{programId}/balance
+Mobile -> IAM : Check bearer credential in protected mode
+IAM --> Mobile : Customer pair and allowed programs
+Mobile -> Mobile : Verify both headers and program
+Mobile -> Core : Look up source and external ID
+Core --> Mobile : Internal customer key
+Mobile -> Core : Resolve program membership
+Core --> Mobile : Member ID
+Mobile -> Core : Read member projection for program
+Core --> Mobile : Booked points, available points and tier
+Mobile --> Customer : Balance for authorized program
 @enduml
 ```
 
@@ -122,24 +102,19 @@ end note
 GET /me/programs/{id}/balance?customerId=42   (token already verified by the Auth Service)
   ├─ gateway / Auth Service: verify token, inject customerId, strip prefix
   ├─ ProgramController: @RequestParam long customerId   (400 if absent — no 401 here)
-  ├─ CoreClient: memberId = customerId (v1 1:1) → core GET /members/{memberId}/programs/{id}/balance
+  ├─ CoreClient: member lookup → core GET /members/{memberId}/programs/{id}/projection
   └─ 200 Balance (pass-through)
 ```
 
 ---
 
-## 4. The redemption flow — submit (sync **or** async) + poll
+## 4. The redemption flow
 
-`POST /redemptions` is the only write the customer makes. Its body is
-`RedeemRequest{customerId, accountNumber, programId, rewardId}`. The BFF forwards the `customerId` (CIF)
-plus the `accountNumber` (the CASA the customer picked, for a cashback credit), the `Idempotency-Key`,
-and the optional `X-Step-Up-Token` **verbatim** (redemption owns their semantics — the token is forwarded,
-not minted or validated here) to `loyalty-redemption`, and **mirrors redemption's status code**: `200` for
-a synchronous commit, `202` for an async partner hand-off the app then polls. The internal redemption
-request body is `{memberId, customerId, accountNumber, programId, rewardId, stepUpToken}`, where the BFF
-sets `memberId = customerId` (v1 1:1); the Host Bank Payment Hub is addressed by CIF + account, **never**
-by `memberId`. The internal Saga status is mapped to the narrower customer enum
-(`COMMITTED → COMPLETED`, `RELEASED → FAILED`).
+Forward the requested program, reward and target account together with the idempotency key
+and step-up proof. Resolve the customer and program-specific member IDs first. For a 202
+response poll the existing redemption. On v2, the status route includes the program and
+requires ownership. The BFF maps `RECONCILING` to `PENDING`, `COMMITTED` to `COMPLETED`
+and `RELEASED` to `FAILED`.
 
 <p align="center">
   <img src="images/mobile-bff-dd-seq-redeem.svg" alt="Two-phase redemption submit and poll sequence">
@@ -147,53 +122,53 @@ by `memberId`. The internal Saga status is mapped to the narrower customer enum
 
 ```plantuml
 @startuml mobile-bff-dd-seq-redeem
-title loyalty-mobile-bff — Redemption submit (sync / async) + poll
-
-actor       app    as "RDB Mobile App"
-participant ctl    as "RewardController"
-participant client as "RedemptionClient"
-participant err    as "UpstreamErrorHandler"
-participant redm   as "loyalty-redemption"
-
-== Submit ==
-app -> ctl : POST /redemptions {customerId, accountNumber, programId, rewardId}\nIdempotency-Key, X-Step-Up-Token?
-activate ctl
-ctl -> client : redeem(customerId, accountNumber, programId, rewardId, idemKey, stepUpToken)
-client -> redm : POST /redemptions {memberId=customerId, customerId, accountNumber, programId, rewardId, stepUpToken}\n(Idempotency-Key forwarded; Payment Hub addressed by CIF + account)
-activate redm
-
-alt sync adapter (cashback / internal voucher / sweepstakes)
-  redm --> client : 200 {status=COMMITTED, externalRef}
-  client -> client : mapStatus(COMMITTED) → COMPLETED
-  client --> ctl : RedeemOutcome(200, RedemptionResult)
-  ctl --> app : 200 OK {status=COMPLETED, externalRef}
-else async adapter (3rd-party voucher)
-  redm --> client : 202 {status=FULFILLING}
-  client --> ctl : RedeemOutcome(202, RedemptionResult)
-  ctl --> app : 202 Accepted {status=FULFILLING}
-else rejected (eligibility / balance / step-up / inventory)
-  redm --> err : 4xx Problem {code}
-  err -> err : translate → BffException(status, code)
-  err --> app : same status, Problem {code}
+hide footbox
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 13
+skinparam titleFontSize 19
+skinparam titleFontColor #102F47
+skinparam sequence {
+  ArrowColor #156A78
+  LifeLineBorderColor #92A8B0
+  ParticipantBackgroundColor #EDF7F6
+  ParticipantBorderColor #337B7B
+  ParticipantFontColor #15394C
+  ParticipantFontStyle bold
+  GroupHeaderFontColor #173450
+  GroupBackgroundColor #F3F6FA
+}
+title Submit a protected redemption and check status
+actor Customer
+participant "Mobile BFF" as Mobile
+participant Core
+participant Redemption
+Customer -> Mobile : POST /v2/redemptions with key and proof
+Mobile -> Mobile : Match identity and program
+Mobile -> Core : Resolve customer and member keys
+Mobile -> Redemption : Submit with original idempotency key
+alt Synchronous commitment
+  Redemption --> Mobile : COMMITTED
+  Mobile --> Customer : 200 COMPLETED
+else Bank result still unknown
+  Redemption --> Mobile : RECONCILING
+  Mobile --> Customer : 202 PENDING
+  Customer -> Mobile : GET /v2/me/programs/{programId}/redemptions/{id}
+  Mobile -> Redemption : Read status
+  Mobile -> Mobile : Check membership and ownership
+  Mobile --> Customer : Current customer-visible result
+else Voucher awaiting partner
+  Redemption --> Mobile : FULFILLING
+  Mobile --> Customer : 202 FULFILLING
 end
-deactivate redm
-deactivate ctl
-
-== Poll (async only) ==
-app -> ctl : GET /redemptions/{id}
-ctl -> client : getRedemption(id)
-client -> redm : GET /redemptions/{id}
-redm --> client : {status=COMMITTED, externalRef=voucherCode}
-client -> client : mapStatus → COMPLETED
-client --> ctl : RedemptionResult
-ctl --> app : 200 OK {status=COMPLETED, externalRef}
 @enduml
 ```
 
 ```
 POST /redemptions {customerId, accountNumber, programId, rewardId}  (Idempotency-Key, X-Step-Up-Token?)
   ├─ RewardController: customerId from body
-  ├─ RedemptionClient → redemption POST /redemptions {memberId=customerId, customerId, accountNumber, ...}  (Idempotency-Key forwarded)
+  ├─ RedemptionClient → redemption POST /redemptions {memberId, customerId, accountNumber, ...}  (Idempotency-Key forwarded)
   │     ├─ 200 COMMITTED → mapStatus → COMPLETED → 200
   │     ├─ 202 FULFILLING → 202  (app polls GET /redemptions/{id})
   │     └─ 4xx {code}  → UpstreamErrorHandler → same status + code
@@ -239,7 +214,7 @@ deactivate ctl
 app -> ctl : GET /me/programs/{id}/drawing-entries?customerId=42
 activate ctl
 ctl -> client : listMyDrawingEntries(customerId, programId)
-client -> camp : GET /members/{memberId}/programs/{id}/drawing-entries\n(memberId = customerId, v1 1:1)
+client -> camp : GET /members/{memberId}/programs/{id}/drawing-entries\n(memberId from Core lookup)
 camp --> client : [DrawingEntry {drawingId, isWinner, drawnAt}]
 client --> ctl : [DrawingEntry]
 ctl --> app : 200 OK [entries]
@@ -257,7 +232,7 @@ end note
 ## 6. Error translation
 
 Every outbound `RestClient` registers
-[`UpstreamErrorHandler`](src/main/java/com/loyalty/mobilebff/client/UpstreamErrorHandler.java) via
+[`UpstreamErrorHandler`](src/main/java/io/github/batnam/loyalty/mobilebff/client/UpstreamErrorHandler.java) via
 `defaultStatusHandler(HttpStatusCode::isError, …)`. On an upstream `4xx/5xx` it reads the RFC-7807 body,
 lifts the `code` + `detail`, and throws a `BffException` carrying the **same status** — so a redemption
 `409 INSUFFICIENT_BALANCE` surfaces at the edge as `409 {code: INSUFFICIENT_BALANCE}`, never a blanket
@@ -280,14 +255,9 @@ renders the final Problem.
 
 ## 8. Upstream dependency note
 
-Several customer reads (`/members/{id}/programs`, …/`balance`, …/`transactions`, …/`tier`,
-…/`expiring-points`, …/`opt-in|opt-out|tcs-acceptance`) are the member-scoped projections this BFF needs
-from `loyalty-core`; they **extend core's v1 internal API** (which today publishes the Reservation API +
-a slim projection). They are stubbed in the IT and called by
-[`CoreClient`](src/main/java/com/loyalty/mobilebff/client/CoreClient.java) — the BFF defines what it
-needs from its upstreams.
-
----
+The [Core contract](../../docs/openapi/internal/loyalty-core.yaml) covers membership
+lookup, opt-in, terms, projections and identity mapping. Use the service tests for HTTP
+mapping and the profile suite for real ownership and status checks against Core.
 
 ## 9. Run & operate
 

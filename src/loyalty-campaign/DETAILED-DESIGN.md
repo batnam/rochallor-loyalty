@@ -1,5 +1,17 @@
 # loyalty-campaign — Detailed Design & User Guide
 
+> **[Policy controls](../../docs/dsl/business-policies.md).** Drawing creation accepts `entryBudget` and `entriesPerMember`. Disabling `allowMultipleEntries` sets the latter to one. EntryService locks the drawing, recognizes replays and checks both budgets before inserting a new entry.
+
+## Profile behavior
+
+The deployment's default program code and ID are supplied through the bank profile.
+The profile-only migration disables untouched demo fixtures on a fresh catalogue.
+Preserve populated campaign data during upgrades. The Admin BFF resolves a drawing's
+campaign to enforce program scope on winner reads. Bank IAM and role checks happen at
+the edge. The direct campaign transition gate is distinct from Core's approval and
+activation receipt workflow for earning rules and rewards.
+
+
 A self-contained companion to [C4 L3 `loyalty-campaign`](../../docs/c4/level-3-loyalty-campaign.md),
 the internal API ([`loyalty-campaign.yaml`](../../docs/openapi/internal/loyalty-campaign.yaml)) and
 the domain events ([`asyncapi/loyalty-campaign.yaml`](../../docs/asyncapi/loyalty-campaign.yaml)).

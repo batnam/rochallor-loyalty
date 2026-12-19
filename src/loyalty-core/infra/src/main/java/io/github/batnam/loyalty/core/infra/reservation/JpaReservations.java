@@ -36,6 +36,7 @@ public class JpaReservations implements Reservations {
                 .orElseThrow(() -> new IllegalStateException(
                         "reservation vanished mid-transaction id=" + r.reservationId()));
         switch (r.status()) {
+            case RECONCILING -> entity.protectCashback();
             case COMMITTED -> entity.commit(r.externalRef());
             case RELEASED -> entity.release();
             case EXPIRED -> entity.expire();

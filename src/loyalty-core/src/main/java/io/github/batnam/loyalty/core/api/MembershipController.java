@@ -32,6 +32,16 @@ public class MembershipController {
         return ResponseEntity.status(HttpStatus.CREATED).body(MemberResponse.from(member));
     }
 
+    public record Verification(Long customerId, String receipt, java.time.Instant verifiedAt) {}
+
+    @PostMapping("/reverification")
+    public void reverify(@org.springframework.web.bind.annotation.RequestHeader(value = "X-Service-Key", required = false) String key,
+                         @RequestBody Verification proof) {
+        if (proof.customerId() == null) throw io.github.batnam.loyalty.core.error.CoreException.badRequest(
+                "INVALID_VERIFICATION", "customerId required");
+        membership.reverify(proof.customerId(),key,proof.receipt(),proof.verifiedAt());
+    }
+
     @PostMapping("/{memberId}/opt-out")
     public MemberResponse optOut(@PathVariable long memberId) {
         return MemberResponse.from(membership.optOut(memberId));

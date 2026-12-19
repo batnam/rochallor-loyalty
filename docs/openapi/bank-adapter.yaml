@@ -1,0 +1,161 @@
+openapi: 3.0.3
+info:
+  title: Bank adapter lab contract
+  version: 1.0.0
+paths:
+  /capabilities:
+    get:
+      operationId: listCapabilities
+      responses:
+        '200':
+          description: Only the active profile's supported features.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [capabilities]
+                properties:
+                  capabilities: { type: array, items: { type: string, enum: [card, payout] } }
+  /map/card:
+    post:
+      operationId: mapCard
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Card' }
+      responses:
+        '200':
+          description: An event for loyalty.ingress.v2. A caller still needs to deliver it durably.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Envelope' }
+        '204': { description: The transaction is not settled. }
+        '400': { $ref: '#/components/responses/Invalid' }
+  /disbursements:
+    post:
+      operationId: submitLegacyPayout
+      description: Bank A legacy numeric CIF, positive whole VND only. Maps to the same v2 bank order.
+      parameters:
+        - { in: header, name: Idempotency-Key, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderId, customerId, accountNumber, amount, currency]
+              properties:
+                orderId: { type: string, pattern: '^[A-Za-z0-9_-]{1,128}$' }
+                customerId: { type: integer, format: int64, minimum: 0 }
+                accountNumber: { type: string, minLength: 1 }
+                amount: { type: integer, format: int64, minimum: 1 }
+                currency: { type: string, enum: [VND] }
+      responses:
+        '200': { $ref: '#/components/responses/Terminal' }
+        '202': { $ref: '#/components/responses/Pending' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '404': { description: Payout disabled. }
+  /v2/disbursements:
+    post:
+      operationId: submitPayout
+      parameters:
+        - { in: header, name: Idempotency-Key, required: true, schema: { type: string }, description: Must equal orderId. }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Payout' }
+      responses:
+        '200': { $ref: '#/components/responses/Terminal' }
+        '202': { $ref: '#/components/responses/Pending' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '404': { description: Payout disabled. }
+  /disbursements/{orderId}:
+    get:
+      operationId: lookupPayout
+      parameters:
+        - { in: path, name: orderId, required: true, schema: { type: string } }
+      responses:
+        '200': { $ref: '#/components/responses/Terminal' }
+        '202': { $ref: '#/components/responses/Pending' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '404': { description: Payout disabled. }
+components:
+  schemas:
+    Customer:
+      type: object
+      required: [source, externalId]
+      properties:
+        source: { type: string, pattern: '^[A-Z][A-Z0-9_]{0,31}$' }
+        externalId: { type: string, minLength: 1, maxLength: 128 }
+    Card:
+      allOf:
+        - { $ref: '#/components/schemas/Customer' }
+        - type: object
+          required: [transactionId, occurredAt, amount, currency, stage]
+          properties:
+            transactionId: { type: string, minLength: 1, maxLength: 220 }
+            occurredAt: { type: string, format: date-time }
+            amount: { type: string, description: Positive exact major units as a decimal string. }
+            currency: { type: string, enum: [VND, USD, THB] }
+            stage: { type: string, enum: [INITIATED, AUTHORISED, CANCELLED, SETTLED] }
+    Money:
+      type: object
+      required: [amountMinor, currency]
+      properties:
+        amountMinor: { type: integer, format: int64, minimum: 1, maximum: 9223372036854775807 }
+        currency: { type: string, enum: [VND, USD, THB] }
+    Envelope:
+      allOf:
+        - { $ref: '#/components/schemas/Customer' }
+        - type: object
+          required: [schemaVersion, channel, event]
+          properties:
+            schemaVersion: { type: integer, enum: [2] }
+            channel: { type: string, enum: [card_spend] }
+            event:
+              allOf:
+                - { $ref: '#/components/schemas/Money' }
+                - type: object
+                  required: [eventId, occurredAt]
+                  properties:
+                    eventId: { type: string, minLength: 1 }
+                    occurredAt: { type: string, format: date-time }
+    Payout:
+      allOf:
+        - { $ref: '#/components/schemas/Customer' }
+        - { $ref: '#/components/schemas/Money' }
+        - type: object
+          required: [orderId, accountNumber]
+          properties:
+            orderId: { type: string, pattern: '^[A-Za-z0-9_-]{1,128}$' }
+            accountNumber: { type: string, minLength: 1 }
+    Receipt:
+      type: object
+      required: [orderId, status]
+      properties:
+        orderId: { type: string }
+        status: { type: string, enum: [PAID, DECLINED, PENDING] }
+        externalRef: { type: string, minLength: 1, maxLength: 255, description: Required only for PAID. }
+  responses:
+    Terminal:
+      description: Matched order with a confirmed PAID or DECLINED decision.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Receipt' }
+    Pending:
+      description: Pending or ambiguous. Look up the existing order before any financial action.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Receipt' }
+    Invalid:
+      description: Invalid input. No payment submitted.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [field, code]
+            properties:
+              code: { type: string, enum: [INVALID_FIELD, INVALID_JSON] }
+              field: { type: string }

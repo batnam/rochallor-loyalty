@@ -17,11 +17,6 @@ public interface Ledger {
     /** The entry for {@code (sourceRef, entryType)} if one already exists, else empty. */
     Optional<LedgerEntryView> findExisting(String sourceRef, EntryType entryType);
 
-    /**
-     * Every {@code Earned} entry produced by one origin event: earning writes
-     * {@code sourceRef = eventId:ruleId}, so a single payment may have fired several rules. Matches
-     * {@code sourceRef = originalEventId} OR {@code sourceRef LIKE originalEventId + ":%"}. Used by the
-     * payment-reversal clawback to find what to reverse.
-     */
-    List<LedgerEntryView> findEarnedBySourceEvent(String originalEventId);
+    /** All rule postings for this customer and exact origin event. */
+    List<LedgerEntryView> findEarnedBySourceEvent(String originalEventId, long customerId);
 }

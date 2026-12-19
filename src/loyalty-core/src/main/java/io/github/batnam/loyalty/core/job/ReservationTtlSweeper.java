@@ -33,7 +33,7 @@ public class ReservationTtlSweeper {
         this.manager = manager;
     }
 
-    @Scheduled(fixedDelayString = "PT60S")
+    @Scheduled(fixedDelayString = "${core.reservation.sweep-delay:PT60S}")
     @SchedulerLock(name = "reservationTtlSweeper", lockAtMostFor = "PT5M")
     public void sweep() {
         List<Reservation> expired = reservations.findExpiredHeld(Instant.now(), BATCH);

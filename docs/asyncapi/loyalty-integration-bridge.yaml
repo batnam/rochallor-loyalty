@@ -1,4 +1,7 @@
 asyncapi: '2.6.0'
+id: https://github.com/batnam/rochallor-loyalty/blob/main/docs/asyncapi/loyalty-integration-bridge.yaml
+tags:
+  - name: loyalty-integration-bridge
 info:
   title: loyalty-integration-bridge — Canonical & Cross-cutting Events
   version: '0.1.0'
@@ -15,10 +18,14 @@ info:
     plus its
     own `loyalty.earn.translated.v1` (Velocity Anomaly). It translates `paymenthub.payment_reversed.v1`
     into the canonical `loyalty.payment.reversed.v1` (no stream-join — clawback is core-driven).
-    The full producer→consumer map is in [`docs/event-catalogue.md`](../event-catalogue.md). The Bridge
+    The full producer→consumer map is in [Event catalogue](../supporting-artifacts/event-catalogue.md). The Bridge
     has no RDS and no outbox (consume → translate → produce with an idempotent producer; integration-bridge L3 §5).
+  license:
+    name: Apache License 2.0
+    url: https://github.com/batnam/rochallor-loyalty/blob/main/LICENSE
   contact:
-    name: Loyalty Platform — 
+    name: Rochallor Loyalty Platform
+    url: https://github.com/batnam/rochallor-loyalty/issues
 defaultContentType: application/json
 
 servers:
@@ -66,12 +73,12 @@ channels:
     description: |
       Velocity-anomaly fraud alert derived from the translated earn stream (degraded-availability feature).
       Customer-scoped — the Velocity Anomaly consumer reads the customer-scoped `loyalty.earn.translated.v1`,
-      so it detects and alerts per `customerId`; `loyalty-admin-bff` resolves the Member for display.
+      so it detects and alerts per `customerId`. Core resolves memberships for display in the Admin BFF.
     parameters:
       customerId: { $ref: '#/components/parameters/customerId' }
     subscribe:
       operationId: emitFraudAlert
-      summary: Bridge publishes; loyalty-admin-bff (Fraud Ops) subscribes.
+      summary: Bridge publishes to Core for the Fraud Ops read API.
       message:
         $ref: '#/components/messages/FraudAlert'
 
@@ -87,7 +94,7 @@ channels:
     description: |
       Canonical reversal event the Bridge produces from a reversal **Ingress Event** (the bank-side
       adapter reports a reversal conforming to the Loyalty contract). `loyalty-core` consumes
-      it and reverses every ledger entry matching the original event's `source_ref` — **core-driven
+      it and applies a full or proportional reversal after the original grants commit — **core-driven
       clawback**. The Bridge does **not** join streams and never writes the Ledger
       (single-writer, P5). Customer-scoped — the Bridge resolves no Member.
     parameters:
@@ -106,7 +113,7 @@ components:
 
   parameters:
     customerId:
-      description: Partition key. The Bridge emits only customer-scoped events (no Member resolved); all channels here are keyed by customerId.
+      description: Partition key. The Bridge emits only customer-scoped events (no Member resolved); customer-scoped output uses the resolved customer key. The v2 ingress identity is the external source and ID.
       schema: { type: integer, format: int64 }
 
   messages:
@@ -153,7 +160,7 @@ components:
           - type: object
             required: [customerId, anomalyType, detectedAt]
             properties:
-              customerId: { type: integer, format: int64, description: 'Member resolution for display happens in loyalty-admin-bff.' }
+              customerId: { type: integer, format: int64, description: 'Core resolves this customer to enrolled members.' }
               anomalyType: { type: string, example: EARN_VELOCITY_SPIKE }
               windowDays: { type: integer, example: 30 }
               observedRate: { type: number }
@@ -187,9 +194,9 @@ components:
           - type: object
             required: [customerId, reversalEventId, originalEventId]
             properties:
-              customerId: { type: integer, format: int64, description: 'Bank CIF; passed through from the reversal Ingress Event. loyalty-core matches on source_ref, not customerId.' }
+              customerId: { type: integer, format: int64, description: 'Bank CIF. Must match the original payment.' }
               reversalEventId: { type: string, description: Reversal event id from the reversal Ingress Event. }
-              originalEventId: { type: string, description: 'eventId of the original earn event; loyalty-core reverses all entries whose source_ref matches "<originalEventId>:rule:%".' }
+              originalEventId: { type: string, description: 'Exact eventId of the original earn event.' }
               amount: { type: number, nullable: true }
               currency: { type: string, nullable: true }
               reversedAt: { type: string, format: date-time }

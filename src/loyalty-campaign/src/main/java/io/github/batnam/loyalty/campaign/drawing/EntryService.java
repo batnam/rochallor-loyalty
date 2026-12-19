@@ -1,10 +1,10 @@
 package io.github.batnam.loyalty.campaign.drawing;
 
 import io.github.batnam.loyalty.campaign.error.CampaignException;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
 
 /**
  * Entry Service (L3 §4 component 4) — the T-13 surface. Records one Member entry into an OPEN Drawing via a
@@ -16,8 +16,6 @@ import org.springframework.transaction.annotation.Transactional;
  */
 @Service
 public class EntryService {
-
-    private static final Logger log = LoggerFactory.getLogger(EntryService.class);
 
     private final DrawingRepository drawings;
     private final DrawingEntryRepository entries;
@@ -31,25 +29,30 @@ public class EntryService {
     public record RecordResult(DrawingEntry entry, boolean created) {
     }
 
+    public List<DrawingEntryRepository.MemberEntry> listByMember(long memberId, long programId) {
+        return entries.listByMember(memberId, programId);
+    }
+
     @Transactional
     public RecordResult recordEntry(long drawingId, long memberId, Long sagaId, String idempotencyKey,
                                     Integer weight) {
-        if (!drawings.existsById(drawingId)) {
-            throw CampaignException.notFound("DRAWING_NOT_FOUND", "drawing " + drawingId);
+        var drawing = drawings.findByIdForUpdate(drawingId)
+                .orElseThrow(() -> CampaignException.notFound("DRAWING_NOT_FOUND", "drawing " + drawingId));
+        int units = weight == null ? 1 : Math.max(1, weight);
+        if (entries.findByIdempotencyKey(idempotencyKey).isEmpty()) {
+            if (drawing.getEntryBudget() != null && entries.countByDrawingId(drawingId) >= drawing.getEntryBudget())
+                throw CampaignException.conflict("ENTRY_BUDGET", "drawing entry budget reached");
+            if (drawing.getEntriesPerMember() != null &&
+                    entries.countByDrawingIdAndMemberId(drawingId, memberId) >= drawing.getEntriesPerMember())
+                throw CampaignException.conflict("MEMBER_ENTRY_LIMIT", "member entry limit reached");
+            if (entries.insertIfWindowOpen(drawingId, memberId, sagaId, idempotencyKey, units) == 1)
+                return new RecordResult(entries.findByIdempotencyKey(idempotencyKey).orElseThrow(), true);
         }
-        int rows = entries.insertIfWindowOpen(drawingId, memberId, sagaId, idempotencyKey,
-                weight == null ? 1 : Math.max(1, weight));
-        if (rows == 1) {
-            DrawingEntry created = entries.findByIdempotencyKey(idempotencyKey).orElseThrow();
-            return new RecordResult(created, true);
-        }
-        // 0 rows: either a duplicate key (replay) or the window/status predicate failed.
-        return entries.findByIdempotencyKey(idempotencyKey)
-                .map(existing -> {
-                    log.debug("idempotent entry replay for drawing {} key {}", drawingId, idempotencyKey);
-                    return new RecordResult(existing, false);
-                })
-                .orElseThrow(() -> CampaignException.conflict("DRAWING_CLOSED",
-                        "drawing " + drawingId + " is closed or outside its entry window"));
+        var existing = entries.findByIdempotencyKey(idempotencyKey)
+                .orElseThrow(() -> CampaignException.conflict("DRAWING_CLOSED", "drawing is closed or outside its window"));
+        if (existing.getDrawingId() != drawingId || existing.getMemberId() != memberId
+                || !java.util.Objects.equals(existing.getSagaId(), sagaId) || existing.getWeight() != units)
+            throw CampaignException.conflict("IDEMPOTENCY_CONFLICT", "key belongs to another entry");
+        return new RecordResult(existing, false);
     }
 }

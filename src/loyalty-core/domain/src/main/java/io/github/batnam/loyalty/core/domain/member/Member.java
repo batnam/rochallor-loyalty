@@ -13,6 +13,7 @@ import io.github.batnam.loyalty.core.domain.ledger.NewLedgerEntry;
 import io.github.batnam.loyalty.core.domain.tier.TierLadder;
 
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
@@ -93,8 +94,15 @@ public final class Member {
     public void appendEarn(long qualifyingDelta, long redeemableDelta, String sourceRef,
                            String earnSourceCode, String currency, Instant occurredAt,
                            TierLadder ladder, int expiryMonths) {
-        this.redeemableBalance += redeemableDelta;
-        this.qualifyingBalance += qualifyingDelta;
+        appendEarn(qualifyingDelta, redeemableDelta, sourceRef, earnSourceCode, currency, occurredAt,
+                ladder, expiryMonths, ZoneOffset.UTC);
+    }
+
+    public void appendEarn(long qualifyingDelta, long redeemableDelta, String sourceRef,
+                           String earnSourceCode, String currency, Instant occurredAt,
+                           TierLadder ladder, int expiryMonths, ZoneId zone) {
+        this.redeemableBalance = Math.addExact(this.redeemableBalance, redeemableDelta);
+        this.qualifyingBalance = Math.addExact(this.qualifyingBalance, qualifyingDelta);
         if (qualifyingDelta != 0) {
             this.currentTierCode = ladder.tierFor(this.qualifyingBalance).orElse(null);
         }
@@ -103,7 +111,7 @@ public final class Member {
                 sourceRef, null, earnSourceCode, currency, null, occurredAt));
 
         if (redeemableDelta > 0) {
-            Instant expiresAt = occurredAt.atZone(ZoneOffset.UTC).plusMonths(expiryMonths).toInstant();
+            Instant expiresAt = occurredAt.atZone(zone).plusMonths(expiryMonths).toInstant();
             pendingCohorts.add(new NewCohort(redeemableDelta, occurredAt, expiresAt));
         }
 
@@ -112,17 +120,16 @@ public final class Member {
     }
 
     /**
-     * Post an {@code Expired} entry for an unconsumed expired cohort (called by the Expiry Job). Both
-     * balances drop by {@code amount}; the Tier is recomputed because the Qualifying Balance moved.
+     * Expire only the qualifying points still attributable to this redeemable cohort.
      */
-    public void appendExpired(long amount, String sourceRef, Instant occurredAt, TierLadder ladder) {
-        this.redeemableBalance -= amount;
-        this.qualifyingBalance -= amount;
-        this.currentTierCode = ladder.tierFor(this.qualifyingBalance).orElse(null);
+    public void appendExpired(long qualifying, long amount, String sourceRef, Instant occurredAt, TierLadder ladder) {
+        this.redeemableBalance = Math.subtractExact(this.redeemableBalance, amount);
+        this.qualifyingBalance = Math.subtractExact(this.qualifyingBalance, qualifying);
+        if (qualifying != 0) this.currentTierCode = ladder.tierFor(this.qualifyingBalance).orElse(null);
 
-        pendingEntries.add(new NewLedgerEntry(EntryType.Expired, -amount, -amount, sourceRef,
+        pendingEntries.add(new NewLedgerEntry(EntryType.Expired, -qualifying, -amount, sourceRef,
                 "cohort expiry", null, null, null, occurredAt));
-        recordedEvents.add(new PointsExpired(memberId, programId, -amount, -amount, sourceRef, occurredAt));
+        recordedEvents.add(new PointsExpired(memberId, programId, -qualifying, -amount, sourceRef, occurredAt));
     }
 
     /**
@@ -132,8 +139,8 @@ public final class Member {
     public void appendAdjusted(long qualifyingDelta, long redeemableDelta, String reason,
                                Long approvalRequestId, String sourceRef, Instant occurredAt,
                                TierLadder ladder) {
-        this.redeemableBalance += redeemableDelta;
-        this.qualifyingBalance += qualifyingDelta;
+        this.redeemableBalance = Math.addExact(this.redeemableBalance, redeemableDelta);
+        this.qualifyingBalance = Math.addExact(this.qualifyingBalance, qualifyingDelta);
         if (qualifyingDelta != 0) {
             this.currentTierCode = ladder.tierFor(this.qualifyingBalance).orElse(null);
         }
@@ -151,12 +158,16 @@ public final class Member {
      * the remainder simply isn't tracked against a cohort — the Ledger stays the source of truth.
      */
     public void appendRedeemed(long points, String sourceRef, Instant now) {
-        this.redeemableBalance -= points;
+        appendRedeemed(points, sourceRef, now, now);
+    }
+
+    public void appendRedeemed(long points, String sourceRef, Instant now, Instant heldAt) {
+        this.redeemableBalance = Math.subtractExact(this.redeemableBalance, points);
 
         long remaining = points;
         for (OpenCohort c : openCohorts) {            // oldest-first
             if (remaining <= 0) break;
-            if (c.expiresAt().isBefore(now)) continue;    // expired cohorts aren't consumable
+            if (c.expiresAt().isBefore(heldAt)) continue;
             long take = Math.min(remaining, c.remaining());
             if (take <= 0) continue;
             c.consume(take);
@@ -181,8 +192,14 @@ public final class Member {
      */
     public void appendReversed(long origQualifyingDelta, long origRedeemableDelta, String sourceRef,
                                Instant occurredAt, TierLadder ladder) {
-        this.redeemableBalance -= origRedeemableDelta;
-        this.qualifyingBalance -= origQualifyingDelta;
+        appendReversed(origQualifyingDelta, origRedeemableDelta, sourceRef, occurredAt, ladder, null);
+    }
+
+    /** A linked refund consumes its own grant. A spent grant can leave a negative balance. */
+    public void appendReversed(long origQualifyingDelta, long origRedeemableDelta, String sourceRef,
+                               Instant occurredAt, TierLadder ladder, Long originalCohortId) {
+        this.redeemableBalance = Math.subtractExact(this.redeemableBalance, origRedeemableDelta);
+        this.qualifyingBalance = Math.subtractExact(this.qualifyingBalance, origQualifyingDelta);
         if (origQualifyingDelta != 0) {
             this.currentTierCode = ladder.tierFor(this.qualifyingBalance).orElse(null);
         }
@@ -190,7 +207,9 @@ public final class Member {
         long remaining = origRedeemableDelta;
         for (OpenCohort c : openCohorts) {            // oldest-first
             if (remaining <= 0) break;
-            if (c.expiresAt().isBefore(occurredAt)) continue;    // expired cohorts aren't consumable
+            if (originalCohortId != null ? c.cohortId() != originalCohortId : c.expiresAt().isBefore(occurredAt)) {
+                continue;
+            }
             long take = Math.min(remaining, c.remaining());
             if (take <= 0) continue;
             c.consume(take);

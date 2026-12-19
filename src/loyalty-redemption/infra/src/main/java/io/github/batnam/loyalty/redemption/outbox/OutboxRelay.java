@@ -12,6 +12,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Transactional-outbox relay (L3 §4 component 13). Two responsibilities:
@@ -55,13 +56,15 @@ public class OutboxRelay {
     }
 
     /** Publish PENDING rows to MSK. Runs in its own transaction, decoupled from business writes. */
-    @Scheduled(fixedDelayString = "PT1S")
+    @Scheduled(fixedDelayString = "PT1S", initialDelayString = "${redemption.outbox.initial-delay:PT0S}")
     @Transactional
     public void drain() {
         List<OutboxEntry> batch = outbox.findByStatusOrderByCreatedAtAsc(
                 OutboxEntry.Status.PENDING, Limit.of(batchSize));
+        CompletableFuture.allOf(batch.stream()
+                .map(e -> kafka.send(e.getTopic(), e.getPartitionKey(), e.getPayload()))
+                .toArray(CompletableFuture[]::new)).join();
         for (OutboxEntry e : batch) {
-            kafka.send(e.getTopic(), e.getPartitionKey(), e.getPayload());
             e.markSent();
             log.debug("relayed outbox id={} eventType={} topic={}", e.getId(), e.getEventType(), e.getTopic());
         }

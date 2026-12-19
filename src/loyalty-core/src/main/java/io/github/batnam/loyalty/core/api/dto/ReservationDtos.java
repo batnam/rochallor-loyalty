@@ -14,7 +14,7 @@ public final class ReservationDtos {
     public record ReservationRequest(Long memberId, Long programId, Long points, Long rewardId, Integer ttlSeconds) {
     }
 
-    public record CommitRequest(String externalRef) {
+    public record CommitRequest(String externalRef, Long qualifyingDelta) {
     }
 
     public record ReleaseRequest(String reason) {

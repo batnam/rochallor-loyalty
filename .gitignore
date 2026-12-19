@@ -195,3 +195,5 @@ bin/
 
 # IDE - VS Code Java
 .vscode/
+
+docs/roadmap

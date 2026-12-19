@@ -35,7 +35,8 @@ public class MemberLifecycleConsumer {
         long customerId = node.path("customerId").asLong();
 
         if ("CUSTOMER_CLOSED".equals(lifecycleType)) {
-            membership.closeForCustomer(customerId, "CUSTOMER_CLOSED");
+            membership.closeForCustomer(customerId, "CUSTOMER_CLOSED", node.hasNonNull("occurredAt")
+                    ? java.time.Instant.parse(node.get("occurredAt").asText()) : null);
         } else {
             log.warn("ignoring unsupported lifecycleType={} (customerId={})", lifecycleType, customerId);
         }

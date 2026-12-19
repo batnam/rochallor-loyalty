@@ -1,6 +1,7 @@
 package io.github.batnam.loyalty.redemption.saga;
 
 import jakarta.persistence.Column;
+import jakarta.persistence.Embedded;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
@@ -54,6 +55,9 @@ public class RedemptionSaga {
     @Column(name = "ledger_entry_id")
     private Long ledgerEntryId;
 
+    @Column(name = "late_delivery_at")
+    private Instant lateDeliveryAt;
+
     @Column(name = "failure_reason")
     private String failureReason;
 
@@ -62,6 +66,22 @@ public class RedemptionSaga {
 
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt = Instant.now();
+
+    @Embedded
+    private CashbackOrder cashback;
+
+    public static RedemptionSaga cashback(long programId, long memberId, long rewardId, long cost, CashbackOrder order) {
+        RedemptionSaga saga = reserved(programId, memberId, rewardId, "CASHBACK", cost, null);
+        saga.cashback = order;
+        return saga;
+    }
+
+    public CashbackOrder getCashback() { return cashback; }
+
+    public void protect(long reservationId) {
+        transitionTo(SagaStatus.RECONCILING);
+        this.reservationId = reservationId;
+    }
 
     protected RedemptionSaga() {
     }
@@ -115,6 +135,14 @@ public class RedemptionSaga {
         transitionTo(SagaStatus.FAILED);
         this.failureReason = reason;
     }
+
+    public boolean recordLateDelivery() {
+        if ((status != SagaStatus.RELEASED && status != SagaStatus.FAILED) || lateDeliveryAt != null) return false;
+        lateDeliveryAt = Instant.now();
+        return true;
+    }
+
+    public Instant getLateDeliveryAt() { return lateDeliveryAt; }
 
     @PreUpdate
     void touch() { this.updatedAt = Instant.now(); }

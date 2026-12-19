@@ -8,10 +8,12 @@ import io.github.batnam.loyalty.core.domain.tier.TierLadder;
 import io.github.batnam.loyalty.core.program.ProgramConfigService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.time.ZoneId;
 import java.util.Optional;
 
 /**
@@ -34,7 +36,11 @@ public class LedgerService {
     private final Members memberPort;
     private final Ledger ledgerPort;
 
-    public LedgerService(ProgramConfigService programConfig, Members memberPort, Ledger ledgerPort) {
+    private final ZoneId zone;
+
+    public LedgerService(ProgramConfigService programConfig, Members memberPort, Ledger ledgerPort,
+            @Value("${bank.zone:UTC}") String zone) {
+        this.zone = ZoneId.of(zone);
         this.programConfig = programConfig;
         this.memberPort = memberPort;
         this.ledgerPort = ledgerPort;
@@ -45,6 +51,14 @@ public class LedgerService {
     public AppendResult appendEarn(long memberId, long programId, String sourceRef,
                                    long qualifyingDelta, long redeemableDelta, String earnSourceCode,
                                    String currency, Instant occurredAt) {
+        return appendEarn(memberId, programId, sourceRef, qualifyingDelta, redeemableDelta, earnSourceCode,
+                currency, occurredAt, null, null);
+    }
+
+    @Transactional
+    public AppendResult appendEarn(long memberId, long programId, String sourceRef,
+                                   long qualifyingDelta, long redeemableDelta, String earnSourceCode,
+                                   String currency, Instant occurredAt, String tierAtEvent, Integer approvedExpiry) {
         Optional<LedgerEntryView> existing = ledgerPort.findExisting(sourceRef, d(EntryType.Earned));
         if (existing.isPresent()) {
             return new AppendResult(existing.get(), true);
@@ -52,9 +66,10 @@ public class LedgerService {
         Instant earnedAt = occurredAt != null ? occurredAt : Instant.now();
 
         Member member = memberPort.loadForUpdate(memberId);
-        int expiryMonths = programConfig.effectiveExpiryMonths(programId, member.currentTierCode());
+        int expiryMonths = approvedExpiry != null ? approvedExpiry : programConfig.effectiveExpiryMonths(programId,
+                tierAtEvent != null ? tierAtEvent : member.currentTierCode());
         member.appendEarn(qualifyingDelta, redeemableDelta, sourceRef, earnSourceCode, currency,
-                earnedAt, tierLadder(programId), expiryMonths);
+                earnedAt, tierLadder(programId), expiryMonths, zone);
         memberPort.save(member);
 
         LedgerEntryView saved = requireView(sourceRef, EntryType.Earned);
@@ -62,28 +77,32 @@ public class LedgerService {
         return new AppendResult(saved, false);
     }
 
+    public long redeemedEntryId(String sourceRef) {
+        return requireView(sourceRef, EntryType.Redeemed).entryId();
+    }
+
     /** Append a {@code Redeemed} entry on reservation commit; the aggregate consumes cohorts FIFO. */
     @Transactional
-    public AppendResult appendRedeemed(long memberId, long programId, long points, String sourceRef) {
+    public AppendResult appendRedeemed(long memberId, long programId, long points, String sourceRef, Instant heldAt) {
         Optional<LedgerEntryView> existing = ledgerPort.findExisting(sourceRef, d(EntryType.Redeemed));
         if (existing.isPresent()) {
             return new AppendResult(existing.get(), true);
         }
         Member member = memberPort.loadForUpdate(memberId);
-        member.appendRedeemed(points, sourceRef, Instant.now());
+        member.appendRedeemed(points, sourceRef, Instant.now(), heldAt);
         memberPort.save(member);
         return new AppendResult(requireView(sourceRef, EntryType.Redeemed), false);
     }
 
     /** Append an {@code Expired} entry for an unconsumed expired cohort (called by the Expiry Job). */
     @Transactional
-    public AppendResult appendExpired(long memberId, long programId, long amount, String sourceRef) {
+    public AppendResult appendExpired(long memberId, long programId, long qualifying, long amount, String sourceRef) {
         Optional<LedgerEntryView> existing = ledgerPort.findExisting(sourceRef, d(EntryType.Expired));
         if (existing.isPresent()) {
             return new AppendResult(existing.get(), true);
         }
         Member member = memberPort.loadForUpdate(memberId);
-        member.appendExpired(amount, sourceRef, Instant.now(), tierLadder(programId));
+        member.appendExpired(qualifying, amount, sourceRef, Instant.now(), tierLadder(programId));
         memberPort.save(member);
         return new AppendResult(requireView(sourceRef, EntryType.Expired), false);
     }
@@ -97,12 +116,19 @@ public class LedgerService {
     @Transactional
     public AppendResult appendReversed(long memberId, long programId, long qualifyingDelta,
                                        long redeemableDelta, String sourceRef) {
+        return appendReversed(memberId, programId, qualifyingDelta, redeemableDelta, sourceRef, null, Instant.now());
+    }
+
+    /** Attribute a linked reversal to the original qualifying window. The ledger records creation time separately. */
+    @Transactional
+    public AppendResult appendReversed(long memberId, long programId, long qualifyingDelta, long redeemableDelta,
+                                       String sourceRef, Long cohortId, Instant earnedAt) {
         Optional<LedgerEntryView> existing = ledgerPort.findExisting(sourceRef, d(EntryType.Reversed));
         if (existing.isPresent()) {
             return new AppendResult(existing.get(), true);
         }
         Member member = memberPort.loadForUpdate(memberId);
-        member.appendReversed(qualifyingDelta, redeemableDelta, sourceRef, Instant.now(), tierLadder(programId));
+        member.appendReversed(qualifyingDelta, redeemableDelta, sourceRef, earnedAt, tierLadder(programId), cohortId);
         memberPort.save(member);
         return new AppendResult(requireView(sourceRef, EntryType.Reversed), false);
     }

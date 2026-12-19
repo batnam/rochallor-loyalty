@@ -80,6 +80,8 @@ services:
       <<: *backend-env
       SERVER_PORT: 8081
       DB_URL: jdbc:postgresql://postgres:5432/loyalty_core
+      EARNING_BASE_URL: http://loyalty-earning:8082
+      REDEMPTION_BASE_URL: http://loyalty-redemption:8083
     ports:
       - "8081:8081"
     depends_on: *infra-deps
@@ -105,6 +107,7 @@ services:
       DB_URL: jdbc:postgresql://postgres:5432/loyalty_redemption
       CORE_BASE_URL: http://loyalty-core:8081
       CAMPAIGN_BASE_URL: http://loyalty-campaign:8084
+      REDEMPTION_CASHBACK_ACCOUNT_KEY: ${REDEMPTION_CASHBACK_ACCOUNT_KEY:-local-development-only}
       # PAYMENT_HUB_BASE_URL / VOUCHER_PARTNER_BASE_URL: external systems, no local stub.
     ports:
       - "8083:8083"
@@ -127,6 +130,7 @@ services:
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       SERVER_PORT: 8085
+      CORE_BASE_URL: http://loyalty-core:8081
       VOUCHER_WEBHOOK_HMAC_SECRET: dev-only-local-secret
     ports:
       - "8085:8085"
@@ -159,7 +163,6 @@ services:
       EARNING_BASE_URL: http://loyalty-earning:8082
       REDEMPTION_BASE_URL: http://loyalty-redemption:8083
       CAMPAIGN_BASE_URL: http://loyalty-campaign:8084
-      BRIDGE_BASE_URL: http://loyalty-integration-bridge:8085
     ports:
       - "8091:8091"
     depends_on:
@@ -167,7 +170,6 @@ services:
       - loyalty-earning
       - loyalty-redemption
       - loyalty-campaign
-      - loyalty-integration-bridge
 
 volumes:
   pgdata:

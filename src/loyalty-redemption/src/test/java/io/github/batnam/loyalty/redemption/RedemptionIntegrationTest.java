@@ -3,6 +3,8 @@ package io.github.batnam.loyalty.redemption;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.tomakehurst.wiremock.WireMockServer;
+import io.github.batnam.loyalty.redemption.config.RedemptionProperties;
+import io.github.batnam.loyalty.redemption.outbox.OutboxRelay;
 import io.github.batnam.loyalty.redemption.outbox.OutboxEntry;
 import io.github.batnam.loyalty.redemption.outbox.OutboxRepository;
 import io.github.batnam.loyalty.redemption.reward.Reward;
@@ -24,6 +26,7 @@ import org.springframework.http.MediaType;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.client.RestClient;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -32,9 +35,10 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
 import java.util.Map;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
-import static com.github.tomakehurst.wiremock.client.WireMock.equalTo;
 import static com.github.tomakehurst.wiremock.client.WireMock.equalToJson;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
 import static com.github.tomakehurst.wiremock.client.WireMock.okJson;
@@ -45,6 +49,9 @@ import static com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlPathMatching;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.options;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.mock;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.testcontainers.DockerClientFactory.instance;
 
@@ -87,9 +94,11 @@ class RedemptionIntegrationTest {
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);
         registry.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
+        registry.add("redemption.cashback.account-key", () -> "integration-tests-only");
         registry.add("redemption.core.base-url", STUBS::baseUrl);
         registry.add("redemption.payment-hub.base-url", STUBS::baseUrl);
         registry.add("redemption.voucher-partner.base-url", STUBS::baseUrl);
+        registry.add("redemption.voucher-partner.lookup-enabled", () -> "true");
         registry.add("redemption.campaign.base-url", STUBS::baseUrl);
     }
 
@@ -102,6 +111,8 @@ class RedemptionIntegrationTest {
     @Autowired SagaRepository sagas;
     @Autowired RedemptionIdempotencyRepository idempotency;
     @Autowired OutboxRepository outbox;
+    @Autowired RedemptionProperties properties;
+
     @Autowired RewardRepository rewards;
     @Autowired RewardInventoryRepository inventories;
     @Autowired RewardEligibilityRepository eligibilities;
@@ -131,6 +142,9 @@ class RedemptionIntegrationTest {
                 {"reservationId":%d,"memberId":%d,"programId":%d,"points":5000,"status":"HELD",
                  "externalRef":null,"expiresAt":"2026-05-30T10:15:00Z"}""".formatted(RESERVATION, MEMBER, PROGRAM))
                 .withStatus(201)));
+        STUBS.stubFor(post(urlEqualTo("/reservations/cashback")).willReturn(okJson("""
+                {"reservationId":%d,"memberId":%d,"programId":%d,"points":5000,"status":"RECONCILING"}"""
+                .formatted(RESERVATION, MEMBER, PROGRAM)).withStatus(201)));
         STUBS.stubFor(post(urlPathMatching("/reservations/\\d+/commit")).willReturn(okJson("""
                 {"reservationId":%d,"memberId":%d,"programId":%d,"points":5000,"status":"COMMITTED",
                  "externalRef":null,"expiresAt":"2026-05-30T10:15:00Z","ledgerEntryId":900}"""
@@ -186,7 +200,23 @@ class RedemptionIntegrationTest {
     }
 
     private int reserveCalls() {
-        return STUBS.findAll(postRequestedFor(urlEqualTo("/reservations"))).size();
+        return STUBS.findAll(postRequestedFor(urlPathMatching("/reservations(/cashback)?"))).size();
+    }
+
+    @Test
+    @Transactional
+    @SuppressWarnings("unchecked")
+    void outboxRequiresBrokerAcknowledgement() {
+        KafkaTemplate<String, String> broker = mock(KafkaTemplate.class);
+        OutboxRelay relay = new OutboxRelay(outbox, broker, mapper, properties);
+        var row = outbox.save(OutboxEntry.pending("Redemption", "RedemptionCompleted", "test", "key", "{}"));
+        when(broker.send("test", "key", "{}"))
+                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("offline")))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        assertThatThrownBy(relay::drain).hasRootCauseMessage("offline");
+        assertThat(row.getStatus()).isEqualTo(OutboxEntry.Status.PENDING);
+        relay.drain();
+        assertThat(row.getStatus()).isEqualTo(OutboxEntry.Status.SENT);
     }
 
     private OutboxEntry outboxOf(String eventType) {
@@ -215,6 +245,17 @@ class RedemptionIntegrationTest {
     }
 
     @Test
+    void partialBankEvidenceCannotSettlePoints() {
+        STUBS.stubFor(post(urlEqualTo("/disbursements"))
+                .willReturn(okJson("{\"status\":\"PAID\",\"externalRef\":\"x\"}")));
+        long reward = activeReward("CASHBACK", 5000, "{\"amount\":50000,\"currency\":\"VND\"}", 1L);
+        StringBuilder body = new StringBuilder();
+        assertThat(postJson("/redemptions", redemption(reward), Map.of("Idempotency-Key", "hybrid"), body))
+                .isEqualTo(202);
+        assertThat(body.toString()).contains("RECONCILING");
+    }
+
+    @Test
     void eligibilityRejectReturns409WithoutReserving() {
         stubProjection(100);   // below the 5000 cost
         long rewardId = activeReward("CASHBACK", 5000, "{\"amount\":50000,\"currency\":\"VND\"}", null);
@@ -228,10 +269,62 @@ class RedemptionIntegrationTest {
     }
 
     @Test
+    void pausingForRepricingRequiresTheCurrentRevisionAndFreshApproval() throws Exception {
+        long id = activeReward("CASHBACK", 5000, "{\"amount\":50000,\"currency\":\"VND\"}", 2L);
+        String path = "/rewards/" + id;
+        var pause = Map.of("status","DRAFT","pointCost",7000,"expectedVersion",1);
+        var result = new StringBuilder();
+        assertThat(patch(path,pause,result)).as(result.toString()).isEqualTo(200);
+        var draft = mapper.readTree(result.toString());
+        assertThat(draft.path("status").asText()).isEqualTo("DRAFT");
+        assertThat(draft.path("pointCost").asLong()).isEqualTo(7000);
+        assertThat(draft.path("rewardRevision").asInt()).isEqualTo(2);
+        assertThat(patch(path,pause,new StringBuilder())).isEqualTo(409);
+        assertThat(patch(path,Map.of("status","ACTIVE"),new StringBuilder())).isEqualTo(409);
+        assertThat(patch(path,Map.of("status","ACTIVE","bepApprovalRef","old",
+                "expectedVersion",1,"approvalRequestId",12),new StringBuilder())).isEqualTo(409);
+        assertThat(patch(path,Map.of("status","ACTIVE","bepApprovalRef","new",
+                "expectedVersion",2,"approvalRequestId",13),new StringBuilder())).isEqualTo(200);
+        assertThat(patch(path,pause,new StringBuilder())).isEqualTo(409);
+        assertThat(catalogue.get(id).isActive()).isTrue();
+        assertThat(catalogue.get(id).getRewardRevision()).isEqualTo(2);
+        var old = new java.util.HashMap<>(redemption(id));
+        for (int version : java.util.List.of(0,1)) {
+            if (version != 0) old.put("rewardRevision",version);
+            var error = new StringBuilder();
+            assertThat(postJson("/redemptions",old,Map.of("Idempotency-Key","repriced-" + version),error)).isEqualTo(409);
+            assertThat(error.toString()).contains("QUOTE_CHANGED");
+        }
+        assertThat(reserveCalls()).isZero();
+        STUBS.stubFor(post(urlEqualTo("/reservations/cashback")).willReturn(okJson("""
+                {"reservationId":%d,"memberId":%d,"programId":%d,"points":7000,"status":"RECONCILING"}"""
+                .formatted(RESERVATION, MEMBER, PROGRAM)).withStatus(201)));
+        old.put("rewardRevision",2);
+        assertThat(postJson("/redemptions",old,Map.of("Idempotency-Key","confirmed"),new StringBuilder())).isEqualTo(200);
+        assertThat(reserveCalls()).isOne();
+    }
+
+    @Test
+    void retryOfEarlierApprovalAcknowledgesOnlyItsOriginalRevision() throws Exception {
+        var reward = catalogue.createReward("op", PROGRAM, "THIRD_PARTY_VOUCHER", "Tea", 5000,
+                Map.of("sku","TEA"),null,1L);
+        String path = "/rewards/" + reward.getRewardId();
+        var first = Map.of("status","ACTIVE","bepApprovalRef","A","expectedVersion",1,"approvalRequestId",16);
+        assertThat(patch(path,first,new StringBuilder())).isEqualTo(200);
+        assertThat(patch(path,Map.of("status","DRAFT","pointCost",7000,"expectedVersion",1),new StringBuilder())).isEqualTo(200);
+        assertThat(patch(path,Map.of("status","ACTIVE","bepApprovalRef","B",
+                "expectedVersion",2,"approvalRequestId",17),new StringBuilder())).isEqualTo(200);
+        assertThat(patch(path,first,new StringBuilder())).isEqualTo(200);
+        assertThat(catalogue.get(reward.getRewardId()).getActivationRequestId()).isEqualTo(17);
+        assertThat(patch(path,Map.of("status","ACTIVE","bepApprovalRef","A",
+                "expectedVersion",2,"approvalRequestId",16),new StringBuilder())).isEqualTo(409);
+    }
+
+    @Test
     void insufficientBalanceFromCoreReturns409AndRestoresInventory() {
         // Projection looks fine, but core rejects the reserve with 409 (authoritative). Inventory=1 must
         // be restored so it isn't leaked.
-        STUBS.stubFor(post(urlEqualTo("/reservations")).willReturn(
+        STUBS.stubFor(post(urlEqualTo("/reservations/cashback")).willReturn(
                 aResponse().withStatus(409).withHeader("Content-Type", "application/json")
                         .withBody("{\"code\":\"INSUFFICIENT_BALANCE\"}")));
         long rewardId = activeReward("CASHBACK", 5000, "{\"amount\":50000,\"currency\":\"VND\"}", 1L);
@@ -241,7 +334,71 @@ class RedemptionIntegrationTest {
 
         assertThat(status).isEqualTo(409);
         assertThat(body.toString()).contains("INSUFFICIENT_BALANCE");
+        StringBuilder retry = new StringBuilder();
+        assertThat(postJson("/redemptions", redemption(rewardId), Map.of("Idempotency-Key", "k-3"), retry))
+                .isEqualTo(409);
+        assertThat(retry.toString()).contains("INSUFFICIENT_BALANCE");
+        assertThat(outboxOf("RedemptionFailed").getPayload()).contains("ELIGIBILITY_REJECTED");
         assertThat(inventories.findById(rewardId).orElseThrow().getRemaining()).isEqualTo(1);   // restored
+    }
+
+    @Test
+    void anOutstandingVoucherUsesTheMemberLimitBeforeThePartnerReplies() {
+        var rules = new io.github.batnam.loyalty.redemption.elig.EligibilityRules(null, null, null, 1, 30);
+        var reward = catalogue.createReward("op", PROGRAM, "THIRD_PARTY_VOUCHER", "Tea", 5000,
+                Map.of("sku","TEA"), rules, 2L);
+        long id = reward.getRewardId();
+        catalogue.updateReward("op", id, RewardStatus.ACTIVE, null, "BEP-CAP");
+        STUBS.stubFor(get(urlPathMatching("/members/.*/programs/.*/projection")).willReturn(okJson("""
+                {"memberId":42,"programId":1,"redeemableBalance":20000,"qualifyingBalance":0,"status":"ACTIVE","tenureDays":30}
+                """)));
+        var body = new StringBuilder();
+        assertThat(postJson("/redemptions", redemption(id), Map.of("Idempotency-Key", "tea-1"), body))
+                .as(body.toString()).isEqualTo(202);
+        var denied = new StringBuilder();
+        assertThat(postJson("/redemptions", redemption(id), Map.of("Idempotency-Key", "tea-2"), denied))
+                .isEqualTo(409);
+        assertThat(denied.toString()).contains("PER_MEMBER_CAP");
+        assertThat(inventories.findById(id).orElseThrow().getRemaining()).isOne();
+        assertThat(reserveCalls()).isOne();
+    }
+
+    @Test
+    void unknownProvisioningKeepsAStableReferenceUntilThePartnerConfirms() throws Exception {
+        long reward = activeReward("THIRD_PARTY_VOUCHER", 5000, "{\"sku\":\"TEA\"}", 1L);
+        STUBS.stubFor(post(urlEqualTo("/provision")).willReturn(aResponse().withStatus(503)));
+        var body = new StringBuilder();
+        assertThat(postJson("/redemptions", redemption(reward), Map.of("Idempotency-Key", "unknown"), body))
+                .isEqualTo(202);
+        long id = mapper.readTree(body.toString()).path("redemptionId").asLong();
+        String ref = "saga-" + id;
+        assertThat(sagas.findById(id).orElseThrow().getExternalRef()).isEqualTo(ref);
+        assertThat(STUBS.findAll(postRequestedFor(urlPathMatching("/reservations/\\d+/release")))).isEmpty();
+        STUBS.stubFor(get(urlEqualTo("/provision/" + ref)).willReturn(okJson("""
+                {"externalRef":"%s","status":"READY","voucherCode":"synthetic"}
+                """.formatted(ref))));
+        assertThat(postJson("/reconciliation/vouchers/" + id + "/lookup", Map.of(), Map.of(), new StringBuilder()))
+                .isEqualTo(200);
+        assertThat(sagas.findById(id).orElseThrow().getStatus()).isEqualTo(SagaStatus.COMMITTED);
+    }
+
+    @Test
+    void voucherLookupRequiresAMatchingReferenceAndCanOnlyCommitOnce() throws Exception {
+        long reward = activeReward("THIRD_PARTY_VOUCHER", 5000, "{\"sku\":\"COFFEE\"}", null);
+        var body = new StringBuilder();
+        assertThat(postJson("/redemptions", redemption(reward), Map.of("Idempotency-Key", "lookup"), body))
+                .isEqualTo(202);
+        long id = mapper.readTree(body.toString()).path("redemptionId").asLong();
+        String endpoint = "/reconciliation/vouchers/" + id + "/lookup";
+        for (String ref : List.of("other", "VP-REF-1", "VP-REF-1")) {
+            STUBS.stubFor(get(urlEqualTo("/provision/VP-REF-1")).willReturn(okJson("""
+                    {"externalRef":"%s","status":"READY","voucherCode":"synthetic"}
+                    """.formatted(ref))));
+            assertThat(postJson(endpoint, Map.of(), Map.of(), new StringBuilder())).isEqualTo(200);
+            assertThat(sagas.findById(id).orElseThrow().getStatus())
+                    .isEqualTo(ref.equals("other") ? SagaStatus.FULFILLING : SagaStatus.COMMITTED);
+        }
+        assertThat(STUBS.findAll(postRequestedFor(urlPathMatching("/reservations/\\d+/commit")))).hasSize(1);
     }
 
     @Test
@@ -323,12 +480,6 @@ class RedemptionIntegrationTest {
 
     @Test
     void tierBoostRedemptionGrantsQualifyingViaCoreAndCommits() {
-        // TIER_BOOST: redeemable spend committed via the normal reservation, PLUS a qualifying-only grant
-        // posted to core's earning seam (POST /ledger/earn). The grant is keyed on the Saga.
-        STUBS.stubFor(post(urlEqualTo("/ledger/earn")).willReturn(okJson("""
-                {"entryId":1234,"memberId":%d,"programId":%d,"entryType":"Earned",
-                 "qualifyingDelta":2000,"redeemableDelta":0,"sourceRef":"tierboost","createdAt":"2026-05-30T10:15:00Z"}"""
-                .formatted(MEMBER, PROGRAM))));
         long rewardId = activeReward("TIER_BOOST", 5000, "{\"qualifyingDelta\":2000}", null);
 
         StringBuilder body = new StringBuilder();
@@ -336,55 +487,34 @@ class RedemptionIntegrationTest {
 
         assertThat(status).isEqualTo(200);
         assertThat(body.toString()).contains("\"status\":\"COMMITTED\"");
-        // Redeemable spend committed via the normal reservation.
-        assertThat(STUBS.findAll(postRequestedFor(urlPathMatching("/reservations/\\d+/commit")))).hasSize(1);
-        // Qualifying-only grant: redeemableDelta 0, qualifyingDelta +2000, earnSourceCode TIER_BOOST,
-        // sourceRef == Idempotency-Key == "tierboost-<sagaId>".
-        long sagaId = mapper(body).path("redemptionId").asLong();
-        String sourceRef = "tierboost-" + sagaId;
-        assertThat(STUBS.findAll(postRequestedFor(urlEqualTo("/ledger/earn"))
-                .withHeader("Idempotency-Key", equalTo(sourceRef))
-                .withRequestBody(equalToJson(
-                        "{\"memberId\":" + MEMBER + ",\"programId\":" + PROGRAM
-                                + ",\"earnSourceCode\":\"TIER_BOOST\",\"sourceRef\":\"" + sourceRef + "\""
-                                + ",\"qualifyingDelta\":2000,\"redeemableDelta\":0}",
-                        true, true)))).hasSize(1);
-        // Completed event carries the core entry id as the adapter's external ref.
-        assertThat(outboxOf("RedemptionCompleted").getPayload()).contains("\"externalRef\":\"1234\"");
+        // The grant must share the transaction that debits the points, including on retry.
+        assertThat(STUBS.findAll(postRequestedFor(urlEqualTo("/ledger/earn")))).isEmpty();
+        assertThat(STUBS.findAll(postRequestedFor(urlPathMatching("/reservations/\\d+/commit"))
+                .withRequestBody(equalToJson("{\"qualifyingDelta\":2000}", true, true)))).hasSize(1);
+        assertThat(outboxOf("RedemptionCompleted").getPayload()).contains("tierboost-");
     }
 
     @Test
-    void materialGoodsStubReservesCommitsAndEmitsSyntheticShipmentRef() {
-        long rewardId = activeReward("MATERIAL_GOODS", 5000, "{\"item\":\"MUG\"}", null);
-
-        StringBuilder body = new StringBuilder();
-        int status = postJson("/redemptions", redemption(rewardId), Map.of("Idempotency-Key", "mg-1"), body);
-
-        assertThat(status).isEqualTo(200);
-        assertThat(body.toString()).contains("\"status\":\"COMMITTED\"");
-        assertThat(reserveCalls()).isEqualTo(1);
-        assertThat(STUBS.findAll(postRequestedFor(urlPathMatching("/reservations/\\d+/commit")))).hasSize(1);
-        // Stub adapter: no real external call, synthetic shipment ref SHP-<rewardId>-<sagaId>.
-        long sagaId = mapper(body).path("redemptionId").asLong();
-        assertThat(outboxOf("RedemptionCompleted").getPayload())
-                .contains("\"externalRef\":\"SHP-" + rewardId + "-" + sagaId + "\"");
+    void materialGoodsWithoutProviderReleasesPoints() {
+        assertUnconfiguredProvider("MATERIAL_GOODS", "mg-1");
     }
 
     @Test
-    void charityDonationStubReservesCommitsAndEmitsSyntheticReceiptRef() {
-        long rewardId = activeReward("CHARITY_DONATION", 5000, "{\"charity\":\"RED-CROSS\"}", null);
+    void charityDonationWithoutProviderReleasesPoints() {
+        assertUnconfiguredProvider("CHARITY_DONATION", "cd-1");
+    }
 
+    private void assertUnconfiguredProvider(String type, String key) {
+        long rewardId = activeReward(type, 5000, "{}", null);
         StringBuilder body = new StringBuilder();
-        int status = postJson("/redemptions", redemption(rewardId), Map.of("Idempotency-Key", "cd-1"), body);
+        int status = postJson("/redemptions", redemption(rewardId), Map.of("Idempotency-Key", key), body);
 
         assertThat(status).isEqualTo(200);
-        assertThat(body.toString()).contains("\"status\":\"COMMITTED\"");
+        assertThat(body.toString()).contains("\"status\":\"FAILED\"");
         assertThat(reserveCalls()).isEqualTo(1);
-        assertThat(STUBS.findAll(postRequestedFor(urlPathMatching("/reservations/\\d+/commit")))).hasSize(1);
-        // Stub adapter: no real external call, synthetic donation receipt ref DON-<rewardId>-<sagaId>.
-        long sagaId = mapper(body).path("redemptionId").asLong();
-        assertThat(outboxOf("RedemptionCompleted").getPayload())
-                .contains("\"externalRef\":\"DON-" + rewardId + "-" + sagaId + "\"");
+        assertThat(STUBS.findAll(postRequestedFor(urlPathMatching("/reservations/\\d+/commit")))).isEmpty();
+        assertThat(STUBS.findAll(postRequestedFor(urlPathMatching("/reservations/\\d+/release")))).hasSize(1);
+        assertThat(outboxOf("RedemptionFailed").getPayload()).contains("PARTNER_FAILURE");
     }
 
     private JsonNode mapper(StringBuilder body) {

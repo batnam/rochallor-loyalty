@@ -16,6 +16,19 @@ import java.util.Optional;
  */
 public interface Rules {
 
+    record Definition(long ruleId, int version, String dslJson, Long epoch) {
+        public Definition(long ruleId, int version, String dslJson) {
+            this(ruleId, version, dslJson, null);
+        }
+    }
+
+    List<Definition> snapshot(long programId, String source, Instant occurredAt);
+
+    List<Long> enrollmentPrograms(String source, Instant occurredAt);
+
+    ActiveRule restore(Definition definition);
+
+
     /**
      * Hot-path resolution: every ACTIVE rule for {@code (programId, earnSourceCode)} whose validity
      * window contains {@code now}, DSL already parsed. An unknown source code yields an empty list.

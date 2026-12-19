@@ -24,14 +24,15 @@ public final class RedemptionDtos {
     // --- redemptions ---------------------------------------------------------
 
     public record RedemptionRequest(Long memberId, Long customerId, String accountNumber, Long programId,
-                                    Long rewardId, String stepUpToken) {
+                                    Long rewardId, Integer rewardRevision, String stepUpToken, Boolean externalIdentity) {
     }
 
-    public record RedemptionResponse(Long redemptionId, Long memberId, Long rewardId, String status,
+    public record RedemptionResponse(Long redemptionId, Long programId, String programCode, Long memberId,
+                                     Long rewardId, String status,
                                      Long ledgerEntryId, String externalRef, Instant createdAt,
                                      Instant updatedAt) {
-        public static RedemptionResponse from(RedemptionSaga s) {
-            return new RedemptionResponse(s.getSagaId(), s.getMemberId(), s.getRewardId(),
+        public static RedemptionResponse from(RedemptionSaga s, String programCode) {
+            return new RedemptionResponse(s.getSagaId(), s.getProgramId(), programCode, s.getMemberId(), s.getRewardId(),
                     s.getStatus().name(), s.getLedgerEntryId(), s.getExternalRef(),
                     s.getCreatedAt(), s.getUpdatedAt());
         }
@@ -55,19 +56,19 @@ public final class RedemptionDtos {
     }
 
     public record RewardUpdateRequest(String status, Long pointCost, Long inventoryTotal,
-                                      String bepApprovalRef) {
+                                      String bepApprovalRef, Long approvalRequestId, Integer expectedVersion) {
     }
 
-    public record RewardResponse(Long programId, Long rewardId, String rewardTypeCode, int rewardRevision,
+    public record RewardResponse(Long programId, String programCode, Long rewardId, String rewardTypeCode, int rewardRevision,
                                  String name, long pointCost, String status, Long inventoryTotal,
-                                 Long inventoryRemaining, Object fulfillmentParams) {
-        public static RewardResponse from(Reward r, RewardInventory invOrNull, ObjectMapper mapper) {
+                                 Long inventoryRemaining, Object fulfillmentParams, Long activationRequestId) {
+        public static RewardResponse from(Reward r, RewardInventory invOrNull, ObjectMapper mapper, String programCode) {
             Object params = readJsonOrNull(r.getFulfillmentParams(), mapper);
             Long total = invOrNull == null ? null : invOrNull.getTotal();
             Long remaining = invOrNull == null ? null : invOrNull.getRemaining();
-            return new RewardResponse(r.getProgramId(), r.getRewardId(), r.getRewardTypeCode(),
+            return new RewardResponse(r.getProgramId(), programCode, r.getRewardId(), r.getRewardTypeCode(),
                     r.getRewardRevision(), r.getName(), r.getPointCost(), r.getStatus().name(),
-                    total, remaining, params);
+                    total, remaining, params, r.getActivationRequestId());
         }
     }
 

@@ -29,11 +29,14 @@ public class KafkaConfig {
 
     private final String bootstrapServers;
     private final String groupId;
+    private final Integer sessionTimeoutMs;
 
     public KafkaConfig(@Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
-                       @Value("${spring.application.name}") String groupId) {
+                       @Value("${spring.application.name}") String groupId,
+                       @Value("${earning.session-timeout-ms:#{null}}") Integer sessionTimeoutMs) {
         this.bootstrapServers = bootstrapServers;
         this.groupId = groupId;
+        this.sessionTimeoutMs = sessionTimeoutMs;
     }
 
     @Bean
@@ -56,6 +59,9 @@ public class KafkaConfig {
         props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
         props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
+        if (sessionTimeoutMs != null) {
+            props.put(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, sessionTimeoutMs);
+        }
         return new DefaultKafkaConsumerFactory<>(props);
     }
 

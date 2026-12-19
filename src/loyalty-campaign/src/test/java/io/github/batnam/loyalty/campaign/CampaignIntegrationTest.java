@@ -162,6 +162,24 @@ class CampaignIntegrationTest {
                 Map.of(), out);
     }
 
+    @Test
+    void winnerStatusUsesGlobalEntryOrderBeforeFilteringByMember() {
+        long did = drawing(liveCampaign(), "FIRST_N", 2, true, Instant.now().minusSeconds(10));
+        assertThat(recordEntry(did, 801L, "other-entry", new StringBuilder())).isEqualTo(201);
+        assertThat(recordEntry(did, 802L, "winning-entry", new StringBuilder())).isEqualTo(201);
+        assertThat(recordEntry(did, 802L, "losing-entry", new StringBuilder())).isEqualTo(201);
+        winnerSelection.selectWinner(did);
+
+        var entries = http.get().uri("/members/802/programs/1/drawing-entries").retrieve().body(String.class);
+        var items = json(new StringBuilder(entries));
+        assertThat(items.size()).isEqualTo(2);
+        assertThat(items.get(0).get("isWinner").asBoolean()).isFalse();
+        assertThat(items.get(1).get("isWinner").asBoolean()).isTrue();
+        assertThat(items.get(1).get("drawnAt").isNull()).isFalse();
+        assertThat(http.get().uri("/members/802/programs/2/drawing-entries")
+                .retrieve().body(String.class)).isEqualTo("[]");
+    }
+
     private List<OutboxEntry> outboxFor(String eventType, long drawingId) {
         return outbox.findAll().stream()
                 .filter(o -> o.getEventType().equals(eventType))
@@ -202,6 +220,28 @@ class CampaignIntegrationTest {
         StringBuilder ended = new StringBuilder();
         assertThat(patch("/campaigns/" + id, Map.of("status", "ENDED"), ended)).isEqualTo(409);
         assertThat(ended.toString()).contains("ILLEGAL_TRANSITION");
+    }
+
+    @Test
+    void replayDoesNotSpendAnotherSlotAndOnlyOneApplicantCanClaimTheLastSlot() throws Exception {
+        long campaign = liveCampaign();
+        var now = Instant.now();
+        var created = new StringBuilder();
+        assertThat(postJson("/campaigns/" + campaign + "/drawings", Map.of(
+                "entryWindowStart", now.minusSeconds(20).toString(), "entryWindowEnd", now.plusSeconds(300).toString(),
+                "drawAt", now.plusSeconds(360).toString(), "entryBudget", 2, "allowMultipleEntries", false),
+                Map.of(), created)).isEqualTo(201);
+        long drawing = json(created).path("drawingId").asLong();
+        assertThat(recordEntry(drawing, 10, "slot1", new StringBuilder())).isEqualTo(201);
+        assertThat(recordEntry(drawing, 10, "slot1", new StringBuilder())).isEqualTo(200);
+        assertThat(recordEntry(drawing, 11, "slot1", new StringBuilder())).isEqualTo(409);
+        assertThat(recordEntry(drawing, 10, "slot2", new StringBuilder())).isEqualTo(409);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var a = pool.submit(() -> recordEntry(drawing, 12, "slot3", new StringBuilder()));
+            var b = pool.submit(() -> recordEntry(drawing, 13, "slot4", new StringBuilder()));
+            assertThat(List.of(a.get(), b.get())).containsExactlyInAnyOrder(201, 409);
+        }
+        assertThat(recordEntry(drawing, 10, "slot1", new StringBuilder())).isEqualTo(200);
     }
 
     @Test

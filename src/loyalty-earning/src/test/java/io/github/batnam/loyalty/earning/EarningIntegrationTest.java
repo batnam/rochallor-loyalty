@@ -50,6 +50,7 @@ import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.equalTo;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
 import static com.github.tomakehurst.wiremock.client.WireMock.okJson;
+import static com.github.tomakehurst.wiremock.client.WireMock.matchingJsonPath;
 import static com.github.tomakehurst.wiremock.client.WireMock.post;
 import static com.github.tomakehurst.wiremock.client.WireMock.postRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
@@ -71,7 +72,7 @@ import static org.testcontainers.DockerClientFactory.instance;
 class EarningIntegrationTest {
 
     private static final long PROGRAM = 1L;
-    private static final long MEMBER = 42L;
+    private static final long MEMBER = 1000L;
     private static final long CUSTOMER = 999L;
     private static final MemberRef MEMBER_REF = new MemberRef(MEMBER, PROGRAM, "ACTIVE", java.math.BigDecimal.ONE);
 
@@ -96,6 +97,33 @@ class EarningIntegrationTest {
         registry.add("spring.datasource.password", POSTGRES::getPassword);
         registry.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
         registry.add("earning.core.base-url", CORE::baseUrl);
+        registry.add("bank.id", () -> "lab");
+        registry.add("bank.modules.key", () -> "module-test");
+        registry.add("bank.policy.campaigns.98.locked-fields.lookbackHours", () -> "0");
+        registry.add("bank.policy.programs.2.locked-fields.restoreCap", () -> "false");
+        registry.add("bank.policy.sources.live.fields.funds", () -> "NUMBER");
+        registry.add("bank.policy.sources.live.units.funds", () -> "VND");
+        registry.add("bank.policy.sources.live.fields.rating", () -> "NUMBER");
+        registry.add("bank.policy.sources.live.programs", () -> "2");
+        registry.add("bank.policy.sources.live.service-key", () -> "feed-test");
+        registry.add("bank.policy.sources.live.url", () -> CORE.baseUrl() + "/rating");
+        registry.add("bank.policy.sources.live.timeout-millis", () -> 500);
+        registry.add("bank.policy.bank.max-tokens", () -> 160);
+        registry.add("bank.policy.bank.lookback-hours", () -> 48);
+        registry.add("bank.policy.bank.rejoin-hours", () -> 12);
+        registry.add("bank.policy.programs.1.rejoin-hours", () -> 0);
+        registry.add("bank.policy.programs.1.lookback-hours", () -> 24);
+        registry.add("bank.policy.programs.3.max-points", () -> 9000);
+        registry.add("bank.policy.campaigns.80.max-points", () -> 5000);
+        registry.add("bank.policy.campaigns.80.mandatory-from", () -> "2026-05-30T10:00:00Z");
+        registry.add("bank.policy.programs.4.single-approval-amount", () -> 499);
+        registry.add("bank.policy.valuation.currency", () -> "VND");
+        registry.add("bank.policy.valuation.amount-per-point", () -> 5);
+        registry.add("bank.policy.sources.scores.fields.rating", () -> "NUMBER");
+        registry.add("bank.policy.sources.scores.fields.alternative", () -> "NUMBER");
+        registry.add("earning.recovery.warning-count", () -> 1);
+        registry.add("bank.policy.sources.scores.programs", () -> "1");
+        registry.add("bank.policy.sources.scores.service-key", () -> "test-fixture-key");
     }
 
     @BeforeAll
@@ -147,6 +175,8 @@ class EarningIntegrationTest {
         try (java.sql.Connection c = dataSource.getConnection();
              var st = c.createStatement()) {
             st.executeUpdate("DELETE FROM earn_source_cap");
+            st.executeUpdate("DELETE FROM cap_history");
+            st.executeUpdate("DELETE FROM policy_fact");
         } catch (java.sql.SQLException e) {
             throw new RuntimeException(e);
         }
@@ -161,10 +191,113 @@ class EarningIntegrationTest {
         CORE.stubFor(get(urlPathEqualTo("/members/lookup"))
                 .withQueryParam("customerId", equalTo("12345"))   // an unknown customer
                 .willReturn(aResponse().withStatus(404)));
-        CORE.stubFor(post(urlEqualTo("/ledger/earn")).willReturn(okJson("""
-            {"entryId":777,"memberId":%d,"programId":%d,"entryType":"Earned",
-             "qualifyingDelta":0,"redeemableDelta":0,"sourceRef":"x","createdAt":"2026-05-30T10:00:00Z"}"""
-                .formatted(MEMBER, PROGRAM)).withStatus(201)));
+        CORE.stubFor(post(urlEqualTo("/ledger/earn-events/no-targets")).willReturn(aResponse().withStatus(200)));
+        CORE.stubFor(post(urlEqualTo("/ledger/earn-events")).willReturn(okJson("[]")));
+        CORE.stubFor(post(urlEqualTo("/ledger/earn-events")).withRequestBody(matchingJsonPath("$.grants[0]"))
+                .willReturn(okJson("[{\"entryId\":777}]")));
+        CORE.stubFor(post(urlEqualTo("/ledger/earn-events")).withRequestBody(matchingJsonPath("$.grants[1]"))
+                .willReturn(okJson("[{\"entryId\":777},{\"entryId\":778}]")));
+    }
+
+    @Autowired io.github.batnam.loyalty.earning.member.MemberResolver resolver;
+    @Autowired io.github.batnam.loyalty.earning.config.EarningProperties props;
+
+    @Test
+    void replayOnlyRetriesDelayedProgramEvenWhenTheCustomerLaterJoinsAnother() throws Exception {
+        var listener = new io.github.batnam.loyalty.earning.consume.EarnEventConsumer(
+                mapper, replayStore, resolver, engine, props, true);
+        long rule = activeRule(RATE_RULE);
+        String event = mapper.writeValueAsString(cardSpend("multiprogram", 25000));
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(okJson("""
+                [{"memberId":41,"programId":1,"status":"ACTIVE"},{"memberId":42,"programId":2,"status":"ACTIVE"}]
+                """)));
+        CORE.stubFor(post(urlEqualTo("/ledger/earn-events"))
+                .withRequestBody(matchingJsonPath("$.programId", equalTo("2"))).willReturn(aResponse().withStatus(503)));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> listener.onEarnEvent(event))
+                .isInstanceOf(org.springframework.web.client.RestClientException.class);
+        var targets = idempotency.findByEventIdOrderByProgramId("multiprogram");
+        assertThat(targets).hasSize(2);
+        assertThat(targets.getFirst().getPendingRequest()).isNull();
+        assertThat(targets.getFirst().getRuleVersions()).contains("\"" + rule + "\":1");
+        assertThat(targets.getLast().getPendingRequest()).contains("\"targetPrograms\":[1,2]");
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(aResponse().withStatus(503)));
+        CORE.stubFor(post(urlEqualTo("/ledger/earn-events")).willReturn(okJson("[]")));
+        listener.onEarnEvent(event);
+        listener.onEarnEvent(event);
+        assertThat(idempotency.findAll()).hasSize(2).allMatch(row -> row.getPendingRequest() == null);
+        assertThat(postedGrants()).isEqualTo(1);
+        assertThat(replayStore.count()).isOne();
+    }
+
+    @Test
+    void failedLookupCanRetryButEmptyTargetDecisionIsFinal() throws Exception {
+        var listener = new io.github.batnam.loyalty.earning.consume.EarnEventConsumer(
+                mapper, replayStore, resolver, engine, props, true);
+        String event = mapper.writeValueAsString(cardSpend("empty", 100));
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(aResponse().withStatus(503)));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> listener.onEarnEvent(event))
+                .isInstanceOf(org.springframework.web.client.RestClientException.class);
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(okJson("[]")));
+        listener.onEarnEvent(event);
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(okJson("""
+                [{"memberId":43,"programId":3,"status":"ACTIVE"}]
+                """)));
+        listener.onEarnEvent(event);
+        assertThat(idempotency.count()).isZero();
+        assertThat(replayStore.resolution("empty")).isEqualTo("NO_ELIGIBLE_MEMBERS");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                listener.onEarnEvent(mapper.writeValueAsString(cardSpend("empty", 101))))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void failedResolutionIsRetriedAndGapsGoToReviewBeforeCaps() throws Exception {
+        var listener = new io.github.batnam.loyalty.earning.consume.EarnEventConsumer(
+                mapper, replayStore, resolver, engine, props, true);
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(aResponse().withStatus(409)
+                .withBody("{\"code\":\"MEMBERSHIP_HISTORY_UNKNOWN\"}")));
+        listener.onEarnEvent(mapper.writeValueAsString(cardSpend("historical", 100)));
+        assertThat(replayStore.resolution("historical")).isEqualTo("MEMBERSHIP_HISTORY_UNKNOWN");
+        String tooLong = "x".repeat(320);
+        listener.onEarnEvent(mapper.writeValueAsString(cardSpend(tooLong, 100)));
+        assertThat(replayStore.resolution(tooLong)).isEqualTo("INVALID_EVENT_ID");
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(aResponse().withStatus(503)));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                listener.onEarnEvent(mapper.writeValueAsString(cardSpend("transient", 100))))
+                .isInstanceOf(org.springframework.web.client.RestClientException.class);
+        try (var connection = dataSource.getConnection(); var sql = connection.createStatement()) {
+            sql.execute("update earn_event_log set next_resolution=now()");
+        }
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(okJson("[]")));
+        listener.retryUnresolved();
+        assertThat(replayStore.resolution("transient")).isEqualTo("NO_ELIGIBLE_MEMBERS");
+        assertThat(caps.count()).isZero();
+    }
+
+    @Test
+    void corruptSecondProgramCannotRollBackFirstProgramOrChangeFrozenRules() throws Exception {
+        var listener = new io.github.batnam.loyalty.earning.consume.EarnEventConsumer(
+                mapper, replayStore, resolver, engine, props, true);
+        activeRule(RATE_RULE);
+        try (var connection = dataSource.getConnection(); var sql = connection.createStatement()) {
+            sql.execute("""
+                    insert into earning_rule(program_id,earn_source_id,dsl_json,status)
+                    select 2,earn_source_id,'{"hitPolicy":"CORRUPT"}'::jsonb,'ACTIVE' from earning_rule
+                    """);
+        }
+        String event = mapper.writeValueAsString(cardSpend("independent", 25000));
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(okJson("""
+                [{"memberId":41,"programId":1,"status":"ACTIVE"},{"memberId":42,"programId":2,"status":"ACTIVE"}]
+                """)));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> listener.onEarnEvent(event))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(replayStore.resolution("independent")).isEqualTo("PLANNED");
+        assertThat(idempotency.findAll()).singleElement().matches(k -> k.getProgramId() == 1
+                && k.getPendingRequest() == null);
+        ruleRepo.deleteAll();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> listener.onEarnEvent(event))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(postedGrants()).isOne();
     }
 
     // --- helpers -------------------------------------------------------------
@@ -189,8 +322,16 @@ class EarningIntegrationTest {
                 1, CUSTOMER, "CARD_SPEND", Map.of("amount", amount, "currency", "USD"));
     }
 
-    private int ledgerCalls() {
-        return CORE.findAll(postRequestedFor(urlEqualTo("/ledger/earn"))).size();
+    private int postedGrants() {
+        int count = 0;
+        for (var request : CORE.findAll(postRequestedFor(urlEqualTo("/ledger/earn-events")))) {
+            try {
+                count += mapper.readTree(request.getBodyAsString()).required("grants").size();
+            } catch (java.io.IOException ex) {
+                throw new AssertionError(ex);
+            }
+        }
+        return count;
     }
 
     /** Insert (replacing any prior) a Source-Aggregate Cap row for CARD_SPEND (V3 earn_source_cap). */
@@ -232,13 +373,30 @@ class EarningIntegrationTest {
 
         engine.process(cardSpend("evt-earn-1", 25000), MEMBER_REF);
 
-        assertThat(ledgerCalls()).isEqualTo(1);
-        assertThat(CORE.findAll(postRequestedFor(urlEqualTo("/ledger/earn"))).get(0).getBodyAsString())
+        assertThat(postedGrants()).isEqualTo(1);
+        assertThat(CORE.findAll(postRequestedFor(urlEqualTo("/ledger/earn-events"))).get(0).getBodyAsString())
                 .contains("\"redeemableDelta\":2").contains("\"sourceRef\":\"evt-earn-1:");
         JsonNode evt = pointsEarnedOutbox();
         assertThat(evt.path("memberId").asLong()).isEqualTo(MEMBER);
         assertThat(evt.path("totalRedeemableDelta").asLong()).isEqualTo(2);
-        assertThat(idempotency.existsById("evt-earn-1")).isTrue();
+        assertThat(idempotency.findByEventIdOrderByProgramId("evt-earn-1")).hasSize(1);
+    }
+
+    @Test
+    void interruptedReceiptRetainsOriginalGrantsAndCapAcrossRetry() {
+        activeRule("""
+            {"dslVersion":1,"earnSource":"CARD_SPEND",
+             "rows":[{"when":{"amount":"*"},"earn":{"type":"FIXED","points":2}}],
+             "caps":{"perMemberPerDay":2}}""");
+        var event = cardSpend("interrupted", 1);
+        var lost = CORE.stubFor(post(urlEqualTo("/ledger/earn-events")).willReturn(aResponse().withStatus(503)));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> engine.process(event, MEMBER_REF))
+                .isInstanceOf(org.springframework.web.client.RestClientException.class);
+        CORE.removeStub(lost);
+        assertThat(engine.process(cardSpend("next", 1), MEMBER_REF).entryIds()).isEmpty();
+        assertThat(engine.process(event, MEMBER_REF).totalRedeemableDelta()).isEqualTo(2);
+        assertThat(engine.process(event, MEMBER_REF).replayed()).isTrue();
+        assertThat(outbox.count()).isOne();
     }
 
     @Test
@@ -248,7 +406,7 @@ class EarningIntegrationTest {
         var replay = engine.process(cardSpend("evt-dup", 25000), MEMBER_REF);
 
         assertThat(replay.replayed()).isTrue();
-        assertThat(ledgerCalls()).isEqualTo(1);
+        assertThat(postedGrants()).isEqualTo(1);
     }
 
     @Test
@@ -260,7 +418,8 @@ class EarningIntegrationTest {
 
         engine.process(cardSpend("evt-multi", 25000), MEMBER_REF);
 
-        assertThat(ledgerCalls()).isEqualTo(2);
+        assertThat(CORE.findAll(postRequestedFor(urlEqualTo("/ledger/earn-events")))).hasSize(1);
+        assertThat(postedGrants()).isEqualTo(2);
         assertThat(pointsEarnedOutbox().path("totalRedeemableDelta").asLong()).isEqualTo(52);
     }
 
@@ -275,7 +434,7 @@ class EarningIntegrationTest {
         engine.process(cardSpend("evt-cap-a", 1), MEMBER_REF);
         engine.process(cardSpend("evt-cap-b", 1), MEMBER_REF);
 
-        assertThat(ledgerCalls()).isEqualTo(1);   // second fire dropped by the cap
+        assertThat(postedGrants()).isEqualTo(1);   // second fire dropped by the cap
     }
 
     @Test
@@ -319,7 +478,7 @@ class EarningIntegrationTest {
         assertThat(statusOf("/programs/1/rules/" + ruleId + "/dry-run", body, report)[0]).isEqualTo(200);
 
         assertThat(report.toString()).contains("\"matchedEvents\":2").contains("\"totalRedeemable\":5");
-        assertThat(ledgerCalls()).isZero();                       // no Ledger write
+        assertThat(CORE.findAll(postRequestedFor(urlEqualTo("/ledger/earn-events")))).isEmpty();
         assertThat(caps.count()).isZero();                        // no cap_counter decrement/creation
     }
 
@@ -353,8 +512,23 @@ class EarningIntegrationTest {
 
         // Both rules fire (each granted > 0), but the source cap drops the over-the-cap portion:
         // 10 (first rule, full) + 5 (second rule, scaled down) = 15.
-        assertThat(ledgerCalls()).isEqualTo(2);
+        assertThat(CORE.findAll(postRequestedFor(urlEqualTo("/ledger/earn-events")))).hasSize(1);
+        assertThat(postedGrants()).isEqualTo(2);
         assertThat(pointsEarnedOutbox().path("totalRedeemableDelta").asLong()).isEqualTo(15);
+    }
+
+    @Test
+    void partialSourceGrantOnlyConsumesAwardedPointsFromMonthlyRuleCap() {
+        seedSourceCap(30L, null, null);
+        activeRule("""
+            {"dslVersion":1,"earnSource":"CARD_SPEND",
+             "rows":[{"when":{"amount":"*"},"earn":{"type":"RATE","perAmount":1,"points":1}}],
+             "caps":{"perMemberPerMonth":100}}""");
+        assertThat(engine.process(cardSpend("partial-1", 100), MEMBER_REF).totalRedeemableDelta()).isEqualTo(30);
+        EarnEvent tomorrow = new EarnEvent("partial-2", "loyalty.earn.translated.v1",
+                Instant.parse("2026-05-31T10:00:00Z"), 1, CUSTOMER, "CARD_SPEND",
+                Map.of("amount", 30, "currency", "USD"));
+        assertThat(engine.process(tomorrow, MEMBER_REF).totalRedeemableDelta()).isEqualTo(30);
     }
 
     @Test
@@ -370,7 +544,7 @@ class EarningIntegrationTest {
         engine.process(cardSpend("evt-mcap-a", 1), MEMBER_REF);
         engine.process(cardSpend("evt-mcap-b", 1), MEMBER_REF);
 
-        assertThat(ledgerCalls()).isEqualTo(1);   // second fire dropped by the monthly cap
+        assertThat(postedGrants()).isEqualTo(1);   // second fire dropped by the monthly cap
     }
 
     @Test
@@ -386,7 +560,7 @@ class EarningIntegrationTest {
         engine.process(cardSpend("evt-lcap-b", 1), MEMBER_REF);
         engine.process(cardSpend("evt-lcap-c", 1), MEMBER_REF);
 
-        assertThat(ledgerCalls()).isEqualTo(1);   // only the first fire is ever awarded
+        assertThat(postedGrants()).isEqualTo(1);   // only the first fire is ever awarded
 
         // The LIFE counter row exists (window_key "LIFE", expires_at NULL) and must NOT be purged: the
         // nightly purge only removes rows with a non-NULL expires_at in the past.
@@ -426,8 +600,8 @@ class EarningIntegrationTest {
         engine.process(cardSpend("evt-tier-1", 1), tierMember);
 
         // base 10 × tier multiplier 2.0 = 20.
-        assertThat(ledgerCalls()).isEqualTo(1);
-        assertThat(CORE.findAll(postRequestedFor(urlEqualTo("/ledger/earn"))).get(0).getBodyAsString())
+        assertThat(postedGrants()).isEqualTo(1);
+        assertThat(CORE.findAll(postRequestedFor(urlEqualTo("/ledger/earn-events"))).get(0).getBodyAsString())
                 .contains("\"redeemableDelta\":20");
         assertThat(pointsEarnedOutbox().path("totalRedeemableDelta").asLong()).isEqualTo(20);
     }
@@ -455,5 +629,870 @@ class EarningIntegrationTest {
                 props, new StringDeserializer(), new StringDeserializer()).createConsumer();
         consumer.subscribe(List.of(topic));
         return consumer;
+    }
+
+    @Test
+    void approvedPolicyRetainsHistoricRatesAndSpentPointsAcrossRevisions() throws Exception {
+        long source = cardSpendSourceId();
+        var v1 = mapper.readTree("""
+                {"dslVersion":2,"earnSource":"CARD_SPEND","window":"DAY","limit":1000,
+                 "groups":{"base":"STACK"},"benefits":[
+                 {"key":"base","group":"base","priority":0,"when":"amount > 0","points":"amount","balance":"BOTH"}]}
+                """);
+        var day = Instant.parse("2026-05-30T00:00:00Z");
+        var first = registry.createRule("maker", PROGRAM, source, v1, day, null, null);
+        registry.transitionStatus("checker", first.getRuleId(), RuleStatus.ACTIVE, "approval-42", 42L, 1);
+        assertThat(engine.process(cardSpend("old", 800), MEMBER_REF).totalRedeemableDelta()).isEqualTo(800);
+        var v2 = (com.fasterxml.jackson.databind.node.ObjectNode) v1.deepCopy();
+        v2.put("previousRuleId", first.getRuleId()).put("limit",1500);
+        ((com.fasterxml.jackson.databind.node.ObjectNode) v2.at("/benefits/0")).put("points","amount * 2");
+        var cutoff = day.plusSeconds(39600);
+        var second = registry.createRule("maker", PROGRAM, source, v2, cutoff, null, null);
+        registry.transitionStatus("checker", second.getRuleId(), RuleStatus.ACTIVE, "approval-43", 43L, second.getVersion());
+        assertThat(engine.process(cardSpend("late", 100), MEMBER_REF).totalRedeemableDelta()).isEqualTo(100);
+        var next = new EarnEvent("new", "v1", cutoff, 1, CUSTOMER, "CARD_SPEND", Map.of("amount", 500, "currency", "USD"));
+        assertThat(engine.process(next, MEMBER_REF).totalRedeemableDelta()).isEqualTo(600);
+        assertThat(engine.process(next, MEMBER_REF).replayed()).isTrue();
+        assertThat(postedGrants()).isEqualTo(3);
+    }
+
+    @Test
+    void simulateUsesCopiedUsageAndReportsUnknownInputsWithoutWritingGrants() throws Exception {
+        var spec = mapper.readTree("""
+                {"dslVersion":2,"earnSource":"CARD_SPEND","window":"DAY","limit":150,
+                 "groups":{"gold":"STACK"},"benefits":[{"key":"bonus","group":"gold","priority":1,
+                 "when":"tier == 'GOLD'","points":"amount * 2","balance":"REDEEMABLE"}]}
+                """);
+        var body = Map.of("policy", mapper.convertValue(spec, Map.class), "samples",List.of(
+                Map.of("facts",Map.of("amount",50,"tier","GOLD")),
+                Map.of("facts",Map.of("amount",50,"tier","GOLD")),
+                Map.of("facts",Map.of("amount",50))));
+        for (int n = 0; n < 2; n++) {
+            var out = new StringBuilder();
+            assertThat(statusOf("/programs/1/policies/simulate", body, out)[0]).as(out.toString()).isEqualTo(200);
+            var result = mapper.readTree(out.toString());
+            assertThat(result.at("/totalRedeemable").asLong()).isEqualTo(150);
+            assertThat(result.at("/samples/1/grants/bonus").asLong()).isEqualTo(50);
+            assertThat(result.at("/samples/2/waiting/0").asText()).isEqualTo("gold");
+        }
+        var delayed = new StringBuilder();
+        var policy = ((com.fasterxml.jackson.databind.node.ObjectNode) spec.deepCopy()).put("waitingHours",24);
+        var wait = Map.of("policy", mapper.convertValue(policy, Map.class), "samples", List.of(
+                Map.of("facts", Map.of("amount",50,"tier","GOLD","membershipHours",23)),
+                Map.of("facts", Map.of("amount",50,"tier","GOLD","membershipHours",24))));
+        assertThat(statusOf("/programs/1/policies/simulate", wait, delayed)[0]).isEqualTo(200);
+        assertThat(mapper.readTree(delayed.toString()).path("totalRedeemable").asLong()).isEqualTo(100);
+        seedSourceCap(15L, 20L, null);
+        var limited = new StringBuilder();
+        assertThat(statusOf("/programs/1/policies/simulate", body, limited)[0]).isEqualTo(200);
+        assertThat(mapper.readTree(limited.toString()).path("totalRedeemable").asLong()).isEqualTo(15);
+        assertThat(caps.count()).isZero();
+        assertThat(postedGrants()).isZero();
+        assertThat(idempotency.count()).isZero();
+    }
+
+    @Test
+    void dryRunDraftPolicyUsesOnlyItsProgramsPostedHistory() throws Exception {
+        var event = cardSpend("preview-source", 100);
+        replayStore.insertIgnore(event.eventId(), event.source(), CUSTOMER,
+                mapper.writeValueAsString(event.payload()), event.occurredAt());
+        engine.process(event, MEMBER_REF);
+        var spec = mapper.readTree("""
+                {"dslVersion":2,"earnSource":"CARD_SPEND","groups":{"main":"STACK"},"benefits":[
+                {"key":"a","group":"main","priority":0,"when":"true","points":"amount","balance":"BOTH"}]}
+                """);
+        for (int program : List.of(1, 2)) {
+            var draft = registry.createRule("maker", program, cardSpendSourceId(), spec, null, null, null);
+            var report = new StringBuilder();
+            var interval = Map.of("from", "2026-05-30T00:00:00Z", "to", "2026-05-31T00:00:00Z");
+            var path = "/programs/" + program + "/rules/" + draft.getRuleId() + "/dry-run";
+            assertThat(statusOf(path, interval, report)[0]).as(report.toString()).isEqualTo(200);
+            var output = mapper.readTree(report.toString());
+            assertThat(output.get("matchedEvents").asInt()).isEqualTo(program == 1 ? 1 : 0);
+            assertThat(output.get("totalRedeemable").asLong()).isEqualTo(program == 1 ? 100 : 0);
+        }
+        assertThat(idempotency.count()).isOne();
+    }
+
+    @Test
+    void preEnrollmentRequiresAnExistingExceptionAndResolvesOnceWithinItsWindow() throws Exception {
+        var listener = new io.github.batnam.loyalty.earning.consume.EarnEventConsumer(
+                mapper, replayStore, resolver, engine, props, true);
+        var at = Instant.now().minusSeconds(3600);
+        var spec = mapper.readTree("""
+                {"dslVersion":2,"earnSource":"CARD_SPEND","lookbackHours":24,
+                 "groups":{"g":"STACK"},"benefits":[
+                 {"key":"a","group":"g","priority":0,"when":"true","points":"amount / 50","balance":"BOTH"}]}
+                """);
+        var draft = registry.createRule("maker", PROGRAM, cardSpendSourceId(), spec, at.minusSeconds(3600), null, null);
+        registry.transitionStatus("checker", draft.getRuleId(), RuleStatus.ACTIVE, "a", 1L, 1);
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(okJson("[]")));
+        CORE.stubFor(get(urlPathEqualTo("/members/enrollment")).willReturn(okJson("""
+                {"prior":"FIRST","member":null}""")));
+        var event = new EarnEvent("early", "v1", at, 1, CUSTOMER, "CARD_SPEND",
+                Map.of("amount", 10000, "currency", "USD"));
+        var message = mapper.writeValueAsString(event);
+        listener.onEarnEvent(message);
+        assertThat(replayStore.resolution("early")).isEqualTo("PLANNED");
+        assertThat(postedGrants()).isZero();
+        CORE.stubFor(get(urlPathEqualTo("/members/enrollment")).willReturn(okJson("""
+                {"prior":"FIRST","member":{"memberId":1000,"programId":1,"status":"ACTIVE","tierCode":"GOLD",
+                 "activeSince":"%s"}}""".formatted(at.plusSeconds(1000)))));
+        listener.onEarnEvent(message);
+        listener.onEarnEvent(message.replace("early", "late"));
+        listener.onEarnEvent(message);
+        assertThat(replayStore.resolution("early")).isEqualTo("TARGETS");
+        assertThat(postedGrants()).isEqualTo(2);
+        assertThat(idempotency.findAll()).hasSize(2);
+        CORE.stubFor(get(urlPathEqualTo("/members/enrollment")).willReturn(okJson("""
+                {"prior":"OPTED_OUT","member":{"memberId":1000,"programId":1,"status":"ACTIVE",
+                 "activeSince":"%s"}}""".formatted(at.plusSeconds(1000)))));
+        listener.onEarnEvent(message.replace("early", "after-exit"));
+        assertThat(replayStore.resolution("after-exit")).isEqualTo("NO_ELIGIBLE_MEMBERS");
+        assertThat(postedGrants()).isEqualTo(2);
+    }
+
+    @Test
+    void enrollmentAndRejoinUseTheirOwnInclusiveWindowsAndApprovedRateDates() throws Exception {
+        var listener = new io.github.batnam.loyalty.earning.consume.EarnEventConsumer(
+                mapper, replayStore, resolver, engine, props, true);
+        var at = Instant.parse("2026-05-30T11:00:00Z");
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(okJson("[]")));
+        for (long program = 1; program <= 3; program++) {
+            boolean returning = program == 3;
+            int hours = returning ? 12 : 24;
+            var policy = (com.fasterxml.jackson.databind.node.ObjectNode) mapper.readTree("""
+                    {"dslVersion":2,"earnSource":"CARD_SPEND","groups":{"base":"STACK"},"benefits":[
+                     {"key":"a","group":"base","priority":0,"when":"true","points":"amount / 50","balance":"BOTH"}]}
+                    """);
+            policy.put(returning ? "rejoinHours" : "lookbackHours", hours).put("enrollmentRate", program != 1);
+            var first = registry.createRule("maker", program, cardSpendSourceId(), policy, at.minusSeconds(60), null, null);
+            registry.transitionStatus("checker", first.getRuleId(), RuleStatus.ACTIVE, "a", program, 1);
+            policy.put("previousRuleId", first.getRuleId());
+            ((com.fasterxml.jackson.databind.node.ObjectNode) policy.at("/benefits/0")).put("points", "amount / 100");
+            var next = registry.createRule("maker", program, cardSpendSourceId(), policy, at.plusSeconds(60), null, null);
+            registry.transitionStatus("checker", next.getRuleId(), RuleStatus.ACTIVE, "b", program + 3, 1);
+            CORE.stubFor(get(urlPathEqualTo("/members/enrollment")).withQueryParam("programId", equalTo("" + program))
+                    .willReturn(okJson("""
+                            {"prior":"%s","member":{"memberId":%d,"programId":%d,"status":"ACTIVE","activeSince":"%s"}}
+                            """.formatted(returning ? "OPTED_OUT" : "FIRST", 1000 + program, program, at.plusSeconds(3600L * hours)))));
+        }
+        var payload = Map.<String, Object>of("amount", 10000, "currency", "USD");
+        var message = mapper.writeValueAsString(new EarnEvent("boundary", "v1", at, 1, CUSTOMER, "CARD_SPEND", payload));
+        listener.onEarnEvent(message);
+        listener.onEarnEvent(message);
+        listener.onEarnEvent(mapper.writeValueAsString(new EarnEvent("outside", "v1", at.minusNanos(1000),
+                1, CUSTOMER, "CARD_SPEND", payload)));
+        assertThat(replayStore.resolution("outside")).isEqualTo("NO_ELIGIBLE_MEMBERS");
+        assertThat(postedGrants()).isEqualTo(3);
+        for (int program = 1; program <= 3; program++) {
+            CORE.verify(1, postRequestedFor(urlEqualTo("/ledger/earn-events"))
+                    .withRequestBody(matchingJsonPath("$.programId", equalTo("" + program)))
+                    .withRequestBody(matchingJsonPath("$.grants[0].redeemableDelta", equalTo(program == 1 ? "200" : "100"))));
+        }
+    }
+
+    @Test
+    void expiredDailyCountersCannotGrantALatePaymentTheLimitAgain() {
+        seedSourceCap(100L, null, null);
+        activeRule(RATE_RULE);
+        assertThat(engine.process(cardSpend("old-80", 800000), MEMBER_REF).totalRedeemableDelta()).isEqualTo(80);
+        capPurgeJob.purge();
+        assertThat(engine.process(cardSpend("late-80", 800000), MEMBER_REF).totalRedeemableDelta()).isEqualTo(20);
+        capPurgeJob.purge();
+        assertThat(engine.process(cardSpend("last", 10000), MEMBER_REF).totalRedeemableDelta()).isZero();
+    }
+
+    @Test
+    void policyScopeCannotBroadenParentPermissionsOrReadUnregisteredFields() throws Exception {
+        var spec = mapper.createObjectNode();
+        spec.put("dslVersion", 2).put("earnSource", "CARD_SPEND");
+        spec.putObject("groups").put("g","STACK");
+        spec.putArray("benefits").addObject().put("key","a").put("group","g").put("priority",1)
+                .put("when","true").put("points","amount").put("balance","BOTH");
+        for (var invalid : List.of(spec.deepCopy().put("lookbackHours", 25), spec.deepCopy().put("maxTokens", 200),
+                spec.deepCopy().put("rejoinHours", 1), spec.deepCopy().put("limit", 9001))) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> registry.createRule("maker", invalid.has("limit") ? 3L : PROGRAM,
+                    cardSpendSourceId(), invalid, null, null, null)).hasMessageContaining("limit");
+        }
+        spec.putArray("facts").addObject().put("name","score").put("type","NUMBER").put("version",1)
+                .put("source","scores").put("field","privateData").put("maxAgeSeconds",900);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> registry.createRule("maker", PROGRAM,
+                cardSpendSourceId(), spec, null, null, null)).hasMessageContaining("field");
+        assertThat(ruleRepo.count()).isZero();
+    }
+
+    @Test
+    void anEventCannotForgeExternalFactsAndOnlyTheMissingProgramResumes() throws Exception {
+        var listener = new io.github.batnam.loyalty.earning.consume.EarnEventConsumer(
+                mapper, replayStore, resolver, engine, props, true);
+        var spec = mapper.readTree("""
+                {"dslVersion":2,"earnSource":"CARD_SPEND","groups":{"g":"STACK"},
+                 "facts":[{"name":"score","type":"NUMBER","version":1,"source":"scores",
+                           "field":"rating","maxAgeSeconds":900}],
+                 "benefits":[{"key":"a","group":"g","priority":0,"when":"score >= 70","points":"100","balance":"BOTH"}]}
+                """);
+        var at = Instant.now().minusSeconds(3600);
+        var draft = registry.createRule("maker", PROGRAM, cardSpendSourceId(), spec, at.minusSeconds(1), null, null);
+        registry.transitionStatus("checker", draft.getRuleId(), RuleStatus.ACTIVE, "a", 1L, 1);
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(okJson("""
+                [{"memberId":41,"programId":1,"status":"ACTIVE"},{"memberId":42,"programId":2,"status":"ACTIVE"}]
+                """)));
+        var event = new EarnEvent("fraud-proof", "v1", at, 1, CUSTOMER, "CARD_SPEND",
+                Map.of("amount", 10000, "currency", "USD", "score", 99));
+        var message = mapper.writeValueAsString(event);
+        String path = "/programs/1/policies/facts/scores";
+        var current = Map.of("customerId", CUSTOMER, "observedAt", at.minusSeconds(20).toString(),
+                "fields", Map.of("rating", 80));
+        assertThat(statusOf(path, current, new StringBuilder())[0]).isEqualTo(403);
+        for (long internal : List.of(-3L, 0L)) {
+            http.post().uri(path).header("X-Service-Key","test-fixture-key")
+                    .body(Map.of("customerId", internal, "observedAt", at.toString(), "fields", Map.of("rating", 85)))
+                    .retrieve().toBodilessEntity();
+        }
+        for (long delta : List.of(-901L, 60L)) {
+            http.post().uri(path).header("X-Service-Key","test-fixture-key")
+                    .body(Map.of("customerId", CUSTOMER, "observedAt", at.plusSeconds(delta).toString(),
+                            "fields", Map.of("rating", 90))).retrieve().toBodilessEntity();
+        }
+        listener.onEarnEvent(message);
+        assertThat(postedGrants()).isZero();
+        assertThat(replayStore.resolution(event.eventId())).isEqualTo("PLANNED");
+        assertThat(idempotency.count()).isOne();
+        http.post().uri(path).header("X-Service-Key","test-fixture-key").body(current).retrieve().toBodilessEntity();
+        listener.onEarnEvent(message);
+        listener.onEarnEvent(message);
+        assertThat(postedGrants()).isOne();
+        assertThat(idempotency.count()).isEqualTo(2);
+        assertThat(replayStore.resolution(event.eventId())).isEqualTo("TARGETS");
+        var changed = mapper.readTree(spec.toString().replace("rating","alternative"));
+        var request = Map.of("policy", mapper.convertValue(changed,Map.class), "from", at.minusSeconds(1).toString(),
+                "to", at.plusSeconds(1).toString());
+        var view = new StringBuilder();
+        assertThat(statusOf("/programs/1/policies/simulate",request,view)[0]).isEqualTo(200);
+        assertThat(mapper.readTree(view.toString()).path("missing").asInt()).isOne();
+        assertThat(mapper.readTree(view.toString()).path("totalRedeemable").asLong()).isZero();
+    }
+
+    @Test
+    void duplicateCapReleaseRestoresOnlyTheDebitedPartToTheOriginalWindow() throws Exception {
+        seedSourceCap(100L, null, null);
+        var spec = mapper.readTree("""
+                {"dslVersion":2,"earnSource":"CARD_SPEND","limit":100,"restoreCap":true,
+                 "groups":{"g":"STACK"},"benefits":[{"key":"base","group":"g","priority":0,
+                 "when":"true","points":"amount","balance":"BOTH","proportional":true}]}
+                """);
+        var draft = registry.createRule("maker", PROGRAM, cardSpendSourceId(), spec, Instant.EPOCH, null, null);
+        registry.transitionStatus("checker", draft.getRuleId(), RuleStatus.ACTIVE, "a", 1L, 1);
+        assertThat(engine.process(cardSpend("payment", 100), MEMBER_REF).totalRedeemableDelta()).isEqualTo(100);
+        var request = CORE.findAll(postRequestedFor(urlEqualTo("/ledger/earn-events"))).getFirst();
+        var ref = mapper.readTree(request.getBodyAsString()).at("/grants/0/sourceRef").asText();
+        var release = mapper.writeValueAsString(Map.of("eventId","cap-22","eventType","CapReleased",
+                "originalEventId","payment","sourceRef",ref,"memberId",MEMBER,"programId",PROGRAM,
+                "schemaVersion",1,"points",40));
+        capPurgeJob.purge();
+        capReleases.receive(release);
+        capReleases.receive(release);
+        assertThat(engine.process(cardSpend("after", 100), MEMBER_REF).totalRedeemableDelta()).isEqualTo(40);
+        assertThat(engine.process(cardSpend("again", 100), MEMBER_REF).totalRedeemableDelta()).isZero();
+        capReleases.receive(release.replace("cap-22", "cap-23").replace("\"points\":40", "\"points\":60"));
+        assertThat(engine.process(cardSpend("final", 100), MEMBER_REF).totalRedeemableDelta()).isEqualTo(60);
+    }
+    @Autowired io.github.batnam.loyalty.earning.policy.CapReleases capReleases;
+
+    @org.springframework.test.context.bean.override.mockito.MockitoBean(name = "policyClock")
+    java.time.Clock policyClock;
+
+    @Test
+    void closingInEventOrderDefersLaterPurchasesAndReportsDifferencesForLateReview() throws Exception {
+        var at = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.DAYS);
+        var spec = mapper.readTree("""
+                {"dslVersion":2,"earnSource":"CARD_SPEND","limit":100,"closeAfterHours":2,"lateHours":24,
+                 "groups":{"g":"STACK"},"benefits":[{"key":"base","group":"g","priority":0,
+                 "when":"true","points":"amount","balance":"BOTH","proportional":true}]}
+                """);
+        var draft = registry.createRule("maker", PROGRAM, cardSpendSourceId(), spec, at, null, null);
+        registry.transitionStatus("checker", draft.getRuleId(), RuleStatus.ACTIVE, "a", 1L, 1);
+        var earlier = new EarnEvent("A", "v1", at.plusSeconds(10), 1, CUSTOMER, "CARD_SPEND",
+                Map.of("amount", 80, "currency","USD"));
+        var later = new EarnEvent("B", "v1", at.plusSeconds(20), 1, CUSTOMER, "CARD_SPEND", earlier.payload());
+        var late = new EarnEvent("L", "v1", at.plusSeconds(5), 1, CUSTOMER, "CARD_SPEND", earlier.payload());
+        var end = at.plusSeconds(26*3600);
+        org.mockito.Mockito.when(policyClock.instant()).thenReturn(end.minusSeconds(1));
+        for (var event : List.of(later, earlier, late)) {
+            replayStore.insertIgnore(event.eventId(), event.source(), CUSTOMER,
+                    mapper.writeValueAsString(event.payload()), event.occurredAt());
+        }
+        var db = new org.springframework.jdbc.core.JdbcTemplate(dataSource);
+        db.update("update earn_event_log set received_at=? where event_id='L'", java.sql.Timestamp.from(end.plusSeconds(1)));
+        engine.processTargets(later, List.of(MEMBER_REF), true);
+        assertThat(postedGrants()).isZero();
+        org.mockito.Mockito.when(policyClock.instant()).thenReturn(end);
+        assertThat(engine.processTargets(later, List.of(), true)).isEmpty();
+        assertThat(engine.processTargets(earlier, List.of(MEMBER_REF), true).getFirst().totalRedeemableDelta()).isEqualTo(80);
+        assertThat(engine.processTargets(later, List.of(), true).getFirst().totalRedeemableDelta()).isEqualTo(20);
+        org.mockito.Mockito.when(policyClock.instant()).thenReturn(end.plusSeconds(1));
+        assertThat(engine.processTargets(late, List.of(MEMBER_REF), true).getFirst().totalRedeemableDelta()).isZero();
+        assertThat(db.queryForObject("select state from policy_decision where event_id='L'", String.class))
+                .isEqualTo("REVIEW_LATE");
+        var out = new StringBuilder();
+        var request = Map.of("policy", mapper.convertValue(spec, Map.class), "from", at.toString(), "to", end.toString());
+        assertThat(statusOf("/programs/1/policies/simulate", request, out)[0]).isEqualTo(200);
+        var changes = mapper.readTree(out.toString()).path("changes");
+        assertThat(changes.at("/0/redeemable").asLong()).isEqualTo(80);
+        assertThat(changes.at("/1/redeemable").asLong()).isEqualTo(-60);
+        assertThat(postedGrants()).isEqualTo(2);
+    }
+
+    @Test
+    void shadowReleaseLeavesLegacyAwardUntouchedAndExposesScopedEvidence() throws Exception {
+        activeRule(RATE_RULE);
+        var draft = registry.createRule("maker", PROGRAM, cardSpendSourceId(), mapper.readTree("""
+                {"dslVersion":2,"earnSource":"CARD_SPEND","limit":100,"shadow":true,
+                 "groups":{"g":"STACK"},"benefits":[{"key":"candidate","group":"g","priority":0,
+                 "when":"true","points":"80","balance":"BOTH"}]}
+                """), Instant.EPOCH, null, null);
+        registry.transitionStatus("checker", draft.getRuleId(), RuleStatus.ACTIVE, "b", 2L, 1);
+        for (int i = 0; i < 2; i++) {
+            var event = cardSpend("watch" + i, 30000);
+            assertThat(engine.process(event, MEMBER_REF).totalRedeemableDelta()).isEqualTo(3);
+            assertThat(engine.process(event, MEMBER_REF).replayed()).isTrue();
+            var trace = mapper.readTree(http.get().uri("/programs/1/policies/decisions?eventId=watch" + i)
+                    .retrieve().body(String.class));
+            assertThat(trace.path("state").asText()).isEqualTo("SHADOW");
+            assertThat(trace.at("/result/grants/candidate").asLong()).isEqualTo(i == 0 ? 80 : 20);
+            assertThat(trace.path("redeemable").asLong()).isEqualTo(3);
+            assertThat(trace.has("facts")).isFalse();
+            assertThat(trace.has("customerId")).isFalse();
+        }
+        int status = http.get().uri("/programs/2/policies/decisions?eventId=watch0")
+                .exchange((req, res) -> res.getStatusCode().value());
+        assertThat(status).isEqualTo(404);
+        assertThat(postedGrants()).isEqualTo(2);
+    }
+
+    @Test
+    void unknownHistoryInOneProgramDoesNotHoldOrReopenAnother() throws Exception {
+        var listener = new io.github.batnam.loyalty.earning.consume.EarnEventConsumer(
+                mapper, replayStore, resolver, engine, props, true);
+        activeRule(RATE_RULE);
+        var event = mapper.writeValueAsString(cardSpend("gap-on-two", 25000));
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(okJson("""
+                [{"memberId":41,"programId":1,"status":"ACTIVE"},
+                 {"memberId":42,"programId":2,"status":"HISTORY_UNKNOWN"}]
+                """)));
+        listener.onEarnEvent(event);
+        assertThat(postedGrants()).isOne();
+        assertThat(replayStore.resolution("gap-on-two")).isEqualTo("PLANNED");
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(okJson("""
+                [{"memberId":42,"programId":2,"status":"ACTIVE"}]
+                """)));
+        listener.onEarnEvent(event);
+        listener.onEarnEvent(event);
+        assertThat(postedGrants()).isOne();
+        assertThat(idempotency.count()).isEqualTo(2);
+        assertThat(replayStore.resolution("gap-on-two")).isEqualTo("TARGETS");
+    }
+
+    @Test
+    void independentBenefitCanPostBeforeAnotherGroupGetsItsObservation() throws Exception {
+        var spec = mapper.readTree("""
+                {"dslVersion":2,"earnSource":"CARD_SPEND","groups":{"a":"STACK","b":"STACK"},
+                 "facts":[{"name":"score","type":"NUMBER","version":1,"source":"scores",
+                           "field":"rating","maxAgeSeconds":900}],
+                 "benefits":[{"key":"base","group":"a","priority":0,"when":"true","points":"50","balance":"BOTH"},
+                             {"key":"extra","group":"b","priority":1,"when":"score > 1","points":"30","balance":"BOTH"}]}
+                """);
+        var at = Instant.now().minusSeconds(3600);
+        var draft = registry.createRule("maker", PROGRAM, cardSpendSourceId(), spec, at.minusSeconds(1), null, null);
+        registry.transitionStatus("checker", draft.getRuleId(), RuleStatus.ACTIVE, "a", 1L, 1);
+        var event = new EarnEvent("groups", "v1", at, 1, CUSTOMER, "CARD_SPEND", Map.of("amount",100,"currency","USD"));
+        replayStore.insertIgnore("groups", "CARD_SPEND", CUSTOMER, mapper.writeValueAsString(event.payload()), at);
+        engine.processTargets(event, List.of(MEMBER_REF), true);
+        assertThat(replayStore.resolution("groups")).isEqualTo("PLANNED");
+        var queue = mapper.readTree(http.get().uri("/programs/1/policies/pending").retrieve().body(String.class));
+        assertThat(queue.path("pending").asLong()).isEqualTo(1);
+        assertThat(queue.path("warning").asBoolean()).isTrue();
+        assertThat(mapper.readTree(http.get().uri("/programs/2/policies/pending").retrieve().body(String.class))
+                .path("warning").asBoolean()).isFalse();
+        var trace = mapper.readTree(http.get().uri("/programs/1/policies/decisions?eventId=groups").retrieve().body(String.class));
+        assertThat(trace.path("redeemable").asLong()).isEqualTo(50);
+        assertThat(trace.path("deliveryPending").asBoolean()).isFalse();
+        assertThat(postedGrants()).isOne();
+        http.post().uri("/programs/1/policies/facts/scores").header("X-Service-Key","test-fixture-key")
+                .body(Map.of("customerId",CUSTOMER,"observedAt",at.minusSeconds(10).toString(),
+                             "fields",Map.of("rating", 80))).retrieve().toBodilessEntity();
+        assertThat(engine.processTargets(event, List.of(), true).getFirst().totalRedeemableDelta()).isEqualTo(80);
+        assertThat(engine.processTargets(event, List.of(), true)).isEmpty();
+        assertThat(replayStore.resolution("groups")).isEqualTo("TARGETS");
+        assertThat(idempotency.count()).isOne();
+    }
+
+    @Test
+    void lostPreArchiveUsageBlocksAnExpiredWindowUntilRepair() throws Exception {
+        seedSourceCap(100L, null, null);
+        activeRule(RATE_RULE);
+        var event = cardSpend("before-archive", 800000);
+        replayStore.insertIgnore(event.eventId(), event.source(), CUSTOMER,
+                mapper.writeValueAsString(event.payload()), event.occurredAt());
+        assertThat(engine.process(event, MEMBER_REF).totalRedeemableDelta()).isEqualTo(80);
+        capPurgeJob.purge();
+        new org.springframework.jdbc.core.JdbcTemplate(dataSource).update("delete from cap_history");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> engine.process(cardSpend("late", 800000), MEMBER_REF))
+                .hasMessageContaining("CAP_HISTORY_UNKNOWN");
+        assertThat(postedGrants()).isEqualTo(1);
+        assertThat(idempotency.findAll()).hasSize(1);
+    }
+
+    @Test
+    void upgradingTenOfFiftyDependenciesRejectsTheWholeStaleSet() throws Exception {
+        var spec = mapper.readTree("""
+                {"dslVersion":2,"earnSource":"CARD_SPEND","groups":{"g":"STACK"},
+                 "facts":[{"name":"rate","type":"NUMBER","version":1,"expression":"amount / 10"}],
+                 "benefits":[{"key":"a","group":"g","priority":1,"balance":"BOTH","when":"true","points":"rate"}]}
+                """);
+        long source = cardSpendSourceId();
+        var ids = new java.util.ArrayList<Long>();
+        for (int i=0; i<50; i++)
+            ids.add(registry.createRule("maker",PROGRAM,source,spec,null,null,null).getRuleId());
+        String path = "/programs/1/policies";
+        var deps = path + "/dependencies?fact=rate&version=";
+        assertThat(http.get().uri(deps+"1").retrieve().body(List.class)).hasSize(50);
+        var replacement = Map.of("name","rate","version",2,"type","NUMBER","expression","amount / 5");
+        var selected = ids.stream().limit(10).map(id -> Map.of("ruleId",id,"version",1)).toList();
+        var body = Map.of("previousVersion",1,"replacement",replacement,"rules",selected);
+        var first = http.post().uri(path+"/upgrades").header("X-Actor-Id","maker")
+                .body(body).retrieve().body(Map.class);
+        var second = http.post().uri(path+"/upgrades").header("X-Actor-Id","maker")
+                .body(Map.of("previousVersion",1,"replacement",replacement,"rules",List.of(selected.getLast())))
+                .retrieve().body(Map.class);
+        var approval = Map.of("status","ACTIVE","approvalRequestId",37,"bepApprovalRef","a","expectedVersion",1);
+        http.patch().uri("/fact-upgrades/"+second.get("upgradeId")).header("X-Actor-Id","checker")
+                .body(approval).retrieve().toBodilessEntity();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                http.patch().uri("/fact-upgrades/"+first.get("upgradeId")).header("X-Actor-Id","checker")
+                        .body(approval).retrieve().toBodilessEntity())
+                .isInstanceOf(org.springframework.web.client.HttpClientErrorException.Conflict.class);
+        assertThat(http.get().uri(deps+"1").retrieve().body(List.class)).hasSize(49);
+        var revised = http.post().uri(path+"/upgrades").header("X-Actor-Id","maker")
+                .body(Map.of("previousVersion",1,"replacement",replacement,"rules",selected.subList(0,9)))
+                .retrieve().body(Map.class);
+        for (int i=0; i<2; i++)
+            http.patch().uri("/fact-upgrades/"+revised.get("upgradeId")).header("X-Actor-Id","checker")
+                    .body(Map.of("status","ACTIVE","approvalRequestId",38,"bepApprovalRef","b","expectedVersion",1))
+                    .retrieve().toBodilessEntity();
+        assertThat(http.get().uri(deps+"1").retrieve().body(List.class)).hasSize(40);
+        assertThat(http.get().uri(deps+"2").retrieve().body(List.class)).hasSize(10);
+    }
+
+    @Test
+    void singleApprovalCannotExceedTheConfiguredRedeemableValue() throws Exception {
+        var event = new EarnEvent("impact", "loyalty.earn.translated.v1", Instant.now().minusSeconds(90),
+                1, CUSTOMER, "CARD_SPEND", Map.of("amount",100,"currency","VND"));
+        replayStore.insertIgnore(event.eventId(), event.source(), CUSTOMER, mapper.writeValueAsString(event.payload()), event.occurredAt());
+        engine.process(event, new MemberRef(MEMBER,4L,"ACTIVE",java.math.BigDecimal.ONE));
+        var spec = mapper.readTree("""
+                {"dslVersion":2,"earnSource":"CARD_SPEND","groups":{"g":"STACK"},"benefits":[
+                 {"key":"a","group":"g","priority":1,"when":"true","points":"amount","balance":"BOTH"}]}
+                """);
+        var draft = registry.createRule("maker",4L,cardSpendSourceId(),spec,null,null,null);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                registry.transitionStatus("checker",draft.getRuleId(),RuleStatus.ACTIVE,"proof",41L,1))
+                .hasMessageContaining("insufficient impact");
+        assertThat(registry.getRule(draft.getRuleId()).getStatus()).isEqualTo(RuleStatus.DRAFT);
+        var report = new StringBuilder();
+        var sample = Map.of("policy",mapper.convertValue(spec,Map.class),"samples",List.of(Map.of("facts",Map.of("amount",100))));
+        assertThat(statusOf("/programs/4/policies/simulate",sample,report)[0]).isEqualTo(200);
+        assertThat(mapper.readTree(report.toString()).path("affectedAmount").asLong()).isEqualTo(500);
+        assertThat(mapper.readTree(report.toString()).path("currency").asText()).isEqualTo("VND");
+    }
+
+    @Test
+    void noGrantIsNotEvidenceOfLostCapUsage() throws Exception {
+        seedSourceCap(100L,null,null);
+        activeRule(RATE_RULE);
+        var first = cardSpend("ignored",1);
+        replayStore.insertIgnore(first.eventId(),first.source(),CUSTOMER,mapper.writeValueAsString(first.payload()),first.occurredAt());
+        assertThat(engine.process(first,MEMBER_REF).totalRedeemableDelta()).isZero();
+        assertThat(engine.process(cardSpend("real",800000),MEMBER_REF).totalRedeemableDelta()).isEqualTo(80);
+    }
+
+    @Test
+    void restoredQuotaCannotReplaceAPreviouslySettledGroup() throws Exception {
+        var spec = mapper.readTree("""
+                {"dslVersion":2,"earnSource":"CARD_SPEND","groups":{"a":"PRIORITY","b":"STACK"},"restoreCap":true,
+                 "facts":[{"name":"score","type":"NUMBER","version":1,"source":"scores",
+                           "field":"rating","maxAgeSeconds":900}],
+                 "benefits":[{"key":"first","group":"a","priority":0,"when":"true","points":"100","cap":100,"balance":"BOTH"},
+                             {"key":"fallback","group":"a","priority":1,"when":"true","points":"50","balance":"BOTH"},
+                             {"key":"extra","group":"b","priority":2,"when":"amount > 9 && score > 0","points":"30","balance":"BOTH"}]}
+                """);
+        var draft = registry.createRule("maker", PROGRAM, cardSpendSourceId(), spec, Instant.EPOCH,null,null);
+        registry.transitionStatus("checker",draft.getRuleId(),RuleStatus.ACTIVE,"a",1L,1);
+        assertThat(engine.process(cardSpend("prior",1),MEMBER_REF).totalRedeemableDelta()).isEqualTo(100);
+        var event = cardSpend("later",100);
+        replayStore.insertIgnore("later",event.source(),CUSTOMER,mapper.writeValueAsString(event.payload()),event.occurredAt());
+        assertThat(engine.processTargets(event,List.of(MEMBER_REF),true).getFirst().totalRedeemableDelta()).isEqualTo(50);
+        capReleases.receive(mapper.writeValueAsString(Map.of("eventId","cap-777","eventType","CapReleased",
+                "originalEventId","prior","sourceRef","prior:"+draft.getRuleId()+".0","memberId",MEMBER,"programId",PROGRAM,
+                "schemaVersion",1,"points",100)));
+        http.post().uri("/programs/1/policies/facts/scores").header("X-Service-Key","test-fixture-key")
+                .body(Map.of("customerId",CUSTOMER,"observedAt",event.occurredAt().minusSeconds(1).toString(),
+                             "fields",Map.of("rating", 80))).retrieve().toBodilessEntity();
+        assertThat(engine.processTargets(event,List.of(),true).getFirst().totalRedeemableDelta()).isEqualTo(80);
+    }
+
+    @Test
+    void stricterCampaignBoundsBlockOldDraftsAndApplyAtMandatoryBoundary() throws Exception {
+        var spec = mapper.readTree("""
+                {"dslVersion":2,"earnSource":"CARD_SPEND","limit":5000,"groups":{"g":"STACK"},"benefits":[
+                {"key":"base","group":"g","priority":0,"when":"true","points":"amount","balance":"BOTH"}]}
+                """);
+        var db = new org.springframework.jdbc.core.JdbcTemplate(dataSource);
+        var cutoff = Instant.parse("2026-05-30T10:00:00Z");
+        long source = cardSpendSourceId();
+        var published = registry.createRule("maker",PROGRAM,source,spec,Instant.EPOCH,null,80L);
+        registry.transitionStatus("checker",published.getRuleId(),RuleStatus.ACTIVE,"proof",91L,1);
+        var draft = registry.createRule("maker",PROGRAM,source,spec,cutoff,null,80L);
+        // Both rows predate the deployment lowering its limit to 5000.
+        db.update("update earning_rule set dsl_json=jsonb_set(dsl_json,'{limit}','10000') where campaign_id=80");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                registry.transitionStatus("checker",draft.getRuleId(),RuleStatus.ACTIVE,"proof",92L,1))
+                .hasMessageContaining("current deployment");
+        var affected = http.get().uri("/programs/1/policies/limit-changes").retrieve().body(List.class);
+        assertThat(affected).hasSize(2);
+        var early = new EarnEvent("before", "v1",cutoff.minusSeconds(1),1,CUSTOMER,"CARD_SPEND",
+                Map.of("amount",6000,"currency","USD"));
+        assertThat(engine.process(early,MEMBER_REF).totalRedeemableDelta()).isEqualTo(6000);
+        assertThat(engine.process(cardSpend("at-limit",6000),MEMBER_REF).totalRedeemableDelta()).isZero();
+        assertThat(engine.process(cardSpend("fresh",6000),new MemberRef(41L,1L,"ACTIVE",java.math.BigDecimal.ONE))
+                .totalRedeemableDelta()).isEqualTo(5000);
+    }
+
+    private com.fasterxml.jackson.databind.node.ObjectNode policy(String points) throws Exception {
+        var spec = (com.fasterxml.jackson.databind.node.ObjectNode) mapper.readTree("""
+                {"dslVersion":2,"earnSource":"CARD_SPEND","groups":{"base":"STACK"},
+                 "benefits":[{"key":"a","group":"base","priority":0,"when":"true","balance":"BOTH"}]}
+                """);
+        ((com.fasterxml.jackson.databind.node.ObjectNode) spec.at("/benefits/0")).put("points", points);
+        return spec;
+    }
+
+    private EarningRule release(long program, JsonNode spec, Instant start) {
+        var draft = registry.createRule("maker", program, cardSpendSourceId(), spec, start, null, null);
+        return registry.transitionStatus("checker", draft.getRuleId(), RuleStatus.ACTIVE, "approved", draft.getRuleId(), 1);
+    }
+
+    @Test
+    void unknownSyntaxStopsOnlyTheAffectedProgramAtFirstDelivery() throws Exception {
+        var at = Instant.parse("2026-05-30T10:00:00Z");
+        release(1, policy("100"), at);
+        var second = release(2, policy("150"), at);
+        release(3, policy("200"), at);
+        var db = new org.springframework.jdbc.core.JdbcTemplate(dataSource);
+        db.update("update earning_rule set dsl_json=dsl_json || '{\"futureNode\":true}'::jsonb where rule_id=?",
+                second.getRuleId());
+        var event = cardSpend("unknown-dsl", 10000);
+        replayStore.save(io.github.batnam.loyalty.earning.replay.EarnEventLog.of(
+                event.eventId(),event.source(),CUSTOMER,"{}",at));
+        var targets = List.of(MEMBER_REF,new MemberRef(42L,2L,"ACTIVE",null),new MemberRef(43L,3L,"ACTIVE",null));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> engine.processTargets(event,targets,true))
+                .hasMessageContaining("futureNode");
+        assertThat(postedGrants()).isEqualTo(2);
+        assertThat(replayStore.resolution(event.eventId())).isEqualTo("PLANNED");
+        assertThat(idempotency.count()).isEqualTo(2);
+    }
+
+    @Test
+    void staleShadowDoesNotBlockTheLiveAward() throws Exception {
+        activeRule(RATE_RULE);
+        var release = release(1,policy("100").put("shadow",true), Instant.EPOCH);
+        var listener = new io.github.batnam.loyalty.earning.consume.EarnEventConsumer(
+                mapper, replayStore, resolver, engine, props, true);
+        var message = mapper.writeValueAsString(cardSpend("stale-shadow", 30000));
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(okJson(
+                """
+                [{"memberId":41,"programId":1,"status":"HISTORY_UNKNOWN"}]""")));
+        listener.onEarnEvent(message);
+        var db = new org.springframework.jdbc.core.JdbcTemplate(dataSource);
+        db.update("update earning_rule set version=2 where rule_id=?",release.getRuleId());
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(okJson(
+                """
+                [{"memberId":41,"programId":1,"status":"ACTIVE"}]""")));
+        listener.onEarnEvent(message);
+        listener.onEarnEvent(message);
+        assertThat(postedGrants()).isOne();
+        assertThat(db.queryForObject("select state from policy_decision where event_id='stale-shadow'",String.class))
+                .isEqualTo("SHADOW_ERROR");
+    }
+
+    @Test
+    void shadowRespectsRemainingSourceCapacityWithoutConsumingIt() throws Exception {
+        seedSourceCap(15L,null,null);
+        activeRule(RATE_RULE);
+        release(1,policy("100").put("shadow",true), Instant.EPOCH);
+        var db = new org.springframework.jdbc.core.JdbcTemplate(dataSource);
+        for (int i = 0; i < 2; i++) {
+            var event = cardSpend("shadow-source" + i, 30000);
+            assertThat(engine.process(event,MEMBER_REF).totalRedeemableDelta()).isEqualTo(3);
+            assertThat(db.queryForObject("select result->'grants'->>'a' from policy_decision where event_id=?",
+                    Long.class, event.eventId())).isEqualTo(15L - 3L * i);
+        }
+    }
+
+    @Test
+    void unitMismatchCannotBeHiddenByOmittingDeclarations() throws Exception {
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                release(1,policy("amount + membershipHours"),Instant.EPOCH))
+                .hasMessageContaining("units");
+    }
+
+    @Test
+    void observationsCannotBeReinterpretedUnderAnotherUnit() throws Exception {
+        var spec = policy("balance / price");
+        var facts = spec.putArray("facts");
+        facts.addObject().put("name","balance").put("version",1).put("type","NUMBER")
+                .put("source","live").put("field","funds").put("unit","VND").put("maxAgeSeconds",900);
+        facts.addObject().put("name","price").put("version",1).put("type","NUMBER")
+                .put("expression","100").put("unit","VND");
+        release(2, spec, Instant.EPOCH);
+        var event = cardSpend("wrong-unit", 10000);
+        var db = new org.springframework.jdbc.core.JdbcTemplate(dataSource);
+        db.update("insert into policy_fact(program_id,customer_id,source,observed_at,fields) values (2,?,'live',?,'{\"funds\":500}')",
+                CUSTOMER, java.sql.Timestamp.from(event.occurredAt()));
+        var member = new MemberRef(42L,2L,"ACTIVE",null);
+        engine.process(event,member);
+        assertThat(postedGrants()).isZero();
+        assertThat(db.queryForObject("select state from policy_decision where event_id='wrong-unit'",String.class))
+                .isEqualTo("WAITING_FACTS");
+    }
+
+    @Test
+    void frozenProgramsSurviveAnOfflineFeedAndAnIncompleteRevision() throws Exception {
+        var at = Instant.parse("2026-05-30T10:00:00Z");
+        release(1, policy("100").put("limit", 100), at);
+        var second = policy("score").put("limit", 300);
+        second.putArray("facts").addObject().put("name","score").put("type","NUMBER").put("version",1)
+                .put("source","live").put("field","rating").put("maxAgeSeconds",900);
+        var original = release(2, second, at);
+        release(3, policy("200").put("limit", 200), at);
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(okJson("""
+                [{"memberId":41,"programId":1,"status":"ACTIVE"},{"memberId":42,"programId":2,"status":"ACTIVE"},
+                 {"memberId":43,"programId":3,"status":"ACTIVE"}]""")));
+        var listener = new io.github.batnam.loyalty.earning.consume.EarnEventConsumer(
+                mapper, replayStore, resolver, engine, props, true);
+        var message = mapper.writeValueAsString(new EarnEvent("three", "v1", at, 1, CUSTOMER, "CARD_SPEND",
+                Map.of("amount", 10000, "currency", "USD", "score", 999)));
+        java.util.function.Supplier<com.github.tomakehurst.wiremock.client.MappingBuilder> feed =
+                () -> get(urlPathEqualTo("/rating")).withHeader("X-Service-Key", equalTo("feed-test"))
+                .withQueryParam("programId",equalTo("2")).withQueryParam("at",equalTo(at.toString()));
+        CORE.stubFor(feed.get().willReturn(aResponse().withStatus(503)));
+        listener.onEarnEvent(message);
+        listener.onEarnEvent(message);
+        assertThat(replayStore.resolution("three")).isEqualTo("PLANNED");
+        assertThat(postedGrants()).isEqualTo(2);
+        var db = new org.springframework.jdbc.core.JdbcTemplate(dataSource);
+        String grants = "select result->'grants'->>'a' from policy_decision where event_id='three' order by program_id";
+        assertThat(db.queryForList(grants, String.class)).containsExactly("100", null, "200");
+        release(2, policy("999").put("previousRuleId",original.getRuleId()), at.plusSeconds(1));
+        for (var stale : List.of(at.minusSeconds(901),at.plusSeconds(1))) {
+            CORE.stubFor(feed.get().willReturn(okJson("""
+                    {"customerId":999,"observedAt":"%s","fields":{"rating":290}}""".formatted(stale))));
+            listener.onEarnEvent(message);
+            assertThat(postedGrants()).isEqualTo(2);
+        }
+        CORE.stubFor(feed.get().willReturn(okJson("""
+                {"customerId":999,"observedAt":"%s","fields":{"rating":150}}""".formatted(at.minusSeconds(900)))));
+        // Model a worker that has a different local release than the frozen program plan.
+        db.update("update earning_rule set version=2 where rule_id=?", original.getRuleId());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> listener.onEarnEvent(message))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("revision");
+        assertThat(postedGrants()).isEqualTo(2);
+        db.update("update earning_rule set version=1 where rule_id=?", original.getRuleId());
+        CORE.stubFor(feed.get().willReturn(aResponse().withStatus(503)));
+        listener.onEarnEvent(message);
+        listener.onEarnEvent(message);
+        assertThat(db.queryForList(grants, String.class)).containsExactly("100", "150", "200");
+        assertThat(replayStore.resolution("three")).isEqualTo("TARGETS");
+        assertThat(postedGrants()).isEqualTo(3);
+        assertThat(idempotency.count()).isEqualTo(3);
+        listener.onEarnEvent(message.replace("three","same-period"));
+        assertThat(postedGrants()).isEqualTo(4);
+        assertThat(db.queryForList(grants.replace("three","same-period"), String.class)).containsExactly(null,"150",null);
+    }
+
+    private long award(String id, Instant at, int amount) {
+        return engine.process(new EarnEvent(id, "v1", at, 1, CUSTOMER, "CARD_SPEND",
+                Map.of("amount", amount, "currency", "USD")), MEMBER_REF).totalRedeemableDelta();
+    }
+
+    @Test
+    void bothOccurrencesOfTheSameLocalTimeChooseOnlyTheirOwnRevision() throws Exception {
+        var zone = java.time.ZoneId.of("America/New_York");
+        var repeated = java.time.LocalDateTime.of(2026, 11, 1, 1, 30).atZone(zone);
+        var first = repeated.withEarlierOffsetAtOverlap().toInstant();
+        var second = repeated.withLaterOffsetAtOverlap().toInstant();
+        assertThat(first.plusSeconds(3600)).isEqualTo(second);
+        var before = release(1, policy("50"), first);
+        release(1, policy("70").put("previousRuleId",before.getRuleId()),second);
+        assertThat(award("first-hour", first, 1)).isEqualTo(50);
+        assertThat(award("before", second.minusNanos(1000), 1)).isEqualTo(50);
+        assertThat(award("at", second, 1)).isEqualTo(70);
+        assertThat(award("after", second.plusNanos(1000), 1)).isEqualTo(70);
+        assertThat(postedGrants()).isEqualTo(4);
+    }
+
+    @Test
+    void onlyAnApprovedResetCanDiscardSpentCapacity() throws Exception {
+        var at = Instant.parse("2026-05-30T11:00:00Z");
+        var initial = release(1, policy("amount").put("limit",1000).put("window","MONTH"), at);
+        assertThat(award("spent", at, 800)).isEqualTo(800);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                release(1, policy("amount").put("window","DAY").put("limit",1000)
+                        .put("previousRuleId",initial.getRuleId()), at.plusSeconds(1)))
+                .hasMessageContaining("reset");
+        var lower = release(1, policy("amount").put("window","MONTH").put("limit",500)
+                .put("previousRuleId",initial.getRuleId()), at.plusSeconds(1));
+        assertThat(award("lower", at.plusSeconds(1), 1000)).isZero();
+        var raise = release(1, policy("amount").put("window","MONTH").put("limit",1500)
+                .put("previousRuleId",lower.getRuleId()), at.plusSeconds(2));
+        assertThat(award("higher", at.plusSeconds(2), 1000)).isEqualTo(700);
+        var reset = registry.createRule("maker", PROGRAM, cardSpendSourceId(), policy("amount").put("window","MONTH")
+                .put("limit",500).put("reset",true).put("previousRuleId",raise.getRuleId()), at.plusSeconds(3),null,null);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                registry.transitionStatus("maker", reset.getRuleId(), RuleStatus.ACTIVE, "unverified"))
+                .hasMessageContaining("approval");
+        assertThat(award("unapproved",at.plusSeconds(3),1000)).isZero();
+        registry.transitionStatus("checker",reset.getRuleId(),RuleStatus.ACTIVE,"verified",51L,1);
+        assertThat(award("approved",at.plusSeconds(4),1000)).isEqualTo(500);
+        registry.transitionStatus("checker",reset.getRuleId(),RuleStatus.ACTIVE,"verified",51L,1);
+        assertThat(award("again",at.plusSeconds(5),1000)).isZero();
+        assertThat(postedGrants()).isEqualTo(3);
+    }
+
+    @Test
+    void exclusiveOffersMustBeProvablyDisjointBeforeRelease() throws Exception {
+        var spec = policy("100");
+        spec.withObject("/groups").put("base","EXCLUSIVE");
+        var rows = spec.withArray("/benefits");
+        var first = (com.fasterxml.jackson.databind.node.ObjectNode) rows.get(0);
+        var other = first.deepCopy().put("key","b").put("points","200");
+        rows.add(other);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> release(1,spec,Instant.EPOCH))
+                .hasMessageContaining("priority");
+        first.put("when","amount >= 10").put("maxUses",1);
+        other.put("priority",1).put("when","amount <= 10");
+        var at = Instant.parse("2026-05-30T10:00:00Z");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> release(1,spec,at)).hasMessageContaining("EXCLUSIVE");
+        assertThat(ruleRepo.findByProgramIdAndStatus(1L,RuleStatus.ACTIVE)).isEmpty();
+        other.put("when","amount < 10");
+        release(1,spec,at);
+        assertThat(award("ten",at,10)).isEqualTo(100);
+        assertThat(award("ten",at,10)).isZero();
+        assertThat(award("again",at,10)).isZero();
+        assertThat(award("nine",at,9)).isEqualTo(200);
+        assertThat(postedGrants()).isEqualTo(2);
+    }
+
+    @Test
+    void unitsMustAgreeAcrossConnectorsDerivedFactsAndPointFormulas() throws Exception {
+        var spec = policy("average / price").put("amountCurrency","VND");
+        var facts = spec.putArray("facts");
+        var observed = facts.addObject().put("name","balance").put("version",1).put("type","NUMBER")
+                .put("source","live").put("field","funds").put("unit","VND").put("maxAgeSeconds",900);
+        var average = facts.addObject().put("name","average").put("version",1).put("type","NUMBER")
+                .put("expression","(balance + amount) / 2").put("unit","VND");
+        facts.addObject().put("name","price").put("version",1).put("type","NUMBER").put("expression","100").put("unit","VND");
+        var sample = Map.of("facts",Map.of("balance",10000,"amount",20000,"currency","VND"));
+        java.util.function.Supplier<Object> request = () ->
+                Map.of("policy",mapper.convertValue(spec, Map.class),"samples",List.of(sample));
+        String url = "/programs/2/policies/simulate";
+        var report = new StringBuilder();
+        assertThat(statusOf(url,request.get(),report)[0]).as(report.toString()).isEqualTo(200);
+        assertThat(mapper.readTree(report.toString()).path("totalRedeemable").asInt()).isEqualTo(150);
+        for (var formula : List.of("balance + membershipHours","average + 1","amount ** 2","balance + price * amount")) {
+            average.put("expression",formula);
+            assertThat(statusOf(url,request.get(),new StringBuilder())[0]).as(formula).isEqualTo(400);
+        }
+        average.put("expression","amount");
+        observed.put("unit","USD");
+        assertThat(statusOf(url,request.get(),new StringBuilder())[0]).isEqualTo(400);
+        observed.put("unit","VND");
+        average.put("unit","USD");
+        assertThat(statusOf(url,request.get(),new StringBuilder())[0]).isEqualTo(400);
+        average.put("unit","VND");
+        ((com.fasterxml.jackson.databind.node.ObjectNode) spec.at("/benefits/0")).put("points","balance");
+        assertThat(statusOf(url,request.get(),new StringBuilder())[0]).isEqualTo(400);
+    }
+
+    @Test
+    void programLocksApplyToCampaignsAndOnlyOneProgramCanLookBack() throws Exception {
+        var at = Instant.parse("2026-05-30T00:00:00Z");
+        release(1,policy("100").put("lookbackHours",24),at);
+        release(2,policy("200"),at);
+        var forbidden = policy("200").put("lookbackHours",1);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                registry.createRule("maker",2,cardSpendSourceId(),forbidden,at,null,98L))
+                .hasMessageContaining("locked");
+        var locked = policy("200").put("restoreCap",true);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                registry.createRule("maker",2,cardSpendSourceId(),locked,at,null,98L))
+                .hasMessageContaining("locked");
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(okJson("[]")));
+        CORE.stubFor(get(urlPathEqualTo("/members/enrollment")).withQueryParam("programId",equalTo("1"))
+                .willReturn(okJson("""
+                        {"prior":"FIRST","member":{"memberId":41,"programId":1,"status":"ACTIVE",
+                         "activeSince":"2026-05-31T00:00:00Z"}}""")));
+        var listener = new io.github.batnam.loyalty.earning.consume.EarnEventConsumer(
+                mapper, replayStore, resolver, engine, props, true);
+        listener.onEarnEvent(mapper.writeValueAsString(new EarnEvent("only-one","v1",at,1,CUSTOMER,
+                "CARD_SPEND", Map.of("amount",100,"currency","USD"))));
+        assertThat(idempotency.findByEventIdOrderByProgramId("only-one")).singleElement()
+                .satisfies(item -> assertThat(item.getProgramId()).isOne());
+        assertThat(postedGrants()).isOne();
+    }
+
+    @Test
+    @org.springframework.transaction.annotation.Transactional
+    void approvedHistoryFloorProtectsDecisionsAndRejectsUnsafeSuccessors() throws Exception {
+        var at = Instant.parse("2026-05-30T10:00:00Z");
+        var active = release(1,policy("100").put("historyDays",90),at);
+        assertThat(award("protected-history",at,1000)).isEqualTo(100);
+        var db = new org.springframework.jdbc.core.JdbcTemplate(dataSource);
+        assertThat(db.queryForObject("""
+                select retain_until >= evaluated_at + interval '90 days'
+                from policy_decision where event_id='protected-history'""",Boolean.class)).isTrue();
+        for (var draft : List.of(policy("900").put("historyDays",29), policy("900").put("maxTokens",257),
+                policy("900").put("historyDays",30).put("lateHours",900))) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> release(1,
+                    draft.put("previousRuleId",active.getRuleId()), at.plusSeconds(1)))
+                    .isInstanceOf(io.github.batnam.loyalty.earning.error.EarningException.class);
+        }
+        assertThat(award("after-rejection",at.plusSeconds(2),1000)).isEqualTo(100);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                db.update("delete from policy_decision where event_id='protected-history'"))
+                .hasStackTraceContaining("retention");
+    }
+
+    @Test
+    void rejectedModuleApprovalLeavesOnlyScopedAuditEvidence() throws Exception {
+        String digest = "a".repeat(64);
+        var db = new org.springframework.jdbc.core.JdbcTemplate(dataSource);
+        db.update("insert into bank_module values ('lab','merchant',1,?,'{}','maker',2)", digest);
+        db.update("insert into module_access(bank,digest,program_id,state) values ('lab',?,1,'SUBMITTED')", digest);
+        int status = http.post().uri("/programs/1/modules/APPROVE")
+                .header("X-Service-Key", "module-test").header("X-Actor-Id", "maker")
+                .body(Map.of("id", "merchant", "version", 1, "digest", digest, "reason", "PRIVATE_NOTE"))
+                .exchange((request, response) -> response.getStatusCode().value());
+        assertThat(status).isEqualTo(403);
+        assertThat(db.queryForObject("select state from module_access where digest=?", String.class, digest))
+                .isEqualTo("SUBMITTED");
+        var rows = db.queryForList("""
+                select after_json from earning_audit_log where action='ModuleBlocked'
+                and entity_id=? and actor_keycloak_id='maker'
+                """, String.class, digest);
+        assertThat(rows).hasSize(1);
+        assertThat(mapper.readTree(rows.getFirst())).isEqualTo(mapper.valueToTree(
+                Map.of("program", 1, "operation", "APPROVE", "reason", "MODULE_FORBIDDEN")));
     }
 }

@@ -4,7 +4,7 @@ Tracking items deliberately deferred or pending external input. Each row names t
 
 ## 1. Cross-team — Payment Hub enum vocabulary
 
-> **⚠️ DISSOLVED.** OI-PH-1..4 and OI-T24-1 below chased each producer's *native* enum vocabulary so the Bridge could translate it. Under the inverted model, the Host Bank's **adapter** conforms to the **Loyalty-authored contract** (`loyalty.ingress.*`), so a bank's native vocabulary is the adapter author's concern, not a Loyalty open item. These rows are retained for historical context only. **Replacement deliverable:** publish the Loyalty Integration Contract to host-bank integration teams, and per deployment build/verify the bank-side adapter (e.g. HBP card-spend adapter, pending the bank's native card event).
+**Resolved for the platform contract.** The bank adapter maps native vocabulary to the [versioned ingress contract](../asyncapi/INGRESS-CONTRACT.md). The [SDK](https://github.com/batnam/rochallor-loyalty/tree/main/sdk) illustrates card mapping. Use these questions during discovery with a real bank. They do not block the synthetic deployments.
 
 | ID | Question | Owner | Blocks |
 |---|---|---|---|
@@ -14,7 +14,7 @@ Tracking items deliberately deferred or pending external input. Each row names t
 | OI-PH-4 | Does Payment Hub distinguish top-up target (`MOBILE_AIRTIME` / `E_WALLET` / `PREPAID_CARD`)? | Payment Hub team | The optional `topupTarget` sub-field. v1 defends via `perMemberPerDay` cap on the `TOPUP` rule; sub-field would let DSL exclude `E_WALLET` specifically. |
 | OI-T24-1 | What is the concrete enum value the Core Banking Adapter emits on `corebank.account_state.v1`'s `eventType` field for a term-deposit opening? Specifically the string that fills `<core_banking_value_for_term_deposit_opened>` in `t24-event-type-to-earn-source.mapping.yaml` (filename retains `t24-` prefix as a v1 HBP-deployment artefact). | Core Banking Adapter team (v1 HBP deployment: T24 Adapter team) | Final content of `t24-event-type-to-earn-source.mapping.yaml`. Does **not** block code structure — Bridge ships with placeholder; content is a config-only PR once the producer team confirms. |
 
-**Resolution path:** One Slack/email thread per upstream team (PH + Core Banking Adapter) with the questions above; expected ~few-day turnaround each. Each answer is a YAML edit + CI re-validation, no code change.
+Validate the mapping with the bank owner for every enabled channel. Preserve posted time, original payment references, customer key and currency. Exercise duplicates, early refunds and a purchase that predates enrollment.
 
 ## 2. Scope — deferred Earn Source families
 
@@ -37,4 +37,4 @@ These are **deliberately out of v1 scope**; listed here so they aren't forgotten
 
 ## Updating this document
 
-Each item resolves into either a YAML/SQL config change (most of §1 + §2) or a detailed-design follow-up (§4). When an item is fully resolved, **delete the row** rather than marking it done — the live state of this file is "what's still open" only.
+Record the bank, supported capability, schema version, decision owner and contract evidence for each closed item.

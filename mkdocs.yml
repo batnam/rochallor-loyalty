@@ -6,6 +6,8 @@ repo_name: batnam/rochallor-loyalty
 edit_uri: edit/main/
 
 docs_dir: docs
+exclude_docs: |
+  /roadmap/
 
 # Mirror the source layout in the built site so relative paths inside raw HTML
 # <img> tags (which MkDocs does not rewrite) resolve correctly on GitHub Pages.
@@ -111,8 +113,12 @@ nav:
     - API Catalogue: supporting-artifacts/api-catalogue.md
     - Event Catalogue: supporting-artifacts/event-catalogue.md
     - Ingress Contract: asyncapi/INGRESS-CONTRACT.md
-    - Earning Rule DSL: supporting-artifacts/sample-dsl-library.md
+    - Earning Rule DSL v1: supporting-artifacts/sample-dsl-library.md
+    - Policy Studio and DSL v2: dsl/business-policies.md
   - Operations:
+    - SDK and workflow lab: supporting-artifacts/extension-lab.md
+    - Extension verification: supporting-artifacts/extension-verification.md
+    - Bank deployment profiles: deployments/README.md
     - User Guide: USER-GUIDE.md
     - Data Catalogue: supporting-artifacts/data-catalogue.md
     - Test Strategy: supporting-artifacts/test-strategy.md

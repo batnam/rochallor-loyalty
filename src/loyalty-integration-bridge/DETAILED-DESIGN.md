@@ -24,6 +24,18 @@ The **integration bridge** is the **front door** through which everything that h
 
 ---
 
+## External identity contract
+
+The v1 examples below use a numeric customer key. A profile can also accept the
+`loyalty.ingress.v2` envelope for card spend, payments, reversals, term deposits and
+customer lifecycle. The adapter sends a text external ID and source. Resolve them in
+Core, normalize validated minor units, retain the transaction instant and publish the
+same internal event family. Invalid envelopes go to the v2 DLQ. Avoid logging identifiers
+or raw payloads. A lookup failure does not imply a customer joined a program.
+
+Durable adapter checkpoints and bank statements are separate from Bridge. See the
+[ingress obligations](../../docs/asyncapi/INGRESS-CONTRACT.md) and [lab setup](../../docs/deployments/README.md).
+
 ## 2. Why it exists — the context
 
 ### 2.1 The problem it solves
@@ -473,7 +485,7 @@ All ingress events are **customer-scoped** (carry `customerId`, never `memberId`
 | `customerId` | integer | bank CIF |
 | `occurredAt` | string (date-time) | settlement time |
 | `amount` | number (> 0) | debited perspective, in `currency` |
-| `currency` | enum `USD`/`VND` | |
+| `currency` | configured currency, including VND, USD and THB | |
 | `mcc` | string \| null | merchant category code |
 | `merchantId` | string \| null | |
 | `schemaVersion` | integer `const 1` | |

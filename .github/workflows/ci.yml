@@ -5,14 +5,96 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      - "docs/deployments/**"
+      - "deployment/**"
+      - "sdk/**"
+      - "adapters/**"
+      - "docs/openapi/**"
+      - "docs/asyncapi/**"
       - ".github/workflows/ci.yml"
   pull_request:
     branches: [main]
     paths:
       - "src/**"
+      - "docs/deployments/**"
+      - "deployment/**"
+      - "sdk/**"
+      - "adapters/**"
+      - "docs/openapi/**"
+      - "docs/asyncapi/**"
       - ".github/workflows/ci.yml"
 
 jobs:
+  module-sdk:
+    name: Bank Module SDK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --only-binary=:all: -r sdk/bank-module-sdk/requirements.txt
+      - name: Test the extracted classifier SDK
+        run: |
+          python sdk/bank-module-sdk/package.py
+          tar -xzf sdk/build/distributions/bank-module-sdk-*.tar.gz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"/bank-module-sdk-*
+          python -m unittest -v
+          python module_sdk.py build merchant.wat bank-b maker 1 > merchant.json
+          python module_sdk.py verify merchant.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bank-module-sdk
+          path: sdk/build/distributions/bank-module-sdk-*.tar.gz
+
+  sdk:
+    name: Integration SDK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: "25"
+          distribution: temurin
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: gradle/actions/setup-gradle@v4
+      - run: python -m pip install -r sdk/contract-test-kit/requirements.txt
+      - run: python sdk/package.py
+      - name: Compare the published contracts to the running services' input types
+        run: python -m pytest sdk/contract-test-kit/test_contracts.py --junitxml=contracts.xml
+      - name: Test the extracted distribution without repository imports
+        run: |
+          mkdir -p "$RUNNER_TEMP/kit"
+          tar -xzf sdk/build/distributions/bank-integration-sdk-*.tar.gz -C "$RUNNER_TEMP/kit"
+          cd "$RUNNER_TEMP"/kit/bank-integration-sdk-*
+          for bank in a b c; do
+            caps=card
+            if [ "$bank" = a ]; then caps=card,payout; fi
+            python -m pytest sdk/contract-test-kit --profile "docs/deployments/bank-$bank/profile.json" \
+              --capabilities "$caps" --junitxml="$GITHUB_WORKSPACE/kit-$bank.xml"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bank-integration-sdk
+          path: |
+            sdk/build/distributions/bank-integration-sdk-*.tar.gz
+            contracts.xml
+            kit-*.xml
+
+  profiles:
+    name: Bank profile validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r deployment/requirements.txt
+      - run: python -m unittest discover -s deployment -v
+
   build:
     name: Build & Test (${{ matrix.service }})
     runs-on: ubuntu-latest

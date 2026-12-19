@@ -36,6 +36,7 @@ spring:
 core:
   topics:
     member-lifecycle: loyalty.member.lifecycle.v1     # consumed (from loyalty-integration-bridge)
+    fraud-alert: loyalty.fraud.alert.v1
     payment-reversed: loyalty.payment.reversed.v1     # consumed (from loyalty-integration-bridge)
     ledger-events: loyalty.ledger.v1                  # produced (PointsEarned/Redeemed/Expired ...)
     member-events: loyalty.member.v1                  # produced (MemberClosed/TierChanged ...)

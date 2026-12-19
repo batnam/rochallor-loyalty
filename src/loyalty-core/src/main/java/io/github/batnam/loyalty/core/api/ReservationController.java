@@ -8,6 +8,7 @@ import io.github.batnam.loyalty.core.domain.reservation.Reservation;
 import io.github.batnam.loyalty.core.reservation.ReservationManager;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -38,16 +39,33 @@ public class ReservationController {
         return ResponseEntity.status(HttpStatus.CREATED).body(ReservationResponse.from(r));
     }
 
+    @GetMapping("/cashback/{orderId}")
+    public ReservationResponse cashbackHold(@PathVariable String orderId) {
+        return ReservationResponse.from(reservations.cashbackHold(orderId));
+    }
+
+    @PostMapping("/cashback")
+    public ResponseEntity<ReservationResponse> cashback(
+            @RequestHeader("X-Cashback-Order") String orderId,
+            @RequestHeader("X-Customer-Id") long customerId,
+            @RequestBody ReservationRequest req) {
+        Reservation r = reservations.reserveCashback(req.memberId(), customerId, req.programId(),
+                req.points(), req.rewardId(), req.ttlSeconds(), orderId);
+        return ResponseEntity.status(HttpStatus.CREATED).body(ReservationResponse.from(r));
+    }
+
     @PostMapping("/{reservationId}/commit")
-    public ReservationResponse commit(@PathVariable long reservationId, @RequestBody CommitRequest req) {
-        var committed = reservations.commit(reservationId, req.externalRef());
+    public ReservationResponse commit(@PathVariable long reservationId, @RequestBody CommitRequest req,
+                                      @RequestHeader(value = "X-Cashback-Order", required = false) String orderId) {
+        var committed = reservations.commit(reservationId, req.externalRef(), req.qualifyingDelta(), orderId);
         return ReservationResponse.from(committed.reservation(), committed.ledgerEntryId());
     }
 
     @PostMapping("/{reservationId}/release")
     public ReservationResponse release(@PathVariable long reservationId,
-                                       @RequestBody(required = false) ReleaseRequest req) {
+                                       @RequestBody(required = false) ReleaseRequest req,
+                                       @RequestHeader(value = "X-Cashback-Order", required = false) String orderId) {
         String reason = req != null ? req.reason() : null;
-        return ReservationResponse.from(reservations.release(reservationId, reason));
+        return ReservationResponse.from(reservations.release(reservationId, reason, orderId));
     }
 }

@@ -1,6 +1,7 @@
 package io.github.batnam.loyalty.core.domain.tier;
 
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Optional;
 
@@ -27,13 +28,17 @@ public final class QualifyingWindows {
     /**
      * Inclusive lower bound of the window at {@code now}: {@code LIFETIME} → empty;
      * {@code ROLLING_12_MONTHS} → now minus 12 months; {@code CALENDAR_YEAR} → start of the current
-     * UTC calendar year. All arithmetic in UTC.
+     * business calendar year. UTC is the legacy default.
      */
     public static Optional<Instant> windowStart(String qualifyingMetric, Instant now) {
+        return windowStart(qualifyingMetric, now, ZoneOffset.UTC);
+    }
+
+    public static Optional<Instant> windowStart(String qualifyingMetric, Instant now, ZoneId zone) {
         return switch (qualifyingMetric) {
-            case ROLLING_12_MONTHS -> Optional.of(now.atZone(ZoneOffset.UTC).minusMonths(12).toInstant());
-            case CALENDAR_YEAR -> Optional.of(now.atZone(ZoneOffset.UTC).toLocalDate()
-                    .withDayOfYear(1).atStartOfDay(ZoneOffset.UTC).toInstant());
+            case ROLLING_12_MONTHS -> Optional.of(now.atZone(zone).minusMonths(12).toInstant());
+            case CALENDAR_YEAR -> Optional.of(now.atZone(zone).toLocalDate()
+                    .withDayOfYear(1).atStartOfDay(zone).toInstant());
             default -> Optional.empty();   // LIFETIME (and any unknown metric) → cumulative balance
         };
     }

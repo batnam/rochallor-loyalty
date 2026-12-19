@@ -2,7 +2,7 @@
 
 > **What this is.** The **normative, bank-agnostic** set of obligations that **any Host Bank's bank-side adapter MUST satisfy** to integrate with the Rochallor Loyalty Platform. It is part of the **Loyalty Integration Contract** and is **owned by Loyalty**. Hand this page to a Host Bank's integration team together with the two machine-readable specs below.
 >
-> **What this is NOT.** It is **not** a bank-specific mapping. How a bank's *native* events (e.g. HBP's `ph.transaction.transaction-event`, with its 27 `transactionType` values and step/status lifecycle) map onto this contract is the **bank's own concern**, authored and owned by the bank-side adapter — which lives **outside this repository**. Loyalty neither ships nor reviews that adapter.
+> Each bank owns the mapping from its native events. The repository supplies a Java reference adapter, transport examples and a contract kit. These use synthetic data.
 
 ---
 
@@ -20,21 +20,21 @@ The platform's `loyalty-integration-bridge` validates every inbound event agains
 | Loyalty owns (this contract) | The Host Bank owns (its adapter, out of repo) |
 |---|---|
 | The `loyalty.ingress.*` channel set, JSON Schemas, and canonical vocabularies (`paymentType`, `lifecycleType`, …). | Mapping the bank's **native** event vocabulary → this contract. |
-| The obligations on this page. | Resolving `accountNumber → customerId` (CIF) via the bank's own lookup. |
+| The common contract and test fixtures. | Resolve the account to an authorized customer reference in the bank adapter. |
 | `paymentType → earn_source` routing (bank-uniform, internal to the Bridge). | De-duplicating native multi-step events down to one settled event. |
 
 ## Producer obligations (normative — every adapter MUST)
 
 1. **One event per completed business activity.** If the native system emits a per-step lifecycle, the adapter emits **exactly once**, at the **settled/completed** outcome (e.g. `step=COMPLETED, status=SUCCESS`). Authorisations, intermediate steps, and pending states are **not** earnable (no pre-settle).
-2. **`customerId` is required on every event.** It is the bank's CIF / customer identifier. The platform resolves Member(s) and Program(s) downstream; it has no other way to attribute the earn. An event without `customerId` is a contract violation.
+2. **Customer identity.** V1 uses numeric CIF. V2 supplies the exact external text and its registered source, including leading zeroes. Core resolves this pair to its own key. A program-specific member ID is separate.
 3. **Deterministic, stable `eventId`.** The same business activity MUST always yield the **same** `eventId` (e.g. derived from the native transaction id). This is the platform's idempotency key — it makes step de-duplication and adapter retries safe (downstream dedups on it).
-4. **Customer-scoped only.** Never send `memberId` or `programId` — the adapter does not know them. Partition/key by `customerId` (the voucher webhook is keyed by `jobHandle`).
+4. **Customer scope.** Partition v1 by `customerId` and v2 by the external customer key within the configured source. Do not send `memberId` or `programId`. Use the original transaction time with an offset. An event preceding enrollment earns nothing in that program, even on delayed delivery or replay.
 5. **Canonical vocabulary only.** Discriminators such as `paymentType` MUST be a value from the contract's closed enum. A value outside the enum is a contract violation (→ DLQ); map anything you can't classify to **`OTHER`**.
 6. **Propagate `traceparent`.** Set the W3C `traceparent` header from the originating banking transaction so one distributed trace spans bank → Bridge → earning → core. If none exists natively, synthesise one per activity.
-7. **Reversal lineage.** On `loyalty.ingress.reversal.v1`, `originalEventId` MUST equal the `eventId` of the original earn event being reversed — that is how `loyalty-core` finds and compensates the right ledger entries by `source_ref`.
-8. **No PII.** Send `customerId` only — never PAN, card last-4, name, phone, or national ID. Drop such fields before producing.
-9. **Currency from the customer's debited perspective.** Send the debited `currency` (`USD` or `VND`); the platform performs **no FX normalisation**.
-10. **JSON, conforming to the schema.** `application/json`; conform to the channel's JSON Schema. Tolerant reader applies — extra fields are ignored, but all `required` fields must be present and well-typed.
+7. **Reversal lineage.** Preserve the original event ID, identity and currency. Use a different stable reversal ID for each partial refund. Core applies the cumulative refunded fraction to each actual grant. A refund can wait for outstanding program receipts.
+8. **Data minimization.** Include only the required identity. Exclude PAN, card digits, raw account numbers, names, phone numbers and national IDs.
+9. **Money.** Use exact major units in v1 and integer `amountMinor` in v2 monetary events. The supported scales are VND 0, USD 2 and THB 2. Respect the deployment currency list. Loyalty performs no FX conversion.
+10. **Validation.** Produce JSON matching the selected schema. The v2 envelope contains `schemaVersion`, `source`, `externalId`, `channel` and `event`. Validate before sending and check the channel DLQ for rejected input.
 
 ## Webhook-specific obligations (voucher partner)
 
@@ -45,6 +45,7 @@ The platform's `loyalty-integration-bridge` validates every inbound event agains
 
 | Produce to | When | Canonical result |
 |---|---|---|
+| `loyalty.ingress.v2` | One of the five channel discriminators and an external customer reference | Same canonical domain events after normalization |
 | `loyalty.ingress.card_spend.v1` | A settled card purchase | Earn, `source=CARD_SPEND` |
 | `loyalty.ingress.payment.v1` | A completed non-card payment (bill / transfer / P2P / QR / top-up) | Earn, `source` from `paymentType` |
 | `loyalty.ingress.reversal.v1` | A reversal/refund of a prior earn | Core-driven clawback |
@@ -54,4 +55,4 @@ The platform's `loyalty-integration-bridge` validates every inbound event agains
 
 ## Versioning
 
-Channels are versioned (`.v1`). Within a version, evolution is **additive** and consumers are tolerant readers; a **breaking** change ships as a new `.v<n>` channel and you migrate deliberately. The platform announces new versions; old ones keep working until sunset.
+V1 and v2 coexist. Keep event IDs stable during migration. Never use a new ID to retry a disputed grant or failed bank request. Run the [bank profiles](../deployments/README.md) and check the [payout contract](../openapi/bank-adapter.yaml) before promotion.

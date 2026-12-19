@@ -3,6 +3,7 @@ package io.github.batnam.loyalty.earning.caps;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
+import java.time.ZoneId;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -34,5 +35,23 @@ class CapWindowTest {
     void lifeKeyIsConstant() {
         assertThat(CapWindow.LIFE.keyFor(T)).isEqualTo("LIFE");
         assertThat(CapWindow.LIFE.keyFor(NEXT_DAY)).isEqualTo(CapWindow.LIFE.keyFor(T));
+    }
+
+    @Test
+    void bankMidnightSplitsLeapDayAndMonth() {
+        ZoneId zone = ZoneId.of("Asia/Ho_Chi_Minh");
+        Instant boundary = Instant.parse("2024-02-29T17:00:00Z");
+        assertThat(CapWindow.DAY.keyFor(boundary.minusNanos(1), zone)).isEqualTo("DAY:2024-02-29");
+        assertThat(CapWindow.DAY.keyFor(boundary, zone)).isEqualTo("DAY:2024-03-01");
+        assertThat(CapWindow.MONTH.keyFor(boundary.minusNanos(1), zone)).isEqualTo("MONTH:2024-02");
+        assertThat(CapWindow.MONTH.keyFor(boundary, zone)).isEqualTo("MONTH:2024-03");
+        assertThat(CapWindow.DAY.expiresAt(boundary, zone)).isEqualTo(Instant.parse("2024-03-02T17:00:00Z"));
+    }
+
+    @Test
+    void daylightSavingDaysUseLocalCalendarBoundaries() {
+        var zone = ZoneId.of("America/New_York");
+        var before = Instant.parse("2026-03-08T05:00:00Z");
+        assertThat(CapWindow.DAY.expiresAt(before, zone)).isEqualTo(Instant.parse("2026-03-10T04:00:00Z"));
     }
 }

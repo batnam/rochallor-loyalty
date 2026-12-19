@@ -2,11 +2,13 @@ package io.github.batnam.loyalty.earning.caps;
 
 import io.github.batnam.loyalty.earning.dsl.RuleDsl;
 import io.github.batnam.loyalty.earning.rule.SourceCapConfig;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -28,7 +30,11 @@ public class CapService {
 
     private final CapRepository caps;
 
-    public CapService(CapRepository caps) {
+    private final ZoneId zone;
+
+    public CapService(CapRepository caps,
+            @Value("${bank.zone:UTC}") String zone) {
+        this.zone = ZoneId.of(zone);
         this.caps = caps;
     }
 
@@ -44,8 +50,7 @@ public class CapService {
         }
         List<String> decremented = new ArrayList<>();
         for (Window w : applicableWindows(ruleCaps)) {
-            String key = w.window.keyFor(at);
-            caps.ensureCounter(programId, ruleId, memberId, key, w.limit, w.window.expiresAt(at));
+            String key = ensure(programId, ruleId, memberId, w, at);
             int rows = caps.tryDecrement(programId, ruleId, memberId, key, points);
             if (rows == 0) {
                 decremented.forEach(k -> caps.credit(programId, ruleId, memberId, k, points));
@@ -84,8 +89,7 @@ public class CapService {
         long grant = points;
         List<Consumed> consumed = new ArrayList<>();
         for (Window w : windows) {
-            String key = w.window.keyFor(at);
-            caps.ensureCounter(programId, ruleId, memberId, key, w.limit, w.window.expiresAt(at));
+            String key = ensure(programId, ruleId, memberId, w, at);
             long got = caps.tryConsumePartial(programId, ruleId, memberId, key, points);
             consumed.add(new Consumed(key, got));
             grant = Math.min(grant, got);
@@ -97,6 +101,35 @@ public class CapService {
             }
         }
         return grant;
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void restoreSource(long program, long member, SourceCapConfig cap, long points, Instant at) {
+        for (var window : sourceWindows(cap)) {
+            String key = ensure(program, cap.counterRuleId(), member, window, at);
+            caps.credit(program, cap.counterRuleId(), member, key, points);
+        }
+    }
+
+    /** Shadow reads the live or archived balance without creating or debiting a counter. */
+    public long available(long program, long member, SourceCapConfig cap, Instant at) {
+        return sourceWindows(cap).stream().mapToLong(w -> caps.remaining(program, cap.counterRuleId(),
+                member, w.window.keyFor(at, zone), w.limit)).min().orElse(Long.MAX_VALUE);
+    }
+
+    private String ensure(long program, long rule, long member, Window w, Instant at) {
+        String key = w.window.keyFor(at, zone);
+        Instant expiry = w.window.expiresAt(at, zone);
+        if (expiry != null && expiry.isBefore(Instant.now())) {
+            var day = at.atZone(zone).toLocalDate();
+            var start = w.window == CapWindow.DAY ? day : day.withDayOfMonth(1);
+            var end = w.window == CapWindow.DAY ? start.plusDays(1) : start.plusMonths(1);
+            if (caps.missingHistory(program, rule, member, key,
+                    start.atStartOfDay(zone).toInstant(), end.atStartOfDay(zone).toInstant()))
+                throw new IllegalStateException("CAP_HISTORY_UNKNOWN: reconcile the closed period before replay");
+        }
+        caps.ensureCounter(program, rule, member, key, w.limit, expiry);
+        return key;
     }
 
     private List<Window> sourceWindows(SourceCapConfig cap) {
@@ -122,7 +155,7 @@ public class CapService {
             return;
         }
         for (Window w : applicableWindows(ruleCaps)) {
-            caps.credit(programId, ruleId, memberId, w.window.keyFor(at), points);
+            caps.credit(programId, ruleId, memberId, w.window.keyFor(at, zone), points);
         }
     }
 

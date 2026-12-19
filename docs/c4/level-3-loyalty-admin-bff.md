@@ -4,17 +4,21 @@
 |---|---|
 | Version | 0.1 — Initial Draft |
 | Status | DRAFT |
-| Last updated | 2026-05-31 |
+| Last updated | 2026-12-19 |
 | Author | Nam Vu |
-| Companion doc | [`docs/Digital-Loyalty-Arch.md`](../enterprise-architect.md) §10.3 |
+| Companion doc | [`docs/enterprise-architect.md`](../enterprise-architect.md) §10.3 |
 | Preceding view | [`level-2-containers.md`](level-2-containers.md) |
 | Sibling views | [`level-3-loyalty-mobile-bff.md`](level-3-loyalty-mobile-bff.md), [`level-3-loyalty-integration-bridge.md`](level-3-loyalty-integration-bridge.md) |
-| Service guide | [`src/loyalty-admin-bff/DETAILED-DESIGN.md`](../../src/loyalty-admin-bff/DETAILED-DESIGN.md) |
-| Glossary | [`CONTEXT.md`](../../CONTEXT.md) |
+| Service guide | [`src/loyalty-admin-bff/DETAILED-DESIGN.md`](https://github.com/batnam/rochallor-loyalty/blob/main/src/loyalty-admin-bff/DETAILED-DESIGN.md) |
+| Glossary | [`CONTEXT.md`](../domain-context.md) |
 
 ---
 
 ## 1. Purpose & Scope
+
+> **[Policy controls](../dsl/business-policies.md).** Policy Studio uses the same program-scoped APIs from a standalone page or a BEP frame. Core verifies approval evidence. Earning checks the submitted revision and impact limits before release.
+
+> **Implemented lab behavior.** With bank IAM configured, verify an employee bearer, derive roles and program grants and refuse `userId` or `roles` overrides. Resolve the target program before mutation. Unscoped reads can be denied, and approval queues are filtered. The unprotected fixture accepts injected identity for local testing. Bank IAM and the workflow proof service in the lab are simulators. See the [deployment profiles](../deployments/README.md) and [API catalogue](../supporting-artifacts/api-catalogue.md).
 
 This document is the **C4 Level 3 — Component** view for the `loyalty-admin-bff` service. Its single job is to answer:
 
@@ -34,8 +38,8 @@ It zooms inside the single `loyalty-admin-bff` rectangle drawn at [L2 §3.1](lev
 **Out of scope (deliberately):**
 
 - The internals of the five upstream services — those are their own L3 views.
-- The bank's **BEP Approval Workflow** (Job Roles, 4-eyes, caps, routing) — Loyalty stores only a `bepApprovalRef`.
-- Employee-token verification and TLS termination — AWS API Gateway + its Authentication Service (L2).
+- The bank’s employee role administration, limits and approval routing.
+- Bank issuance of employee credentials and gateway TLS termination.
 
 ---
 
@@ -47,7 +51,7 @@ It zooms inside the single `loyalty-admin-bff` rectangle drawn at [L2 §3.1](lev
 |---|---|---|
 | **§3.1 Static Topology** | All components + six upstream clients + external neighbours | *What lives inside `loyalty-admin-bff` and how is the fan-out wired?* |
 | **§3.2 Role-Gated Request** | Gateway → identity + role gate → controller → upstream (with `X-Actor`) | *How is a BEP action authorised and attributed?* |
-| **§3.3 Approval Lifecycle** | Raise → BEP decides → confirm applies in core / owning service | *How does Loyalty defer maker-checker to BEP and still apply changes?* |
+| **§3.3 Approval Lifecycle** | Request, decision, application and review | *How does Core recover after a lost activation response?* |
 
 **Common legend** is identical to [`level-3-loyalty-redemption.md` §2](level-3-loyalty-redemption.md#2-reading-the-diagrams). Conventions specific to this service:
 
@@ -106,12 +110,12 @@ rectangle "loyalty-core"         <<ext>> as core
 rectangle "loyalty-earning"      <<ext>> as earn
 rectangle "loyalty-redemption"   <<ext>> as redm
 rectangle "loyalty-campaign"     <<ext>> as camp
-rectangle "loyalty-integration-bridge" <<ext>> as bridge
+
 
 rectangle "**loyalty-admin-bff**" <<svc>> {
 
   package "Edge / Identity" {
-    rectangle "Employee Identity Resolver\n(reads userId + roles params)" <<component>> as res
+    rectangle "Employee Identity Resolver\n(bank context or local fixture)" <<component>> as res
     rectangle "Role Gate\n(requireAnyRole)" <<component>> as gate
     rectangle "Problem Advice\n(RFC-7807)"  <<component>> as prob
   }
@@ -138,8 +142,8 @@ rectangle "**loyalty-admin-bff**" <<svc>> {
 
 ' Inbound
 bep --> gw  : HTTPS + employee token
-gw  --> res : /api/loyalty/admin/*?userId&roles\n(token verified, identity injected as query params, prefix stripped)
-res --> gate : EmployeeIdentity(userId, roles)
+gw  --> res : REST + employee bearer
+res --> gate : Employee, roles and programs
 
 ' Gate feeds controllers
 gate --> mctl
@@ -163,7 +167,7 @@ acl --> core   : approval-requests (store + confirm)
 ecl --> earn   : earn-sources / rules
 wcl --> redm   : reward-types / rewards
 ccl --> camp   : campaigns / drawings / winners
-fcl --> bridge : fraud alerts
+fcl --> core : fraud alerts by program
 
 ' Approval apply-on-confirm
 wf  --> actl   : confirm (mTLS + BEP assertion)
@@ -188,7 +192,7 @@ end note
 
 ### 3.2 Role-Gated Request
 
-The shape shared by every operation: the gateway **Authentication Service** verifies the employee token and injects `userId` + `roles` as query parameters; the resolver reads those two params into an `EmployeeIdentity` (no token, no decode), the controller calls `requireAnyRole(...)` (a `403` if none held; `loyalty-admin` is a wildcard), and on a write the employee `userId` is forwarded as `X-Actor` so the owning service's hash-chained audit records who acted.
+Resolve the actor from IAM in a protected deployment. Check the role and resource program before contacting the owning service. An unverified actor cannot select privileges through query parameters.
 
 <p align="center">
   <img src="../images/level-3-loyalty-admin-bff-rolegate.svg" alt="">
@@ -196,64 +200,55 @@ The shape shared by every operation: the gateway **Authentication Service** veri
 
 ```plantuml
 @startuml level-3-loyalty-admin-bff-rolegate
-title C4 Level 3 — loyalty-admin-bff — Role-gated request (rule authoring example)
-
+hide footbox
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 13
+skinparam titleFontSize 19
+skinparam titleFontColor #102F47
 skinparam sequence {
-  ArrowColor       #073661
-  LifeLineBorderColor #073661
-  ParticipantBorderColor #073661
-  ParticipantBackgroundColor #e8f0fe
-  ParticipantFontColor #073661
+  ArrowColor #156A78
+  LifeLineBorderColor #92A8B0
+  ParticipantBackgroundColor #EDF7F6
+  ParticipantBorderColor #337B7B
+  ParticipantFontColor #15394C
+  ParticipantFontStyle bold
+  GroupHeaderFontColor #173450
+  GroupBackgroundColor #F3F6FA
 }
-
-participant "Bank Employee Portal" as bep
-participant "AWS API Gateway\n+ Authentication Service (Lambda)" as gw
-participant "Employee Identity Resolver" as res
-participant "Earning Rule Controller" as ctl
-participant "Earning Client"       as cli
-participant "loyalty-earning"      as earn
-
-bep -> gw : POST /api/loyalty/admin/programs/{id}/rules\n(employee token at the edge)
-gw  -> gw : Authentication Service verifies token; strip prefix
-gw  -> res : POST /programs/{id}/rules?userId&roles\n(identity injected as query params)
-activate res
-res -> res : read userId + roles request params\n (no token, no decode)
-alt missing / blank userId param
-  res --> bep : 401 Problem {code=UNAUTHORIZED}
+title Employee authorization in the protected profile
+actor Employee
+participant "Admin BFF" as Admin
+participant "Bank IAM" as IAM
+participant "Resource owner" as Owner
+Employee -> Admin : Bearer credential and resource ID
+Admin -> IAM : Verify employee context
+IAM --> Admin : Actor, roles, allowed programs
+Admin -> Admin : Reject userId and roles overrides
+opt Resource route without a program path
+  Admin -> Owner : Resolve program from target
 end
-res -> ctl : EmployeeIdentity(userId, roles)
-deactivate res
-activate ctl
-ctl -> ctl : requireAnyRole(campaign-manager)
-alt none held (and not loyalty-admin)
-  ctl --> bep : 403 Problem {code=FORBIDDEN}
+alt Role and program allowed
+  Admin -> Owner : Forward authorized operation and actor
+  Owner --> Admin : Scoped response
+  Admin --> Employee : Result
+else Invalid identity or scope
+  Admin --> Employee : 401 or 403
 end
-ctl -> cli : createRule(actor=userId, programId, req)
-cli -> earn : POST /programs/{id}/rules  (X-Actor=userId)
-earn -> earn : validate DSL; INSERT rule (DRAFT);\n hash-chained audit (X-Actor)
-earn --> cli : 201 EarningRule {status=DRAFT}
-cli --> ctl : EarningRule
-ctl --> bep : 201 Created {status=DRAFT}
-deactivate ctl
-
-note over ctl, earn
-  Reads gate on readonly+; writes gate on the functional role.
-  X-Actor carries the operator id for the owning service's audit.
-end note
-
 @enduml
 ```
 
 **Why this design:**
 
-- **Gate at the edge, scope upstream** — the BFF enforces the *role* (cheap, read straight from the injected `roles` param); per-Program *scope* (PROGRAM_ADMIN) is enforced by the owning service that holds the data.
-- **`loyalty-admin` is a wildcard** — break-glass / platform-admin access without enumerating every functional role.
-- **`X-Actor`, not a token, crosses the wire** — the owning service audits the employee `userId`; no token is ever forwarded or parsed downstream.
-- **Query params, not body or headers** — the actor must gate `requireAnyRole(...)` on every endpoint including GET reads (no body), and a `HandlerMethodArgumentResolver` cannot read the JSON body without breaking `@RequestBody`; query params apply uniformly across GET and POST/PATCH.
+- **Role and program checks.** Resolve a target’s program on routes addressed by resource ID. Reject unauthorized programs before a write.
+- **Role grants.** A role which permits an action still needs access to the target program.
+- **Audit.** Forward the verified actor identity to the owning service.
+- **Compatibility.** Query identity is restricted to the fixture without IAM.
 
 ### 3.3 Approval Lifecycle
 
-Loyalty does **not** implement maker-checker. Economic changes are **raised** as `PENDING`, the bank's **BEP Approval Workflow** decides out of band, and `confirm` **applies** the change. Because the BFF is stateless, the approval-request store and the apply-on-confirm orchestration live in `loyalty-core`; the BFF forwards. A direct economic write that bypasses the flow (e.g. activating a reward without an approval ref) is rejected by the owning service and translated at the edge.
+A request to activate a draft rule or reward returns HTTP 202 and a pending request. A separate checker confirms or rejects the request. Core records the decision evidence and coordinates activation with the owning service. A manual adjustment posts locally in Core.
 
 <p align="center">
   <img src="../images/level-3-loyalty-admin-bff-approval.svg" alt="">
@@ -261,73 +256,57 @@ Loyalty does **not** implement maker-checker. Economic changes are **raised** as
 
 ```plantuml
 @startuml level-3-loyalty-admin-bff-approval
-title C4 Level 3 — loyalty-admin-bff — Approval lifecycle & upstream activation gate
-
+hide footbox
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 13
+skinparam titleFontSize 19
+skinparam titleFontColor #102F47
 skinparam sequence {
-  ArrowColor       #073661
-  LifeLineBorderColor #073661
-  ParticipantBorderColor #073661
-  ParticipantBackgroundColor #e8f0fe
-  ParticipantFontColor #073661
+  ArrowColor #156A78
+  LifeLineBorderColor #92A8B0
+  ParticipantBackgroundColor #EDF7F6
+  ParticipantBorderColor #337B7B
+  ParticipantFontColor #15394C
+  ParticipantFontStyle bold
+  GroupHeaderFontColor #173450
+  GroupBackgroundColor #F3F6FA
 }
-
-participant "BEP (maker)"        as maker
-participant "Approval Controller" as actl
-participant "Approval Client"     as acl
-participant "loyalty-core\n(approval store)" as core
-participant "owning service\n(redemption / earning)" as owner
-participant "BEP Approval Workflow" as wf
-
-== Raise (PENDING) ==
-maker -> actl : POST /approval-requests?userId&roles {type, payload}\n(identity injected as query params by the gateway Auth Service)
-activate actl
-actl -> actl : requireAnyRole(cs-maker, campaign-manager)
-actl -> acl : create(actor=userId, req)
-acl -> core : POST /approval-requests (X-Actor=userId)
-core --> acl : 201 {requestId, status=PENDING}
-acl --> actl : ApprovalRequest
-actl --> maker : 201 Created {status=PENDING}
-deactivate actl
-
-== BEP decides (out of band) ==
-wf -> wf : route by Job Role; enforce 4-eyes + caps; approve
-
-== Confirm (apply / reject) ==
-wf -> actl : POST /approval-requests/{id}/confirm\n{decision=APPROVED, bepApprovalRef}\n(mTLS + BEP assertion)
-activate actl
-actl -> acl : confirm(requestId, req)
-acl -> core : POST /approval-requests/{id}/confirm
-activate core
-alt decision = APPROVED
-  alt type = ADJUSTMENT
-    core -> core : write Adjusted ledger entry (atomic)
-  else RULE_ACTIVATION / REWARD_CHANGE / TIER_CHANGE / TCS_VERSION
-    core -> owner : apply via hardened confirm seam (bepApprovalRef)
-    owner --> core : applied
+title Independent approval and recovery
+actor Maker
+participant Admin
+participant Core
+participant "Bank IAM" as IAM
+actor Checker
+participant "Draft owner" as Owner
+Maker -> Admin : Request draft activation
+Admin -> Core : Authenticated actor and target
+Core -> Owner : Read draft, program and revision
+Core -> Core : Store PENDING request
+Core --> Admin : Request ID
+Admin --> Maker : 202 pending
+Checker -> Admin : Decision and bank proof
+Admin -> Core : Verify program and checker role
+Core -> Core : Reject self-approval or changed revision
+Core -> IAM : Validate bound proof when configured
+alt Approved activation
+  Core -> Core : Commit APPLYING with proof fingerprint
+  Core -> Owner : Check activation receipt
+  opt No receipt and revision still current
+    Core -> Owner : Activate with request ID and expected version
   end
-  core --> acl : 200 {status=APPLIED, appliedRef}
-else REJECTED / not PENDING
-  core --> acl : 200 {status=REJECTED} | 409 {code}
+  Core -> Core : Record APPLIED or REVIEW after conflict
+else Rejected
+  Core -> Core : Record REJECTED and audit
 end
-deactivate core
-acl --> actl : ApprovalRequest
-actl --> wf : 200 OK
-deactivate actl
-
-== Direct economic write WITHOUT approval ==
-maker -> actl : PATCH /rewards/{id} {status=ACTIVE}
-note right of owner
-  owning service rejects:
-  409 {code=MISSING_APPROVAL}
-  -> translated at the edge
-end note
-
+Core --> Admin : State and public reference
 @enduml
 ```
 
 **Why this design:**
 
-- **BEP owns maker-checker; Loyalty stores a reference** — the bank's workflow already implements Job Roles, 4-eyes, and caps. Re-implementing them in Loyalty would duplicate (and risk diverging from) bank policy.
+- **Separation of duties.** Core rejects the maker as checker and validates bound bank evidence in protected mode.
 - **Apply-on-confirm lives in core, not the BFF** — keeps the BFF stateless and puts the atomic ledger write next to the ledger.
 - **The activation gate is enforced upstream** — the owning service rejects an un-approved economic change, so the gate can't be bypassed by calling the BFF directly.
 
@@ -337,7 +316,7 @@ end note
 
 | # | Component | Concern | Writes | Reads | Triggered by |
 |---|---|---|---|---|---|
-| 1 | **Employee Identity Resolver** | Identity | — | — | Every request; reads gateway-injected `userId` + `roles` query params |
+| 1 | **Employee Identity Resolver** | Identity | — | — | IAM context, or local identity parameters in the compatibility fixture |
 | 2 | **Role Gate** | AuthZ | — | — | Each controller method (`requireAnyRole`) |
 | 3 | **Member Controller** | API (Members) | — | — | HTTPS via API Gateway |
 | 4 | **Approval Controller** | API (Approvals) | — | — | HTTPS via API Gateway; confirm via BEP Approval Workflow |
@@ -350,7 +329,7 @@ end note
 | 11 | **Earning Client** | ACL (→ `loyalty-earning`) | — | — | Earning Rule Controller |
 | 12 | **Reward Client** | ACL (→ `loyalty-redemption`) | — | — | Reward Controller |
 | 13 | **Campaign Client** | ACL (→ `loyalty-campaign`) | — | — | Campaign Controller |
-| 14 | **Fraud Client** | ACL (→ `loyalty-integration-bridge`) | — | — | Fraud Controller |
+| 14 | **Fraud Client** | ACL (→ `loyalty-core`) | — | — | Fraud Controller |
 | 15 | **Upstream Error Handler** | Cross-cutting | — | — | Any `RestClient` 4xx/5xx |
 | 16 | **Problem Advice** | Cross-cutting | — | — | Any `BffException` |
 
@@ -364,7 +343,7 @@ All components are **stateless**; none owns a table or a topic.
 
 - **The approval-request store lives in `loyalty-core`** — the BFF forwards raise/list/confirm. This keeps the BFF stateless and puts the apply-on-confirm ledger write next to the ledger.
 - **Audit trails live in the owning services** — each backend hash-chains its own BEP-originated writes, attributed by the forwarded `X-Actor`.
-- **Fraud alerts live in `loyalty-integration-bridge`** — the BFF reads them; it does not consume `loyalty.fraud.alert.v1` itself.
+- **Fraud alerts.** Bridge detects a spike and publishes the event. Core stores its per-member projection and serves scoped reads.
 
 ---
 
@@ -372,29 +351,29 @@ All components are **stateless**; none owns a table or a topic.
 
 | Direction | Counterparty | Mechanism | Triggers which component |
 |---|---|---|---|
-| Sync inbound | Bank Employee Portal (via AWS API Gateway + Authentication Service) | REST/JSON; token verified at the gateway, identity injected as `userId` + `roles` query params | Employee Identity Resolver → Role Gate → Controllers |
-| Sync inbound | BEP Approval Workflow | REST/JSON, mTLS + BEP assertion | Approval Controller (`confirm`) |
+| Sync inbound | Employee portal | REST/JSON and employee bearer in bank mode | Identity resolver and program checks |
+| Sync inbound | Authorized checker | Decision and bank approval proof | Approval Controller (`confirm`) |
 | Sync outbound | `loyalty-core` | REST/JSON via mTLS | Member Client, Approval Client |
 | Sync outbound | `loyalty-earning` | REST/JSON via mTLS | Earning Client |
 | Sync outbound | `loyalty-redemption` | REST/JSON via mTLS | Reward Client |
 | Sync outbound | `loyalty-campaign` | REST/JSON via mTLS | Campaign Client |
-| Sync outbound | `loyalty-integration-bridge` | REST/JSON via mTLS | Fraud Client |
+| Sync outbound | `loyalty-core` | REST/JSON | Fraud Client |
 
 ---
 
 ## 7. Invariants & Cross-References
 
-- **Aggregation only — no datastore, no Kafka.** State lives in the upstreams (approvals in core, audit in owning services, fraud in the bridge).
-- **Role-gated at the edge, scope enforced upstream.** `requireAnyRole(...)` reads the gateway-injected `roles` param; per-Program PROGRAM_ADMIN scope is the owning service's concern. `loyalty-admin` is a wildcard. The BFF does no token handling.
-- **No maker-checker in Loyalty.** Raise → BEP decides → confirm applies; Loyalty stores only `bepApprovalRef`. The activation gate is enforced upstream, so it cannot be bypassed.
+- **Aggregation.** Core persists approvals and fraud alerts. The owning services retain their audit events.
+- **Access.** Derive roles and program grants from verified identity. Fraud operations require an explicit program.
+- **Approval.** Reuse the same checker and evidence to recover an interrupted activation. Only a public `approval-<id>` reference is exposed.
 - **`X-Actor` carries operator identity for audit** — every write is attributable in the owning service's hash-chained log.
 - **Upstream errors are translated, not leaked** — same status + RFC-7807 `code` (e.g. `MISSING_APPROVAL`, `DSL_INVALID`, `CAP_EXCEEDED`).
 
-**Deferred / wired-through:** employee-token verification (the gateway Authentication Service — the BFF trusts the injected `userId` + `roles`); the mTLS + BEP approval assertion on the hardened `confirm` seam (the `bepApprovalRef` is forwarded, not cryptographically verified here); mTLS wiring (cluster infra).
+**Bank rollout.** Connect production IAM and approval verification, isolate internal services and configure authenticated transport.
 
-> **Upstream dependency notes.** (a) The **approval store + apply-on-confirm orchestration lives in `loyalty-core`** so the BFF stays aggregation-only. (b) **Fraud alerts are read from `loyalty-integration-bridge`**, which owns the Velocity-Anomaly consumer of `loyalty.fraud.alert.v1` (there is no separate `loyalty-fraud` container) — a deliberate refinement of the L2 async diagram's direct `MSK → admin-bff` arrow.
+> The BFF never consumes Kafka. Core handles confirmation and provides the approval queue and fraud alert read model.
 
-This is the last of the C4 Level 3 component views. See [`docs/Digital-Loyalty-Arch.md` §10.3](../enterprise-architect.md#103-c4-level-3--component-diagrams--delivered) for the index.
+This is the last of the C4 Level 3 component views. See [`docs/enterprise-architect.md` §10.3](../enterprise-architect.md#103-c4-level-3-component-diagrams-delivered) for the index.
 
 ---
 

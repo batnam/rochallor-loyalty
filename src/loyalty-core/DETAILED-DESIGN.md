@@ -9,6 +9,8 @@
 
 ---
 
+> **[Policy controls](../../docs/dsl/business-policies.md).** Core can close a pending enrollment target or accept immutable supplements to a partial receipt. Recovery floors preserve reservations and record the uncovered balance. Shortening an existing cohort needs separate approval, delivery evidence and a grace period.
+
 ## 0. How to read this document
 
 Top to bottom is the intended order: what the service *is*, *why* it exists, the *vocabulary*, its
@@ -105,9 +107,13 @@ transaction. This is the whole reason Membership and Ledger are co-deployed.
 
 ## 5. The flows (each with a sequence diagram)
 
-### 5.1 Earn — `POST /ledger/earn`
+### 5.1 Earn receipts
 
-`loyalty-earning` calls this once per matching rule fire. Idempotent on `(sourceRef, Earned)`.
+Earning submits one set of grants to `POST /ledger/earn-events` for a source and program.
+Each rule has its own ledger reference. A zero-grant evaluation still has a receipt.
+`POST /ledger/earn-events/no-targets` records an empty program set. The legacy `POST /ledger/earn`
+cannot prove the complete amount or rule set for a partial refund. A conflicting retry
+requires reconciliation before any additional posting.
 
 <p align="center">
   <img src="images/loyalty-core-flow-earn.svg" alt="Earn flow sequence diagram">
@@ -115,30 +121,54 @@ transaction. This is the whole reason Membership and Ledger are co-deployed.
 
 ```plantuml
 @startuml loyalty-core-flow-earn
-participant earning as "loyalty-earning"
-participant api as "LedgerController"
-participant svc as "LedgerService"
-participant bal as "BalanceProjection"
-participant tier as "TierProjection"
-participant coh as "CohortProjection"
-participant ob as "OutboxRelay"
-database db as "core RDS (1 txn)"
-
-earning -> api : POST /ledger/earn {memberId, sourceRef, +q, +r}
-api -> svc : appendEarn(...)
-svc -> db : find (sourceRef, Earned) — replay? return original
-svc -> db : Member FOR UPDATE
-svc -> db : INSERT point_ledger (Earned, +q, +r)
-svc -> bal : applyDelta(+r, +q)  -> UPDATE member balances
-svc -> tier : recompute()        -> UPDATE member.current_tier_code
-svc -> coh : open(cohort, expires_at = earnedAt + effectiveExpiryMonths)
-svc -> ob : enqueue(loyalty.ledger.PointsEarned)  -> INSERT outbox
-svc -> db : COMMIT
-api --> earning : 201 (or 200 on replay)
+hide footbox
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 13
+skinparam titleFontSize 19
+skinparam titleFontColor #102F47
+skinparam sequence {
+  ArrowColor #156A78
+  LifeLineBorderColor #92A8B0
+  ParticipantBackgroundColor #EDF7F6
+  ParticipantBorderColor #337B7B
+  ParticipantFontColor #15394C
+  ParticipantFontStyle bold
+  GroupHeaderFontColor #173450
+  GroupBackgroundColor #F3F6FA
+}
+title One earn receipt per source event and program
+participant Earning
+participant "Core API" as Core
+database PostgreSQL as DB
+queue Kafka
+Earning -> Core : POST /ledger/earn-events with complete grant set
+Core -> DB : Lock source, validate target and prior evidence
+alt Identical committed request
+  Core --> Earning : Return original receipt
+else Conflicting evaluation
+  Core --> Earning : 409 conflict
+else New target
+  Core -> DB : Check member, source and program
+  loop Each posted rule grant
+    Core -> DB : Append ledger, update projections, cohort and outbox
+  end
+  Core -> DB : Save receipt including zero, apply waiting refunds
+  Core -> DB : Commit
+  Core --> Earning : Entry IDs
+  Core -> Kafka : Relay outbox and wait for acknowledgment
+end
 @enduml
 ```
 
 ### 5.2 Redemption — reserve → commit / release
+
+For cashback use `POST /reservations/cashback` with the bank order ID. After a lost
+response, `GET /reservations/cashback/{orderId}` finds the original hold. A protected
+`RECONCILING` reservation reduces the available balance even beyond the nominal deadline.
+Commit or release requires the matching order. The ordinary reservation path below still
+applies to voucher expiry.
 
 `loyalty-redemption`'s Saga. The reserve gate checks the **Effective** balance; the HELD hold does
 **not** mutate `redeemable_balance` (per [`CONTEXT.md` "Reservation"](../../CONTEXT.md)). Only
@@ -320,7 +350,7 @@ store -> svc : appendAdjusted(memberId, programId, q, r, reason,\n approvalReque
 svc -> db : find (sourceRef, Adjusted) — replay? return original
 svc -> db : Member FOR UPDATE; INSERT Adjusted(q, r);\n UPDATE balance; recompute tier;\n enqueue loyalty.ledger.PointsAdjusted
 svc --> store : ledgerEntryId
-store -> db : approval_request.apply(bepApprovalRef, ledgerEntryId) -> APPLIED
+store -> db : approval_request.apply(proof fingerprint, ledgerEntryId) -> APPLIED
 store -> audit : record(ADJUSTMENT_APPLIED, before=PENDING,\n after=APPLIED + ledgerEntryId)
 deactivate store
 api --> abff : 200 OK {status=APPLIED, ledgerEntryId}
@@ -333,11 +363,24 @@ api -> store : reject(...) -> REJECTED\n (audit ADJUSTMENT_REJECTED; no Ledger e
 
 ## 6. Data reference
 
-The 8 owned tables ([L3 §5](../../docs/c4/level-3-loyalty-core.md#5-loyalty-owned-tables-in-loyalty-core-rds)),
+The initial tables ([L3 §5](../../docs/c4/level-3-loyalty-core.md#5-loyalty-owned-tables-in-loyalty-core-rds)),
 created by Flyway [`V1`](src/main/resources/db/migration/V1__baseline.sql): `member`, `point_ledger`
 (append-only trigger + `UNIQUE(source_ref, entry_type)`), `point_reservation`, `point_cohort`,
 `approval_request`, `core_audit_log` (insert-only trigger + hash chain), `outbox`, `shedlock`. Plus the
-scaffolding `program` / `tier` config tables seeded by [`V2`](src/main/resources/db/migration/V2__seed_program.sql).
+Core-owned `program` / `tier` configuration tables seeded by [`V2`](src/main/resources/db/migration/V2__seed_program.sql).
+
+V8–V9 store complete grants, refund decisions and supporting lookups. V10–V12 pin
+customer identity and deployment configuration. V13 records membership and tier history.
+V14–V15 track each program's grant, pending refund and sources without targets. V16
+captures approval target versions. V17–V19 cover enrollment cutoffs, recovery
+shortfalls and partial receipts. V20–V22 add fact upgrade approvals, expiry
+conversions and evidence for returning customers. The authoritative definitions are the Flyway scripts
+in `src/main/resources/db/migration`.
+
+Refunds use cumulative fractions of posted grants after caps. Apply only the difference
+from prior clawbacks. Missing or expired evidence can require review. Approval decisions
+retain the checker and a fingerprint of the original proof. API responses expose a
+public reference. Recovery must present the original decision and actor.
 
 Outbound event envelopes (`event` package): `LedgerEvent` (`loyalty.ledger.*`), `MemberEvent`
 (`loyalty.member.*`) — self-describing, keyed by `memberId`, `Instant` as ISO-8601, byte-compatible
@@ -382,8 +425,8 @@ See [`README.md`](README.md). `./gradlew test` runs the end-to-end IT against Te
 - **Why doesn't reserve decrement the balance?** A HELD reservation is a hold, not a spend — the
   glossary defines Effective balance as `balance − active holds`. Only `commit` spends. (The internal
   OpenAPI prose that says reserve "decrements the projection" is superseded by the glossary + L3 sequence.)
-- **Where does Program/Tier config come from?** Authoritative owner is `loyalty-earning`; this scaffold
-  seeds a local copy so core runs standalone. Sync mechanism is deferred.
+- **Where does program configuration come from?** Core owns the registry, tiers, terms,
+  calendar and expiry. Profiles validate the registry. Changes need a migration.
 - **Can balance go negative?** Yes — a clawback can drive it below zero; the Member can't redeem until
   it recovers, but the invariant `balance = Σ deltas` always holds.
 

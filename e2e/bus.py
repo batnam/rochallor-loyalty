@@ -18,13 +18,21 @@ class KafkaBus:
         self._producer = Producer({"bootstrap.servers": bootstrap})
 
     def produce_json(self, topic: str, key: str, value: dict, headers: dict[str, str] | None = None) -> None:
+        failures = []
+
+        def acknowledged(error, _):
+            if error is not None:
+                failures.append(error.code())
+
         self._producer.produce(
             topic,
             key=key,
             value=json.dumps(value).encode("utf-8"),
             headers=[(k, v.encode("utf-8")) for k, v in (headers or {}).items()],
+            on_delivery=acknowledged,
         )
-        self._producer.flush(10)
+        if self._producer.flush(10) or failures:
+            raise RuntimeError(f"Kafka delivery unconfirmed on {topic}, errors={failures}")
 
     def await_message(
         self,
@@ -32,6 +40,7 @@ class KafkaBus:
         match: Callable[[dict], bool],
         timeout_s: float = 60.0,
         group: str | None = None,
+        source: str | None = None,
     ) -> dict:
         """Consume `topic` from the beginning until a JSON message satisfies `match`.
 
@@ -56,6 +65,8 @@ class KafkaBus:
                 if msg is None or msg.error():
                     continue
                 seen += 1
+                if source and dict(msg.headers() or []).get("source") != source.encode():
+                    continue
                 try:
                     payload = json.loads(msg.value().decode("utf-8"))
                 except Exception:

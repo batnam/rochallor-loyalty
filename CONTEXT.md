@@ -13,23 +13,32 @@ The institution that owns the HBP this Loyalty deployment runs against. Used as 
 _Avoid_: "the Bank" (ambiguous), "the client" (implies vendor relationship), institution-specific names in domain prose.
 
 **Program**:
-A self-contained loyalty scheme with its own earning rules, tier ladder, reward catalog, and member roster. V1 ships exactly one seeded Program (name set in deployment config — see `DEPLOYMENT.md`) but the model treats `Program` as a first-class aggregate so additional programs (co-brand cards, payroll, partner promos) can be added without rework.
+A loyalty scheme with its own membership, earning rules, tier ladder and rewards. One program is seeded by default. Bank profiles can provision several program IDs with separate effective dates. Program and tier setup uses migrations.
 _Avoid_: "scheme", "campaign" (a Campaign is a time-bounded thing *within* a Program — different concept).
 
 **Customer**:
-A person who has been onboarded to the host bank (KYC'd) and exists in the HBP as an account holder. Loyalty references a Customer by `customerId` but never owns their PII — HBP is the system of record.
+A bank customer identified externally by a source and exact identifier. A numeric CIF, UUID or opaque key maps to a deployment-local customer key in Core. The bank remains the identity authority. Do not expose an internal surrogate to the payment provider.
 _Avoid_: "user" (too generic), "account holder" (ambiguous with bank account).
 
 **Member**:
 A Customer who has opted into a specific Program. One Member exists per `{customerId, programId}` pair. The Member owns enrollment date, opt-in/out status, current tier, current points balance, and loyalty-specific preferences. A Customer can be a Member of multiple Programs; a Member without a Customer is impossible.
 _Avoid_: "loyalty customer", "subscriber", "participant".
 
+**Target snapshot**:
+The frozen program and member set, resolved tier multiplier, rule definitions and source caps for one earn event. A retry resumes pending targets. No eligible membership and an eligible target with zero points are separate recorded outcomes.
+
+**Bank order**:
+A stable cashback instruction created before dispatch. Lookup reuses its ID. Approval credentials, account values and step-up proofs must stay out of logs and reports.
+
+**Payment refund**:
+A reversal linked to the original event and a separate refund ID. Core calculates cumulative grant-by-grant clawback, including qualifying points, and records only the outstanding difference. Unclear evidence goes to review. A refund does not restore capacity used by an earning cap.
+
 **Aggregate Root**:
 The consistency boundary loaded, mutated, and saved as one unit inside a single transaction. **Member is the aggregate root of the points-posting boundary**: it owns its `redeemable_balance` / `qualifying_balance` / `currentTierCode` projections and its open Point Cohorts, it is the only thing that produces new Point Ledger Entries (preserving invariant P5 and Ledger immutability), and it records Domain Events for the outbox rather than publishing them itself. The posting root holds *current state plus the entries appended in this transaction* — never the full Ledger history (which is unbounded; balance and cohorts are projections, not a replay). **Reservation is a separate aggregate** (its own lock and TTL lifecycle); the bridge between them is the **Redeemable Balance** calculation, expressed as a pure function of `redeemable_balance` minus the active-HELD total.
 _Avoid_: treating a Reservation as part of the Member aggregate; loading the whole Point Ledger to mutate a Member.
 
 **Opt-in**:
-The act by which a Customer becomes a Member of a Program. **In v1 any HBP Customer can opt-in** — no eligibility gate. Requires explicit acceptance of the current Program T&Cs version. A Member who has previously opted out and opts in again is the *same* Member (lifecycle event = `Reactivated`) — not a new Member.
+An explicit enrollment for one program with acceptance of its current terms. A bank profile evaluates membership at the transaction’s occurredAt instant. Later enrollment cannot qualify an earlier purchase. An unknown historical state needs review.
 
 **Eligibility Status**:
 A per-Member-per-Program field reserved as an extension point for future BI-driven eligibility evaluation. Defaults to `ELIGIBLE` for all Members in v1. If BI integration is added later (v1.x+), the field will be driven by a batch-fed eligibility feed; ineligible Members may be restricted from earning new points by Program policy, but existing Redeemable Balance and Tier are never affected. Not active in v1.
@@ -49,7 +58,7 @@ _Avoid_: "points table", "transactions" (overloaded with banking transactions).
 One immutable row in the Point Ledger. Carries: `memberId`, `programId`, `qualifying_delta` (signed integer, contributes to tier qualification), `redeemable_delta` (signed integer, contributes to spendable balance), `entryType` (e.g. `Earned`, `Redeemed`, `Expired`, `Reversed`, `Adjusted`), `sourceRef` (idempotency key tying the entry back to its originating real-world event), `reason`, `createdAt`. The pair `(sourceRef, entryType)` is unique — replays are silently no-ops. Standard entry-type effects: `Earned`(+N,+N), `Redeemed`(0,−N), `Expired`(−N,−N), `Reversed`(−N,−N), `Adjusted`(configurable per entry).
 
 **Redeemable Balance**:
-A Member's current spendable Point holdings: `SUM(redeemable_delta)` over all of their Ledger Entries. This is the balance customers see in the mobile app and the one that funds redemptions. Maintained as denormalized column `Member.redeemable_balance`.
+The sum of posted redeemable deltas on one member’s ledger. The effective spendable balance subtracts active reservations, including protected cashback holds.
 
 **Qualifying Balance**:
 A Member's Tier-progress counter: `SUM(qualifying_delta)` over their Ledger Entries within the Program's configured Qualifying Window (lifetime / rolling 12 months / calendar year). Redemptions never reduce it; expiry and earn reversals do. Maintained either as a denormalized column or via a windowed query depending on the Qualifying Metric — implementation decision deferred.
@@ -62,7 +71,7 @@ _Avoid_: "level", "rank", "status" (last one is overloaded with member opt-in st
 The Program-scoped configuration that decides how Qualifying Balance is computed over time. One of `LIFETIME` (cumulative forever — tier is sticky), `ROLLING_12_MONTHS` (trailing 12-month window — tier re-evaluated on each Member's anniversary), or `CALENDAR_YEAR` (annual reset). Default for v1: `ROLLING_12_MONTHS`.
 
 **Tier Ladder**:
-The ordered list of Tiers configured for a Program, with their thresholds and benefits. Editable by BEP admins. Adding a new Tier is config; removing one with active Members requires a documented migration plan.
+The ordered tiers, thresholds and benefits for a program. Apply a reviewed Core migration when changing the ladder. The Admin API has no tier-edit workflow.
 
 **Reward**:
 A Program-scoped configurable item that a Member can exchange Points for, authored in BEP. Carries: reward type, point cost, fulfillment parameters (e.g. cashback amount + currency, voucher template, partner SKU), eligibility (Tier-gated, segment-gated, tenure-gated, currency-gated, per-Member cap), inventory (optional cap), validity window. The platform ships with a fixed catalog of Reward Types; specific Rewards are admin-created instances of those types.
@@ -72,19 +81,19 @@ _Avoid_: "offer" (overloaded with marketing offers), "perk", "benefit" (Tier ben
 A registry entry representing a *category* of Reward identified by a `rewardTypeCode`. Each Reward Type is bound to one Fulfillment Adapter and declares the parameter shape Rewards of that type must supply. The platform ships v1 with the following Reward Types: `CASHBACK_TO_CASA`, `BILL_PAYMENT_VOUCHER`, `THIRD_PARTY_VOUCHER`, `SWEEPSTAKES_ENTRY`, `MATERIAL_GOODS`, `CHARITY_DONATION`, `TIER_BOOST`. (`FEE_WAIVER` is **deferred from v1** — requires a Fee Engine integration on the Host Bank side; will be added when a deployment requires it. `PAY_WITH_POINTS` is also not in v1; deferred pending Payment Hub-side support.) Whether a given deployment enables a shipped Reward Type is a deployment-config decision (see `DEPLOYMENT.md`).
 
 **Fulfillment Adapter**:
-The integration component owning the call to whatever external system actually delivers value for one Reward Type. Standardized interface: `reserve()`, `commit()`, `release()` — supporting the two-phase redemption pattern. Examples: `CashbackAdapter` calls Payment Hub disbursement to credit Customer CASA; `ThirdPartyVoucherAdapter` calls a partner API to provision a voucher code; `SweepstakesAdapter` writes a Drawing Entry.
+The component that submits a fulfillment instruction or processes an outcome. Cashback also needs stable order lookup after a missing response. Core owns the associated point hold.
 
 **Redemption**:
-The act of a Member exchanging Points for a Reward. Always two-phase: `reserve()` → `commit()` (success) or `reserve()` → `release()` (fulfillment failed or TTL expired). Reservations live in a separate `point_reservation` table — they are *not* Ledger Entries (which would violate immutability for a transient state). Only `commit()` writes a permanent `Redeemed` Point Ledger Entry.
+A member exchanges spendable points for a reward. Reserve first. Commit when fulfilled or release on confirmed failure. A missing cashback response is an unknown outcome.
 
 **Reservation**:
-A short-lived hold on a Member's Redeemable Balance and (if applicable) Reward inventory, created by `reserve()` and consumed by `commit()` or `release()`. Has a configurable TTL per Reward Type (default 15 min, longer for slow partner adapters). Stored as a row in `point_reservation` with status `HELD | COMMITTED | RELEASED`. A stale `HELD` reservation past TTL is auto-released by a sweeper job. The Effective Redeemable Balance shown to a Member = `Member.redeemable_balance` (ledger projection) − `SUM(reservedPoints WHERE status = HELD AND not expired)`.
+A point hold in Core. A normal HELD reservation may expire. A protected RECONCILING hold continues to reduce available points until the bank outcome and Core settlement are established. Redemption owns the associated inventory.
 
 **Drawing**:
 A time-bounded random-selection event used by `SWEEPSTAKES_ENTRY` Rewards. A Drawing accepts Entries (created when a Member redeems for a sweepstakes Reward), runs a defined selection process at the configured drawing time, and produces Winners. Belongs to the Campaign subsystem.
 
 **Expiry**:
-The policy by which earned Points lose their value if not redeemed within a Program-defined duration. The platform uses **fixed expiry from earn date with FIFO consumption**: each `Earned` Ledger Entry carries `expires_at = earned_at + programExpiryMonths`, and the value is *snapshotted at earn time* (changes to Program config never retroactively affect already-earned cohorts). Redemption consumes oldest cohorts first. A nightly job per Program writes `Expired` Ledger Entries for unconsumed expired cohorts. Default `programExpiryMonths` for the v1 seed Program = 24 (see `DEPLOYMENT.md` for the deployment-specific value).
+The policy by which earned Points lose their value if not redeemed within a Program-defined duration. The platform uses **fixed expiry from earn date with FIFO consumption**: each `Earned` Ledger Entry carries `expires_at = earned_at + programExpiryMonths`, and the value is *snapshotted at earn time* (a program change applies prospectively, and a grant may pin its own term). Shortening an old cohort requires an independent proposal, checker approval, delivery evidence and calendar grace. Redemption consumes oldest eligible cohorts first. A nightly job per Program writes `Expired` Ledger Entries for unconsumed expired cohorts. Re-enrollment processes due expiry under the member lock before returning the balance. An expiry of an earn outside the tier window cannot lower the current window's qualifying total. Default `programExpiryMonths` for the v1 seed Program = 24 (see `DEPLOYMENT.md` for the deployment-specific value).
 
 **Tier Expiry Override**:
 A per-Tier opt-in that overrides the Program's default expiry duration (or disables expiry entirely) for Members in that Tier. Example: Bronze inherits 24 months, Silver = 36 months, Gold = no expiry. Configured in BEP per Tier.
@@ -93,10 +102,10 @@ A per-Tier opt-in that overrides the Program's default expiry duration (or disab
 The set of Points originating from a single `Earned` Ledger Entry, tracked by an auxiliary `point_cohort` projection used by the FIFO consumption algorithm. Each Cohort tracks `entryId`, `original_amount`, `consumed_amount`, `expires_at`, `expired_amount`. Cohorts are not source-of-truth — they are a projection rebuildable from the Ledger.
 
 **Maker-Checker** (4-eyes):
-The mandatory two-person workflow for any manual Point adjustment via BEP. A *maker* (CS rep / case agent) creates an adjustment request specifying the Member, amount, direction, and reason. A *checker* (CS supervisor / authorized approver) reviews and approves. Only on approval does the `Adjusted` Point Ledger Entry get written, with both `maker_user_id` and `checker_user_id` populated. Adjustment size caps per maker role are configurable in BEP.
+The maker raises an adjustment or requests activation of a draft rule or reward. A different checker confirms or rejects it. Core stores the target revision and a proof fingerprint for new decisions, exposes a public reference and consults the target service’s activation receipt on retry. Rewards retain receipts across repricing. The customer confirms the catalogue revision before a new redemption. An accepted order keeps its own quote. Bank verification requires the IAM profile.
 
 **Manual Adjustment**:
-A Point Ledger Entry of type `Adjusted` written via the Maker-Checker workflow rather than via Earning/Redemption flows. Carries the maker, checker, business reason, and a supporting case reference. Used for: customer-service goodwill credits, clearing small negative balances, regulatory corrections, dispute resolution.
+An `Adjusted` entry posted after an independent approval. Core links the entry to the request, actors and reason. Include the relevant service case in the reason.
 
 **Negative Redeemable Balance**:
 A Member's `redeemable_balance` falling below zero, occurring when an upstream reversal (e.g. `PaymentReversed`) claws back points the Member has already spent. The Member's account remains active but cannot redeem until balance ≥ 0 again (either by earning, or by a goodwill `Adjusted` entry through Maker-Checker). The Ledger invariant `balance = sum(deltas)` is preserved — going negative is explicitly allowed.
@@ -116,7 +125,7 @@ Loyalty is organized into 8 bounded contexts deployed as 7 services (hybrid grou
 | `loyalty-campaign` | Campaign + Drawing |
 | `loyalty-integration-bridge` | Kafka consumer/producer translation layer |
 | `loyalty-mobile-bff` | Mobile-facing read/write APIs for the Mobile Banking App |
-| `loyalty-admin-bff` | BEP-facing admin APIs (CRUD on Programs, Rules, Rewards, Campaigns, etc.) |
+| `loyalty-admin-bff` | Program-scoped staff operations, draft rules and rewards, campaigns, approval requests, fraud and audit reads |
 
 Reused from the Host Bank Platform (NOT built by Loyalty): Authentication Service, notification service, Customer profile / PII (Core Banking Adapter), Payment Hub, Core Banking Adapter, BI/analytics tooling, regulatory reporting tooling.
 
@@ -133,7 +142,7 @@ The **Loyalty-authored, versioned set of inbound channels** (`loyalty.ingress.*`
 _Avoid_: "external-consumed contract" (that file is now only per-deployment documentation of a bank's native stream).
 
 **Ingress Event**:
-A **Layer-1, customer-scoped** event a bank-side adapter produces on a `loyalty.ingress.<source>.v1` channel (e.g. `loyalty.ingress.card_spend.v1`). One channel per Earn Source — self-describing, so the bank need not know Loyalty's `earn_source_code` taxonomy. Carries **`customerId`** and is **keyed on `customerId`**; never `memberId` or `programId`. `loyalty-integration-bridge` validates it, stamps the canonical `source`, and re-emits a Canonical Loyalty Event (Layer 2).
+A customer-scoped message. The five v1 channels carry numeric customer IDs. The v2 envelope carries a source, exact external identifier, channel and nested event. Monetary amounts in v2 use integer minor units. Bridge resolves the identity and translates the event. Earning resolves memberships.
 _Avoid_: putting `memberId`/`programId` on an Ingress Event — member and program resolution is `loyalty-earning`'s job.
 
 **Canonical Loyalty Event**:
@@ -151,16 +160,16 @@ _Avoid_: "earning channel", "source type" (too generic), "event source" (overloa
 A Program-scoped configuration row authored in BEP that says: "for events from this Earn Source matching these conditions, award Points via this formula, capped by these limits, during this effective period." Stored as JSON (constrained DSL) plus metadata. Authoring UX is a decision-table editor backed by the same DSL. Multiple Earning Rules per Earn Source per Program are allowed (e.g. base rate + partner-merchant bonus).
 
 **Rule Engine**:
-The internal interpreter inside the Earning Service that evaluates an incoming Earn Event against the set of active Earning Rules for the relevant Program, computes the Points to award, and emits a request to the Ledger Service. Stateless except for rule cache and rate-limit / cap counters.
+Earning evaluates v1 decision tables and [typed v2 policies](docs/dsl/business-policies.md). An approved v2 revision owns one program and source. Comparison mode reads available source capacity, records a prediction and leaves v1 in charge. Changing a usage window requires an approved reset. The service retains decision inputs, original grant terms and per-program pending work. Core owns the ledger and confirms each posted receipt.
 
 **Rule Conflict**:
-The condition where a single Earn Event matches more than one active Earning Rule under the same Program. Conflicts are resolved by **summing** — every matching rule fires and contributes its own Point Ledger Entry. Each entry carries `sourceRef = eventId + ruleId` so multi-rule fires are individually auditable and individually reversible.
+V1 sums matched rules after caps. V2 resolves each group by stacking, highest payable value, priority or exclusivity, then allocates the shared cap. The scoped reference is `eventId:programId.memberId.ruleId` with a zero-based `.index` suffix for a multi-benefit policy. A partial receipt can only grow until final. Legacy single-program references remain readable.
 
 **Source-Aggregate Cap**:
 An optional cap defined at the Earn Source level (per Program) that limits the total Points awardable across *all* Earning Rules for that source over a window (e.g. `dailyCap: 1000 points` on `CARD_SPEND` regardless of how many rules fire). Distinct from a Rule Cap which limits a single rule. When both are configured, the more restrictive applies.
 
 **DSL** (in this project specifically):
-The constrained JSON expression language used to author Earning Rule conditions and earn formulas. Not Turing-complete. Vocabulary is a fixed set of primitives (e.g. `amount`, `merchantCategory`, `dayOfWeek`, `eventType` for conditions; `pointsPerUnit`, `flatPoints`, `multiplier` for actions; `dailyCap`, `monthlyCap`, `lifetimeCap`, `oncePerMember` for caps). New primitives are added by Loyalty engineering when a real new pattern emerges.
+Version 1 retains the original table and cap grammar. Version 2 adds typed, bounded formulas and versioned facts from approved sources. A numeric observation retains its original unit. The release check rejects unproven exclusivity and overrides of locked fields. Expressions cannot perform I/O. Missing evidence can hold one benefit group while independent groups settle. A shared cap or direct competition keeps dependent grants together.
 
 ## Invariants
 

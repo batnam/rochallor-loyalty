@@ -37,6 +37,14 @@ class DslInterpreterTest {
     // --- RATE earn + rounding ------------------------------------------------
 
     @Test
+    void rateFloorsTheExactDecimalResultOnlyOnce() {
+        String dsl = """
+            {"dslVersion":1,"earnSource":"CARD_SPEND",
+             "rows":[{"when":{"amount":"*"},"earn":{"type":"RATE","perAmount":0.01,"points":1}}]}""";
+        assertThat(eval(dsl, Map.of("amount", new java.math.BigDecimal("0.29"))).redeemableDelta()).isEqualTo(29);
+    }
+
+    @Test
     void rateFloorsByDefault() {
         String dsl = """
             {"dslVersion":1,"earnSource":"CARD_SPEND",

@@ -1,86 +1,223 @@
 package io.github.batnam.loyalty.core.approval;
 
 import io.github.batnam.loyalty.core.audit.AuditLogWriter;
+import io.github.batnam.loyalty.core.workflow.RuleWorkflows;
+import io.github.batnam.loyalty.core.workflow.WorkflowRelay;
 import io.github.batnam.loyalty.core.error.CoreException;
 import io.github.batnam.loyalty.core.ledger.AppendResult;
 import io.github.batnam.loyalty.core.ledger.LedgerService;
+import io.github.batnam.loyalty.core.member.MemberRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-/**
- * Approval Request Store (L3 §4, component 8). Holds the adjustment request lifecycle
- * ({@code PENDING → APPLIED | REJECTED}). The only legal outcome of a confirmed request is an
- * {@code Adjusted} Ledger entry, so the lifecycle lives here (a Ledger concern), not in the BFF.
- * 4-eyes is delegated to BEP — {@code confirm} requires a {@code bepApprovalRef} (DD-9).
- */
+import java.util.List;
+import org.springframework.transaction.support.TransactionOperations;
+
+/** Records BEP decisions. Adjustments post locally and activations go to the draft owner. */
 @Service
 public class ApprovalRequestStore {
 
     private static final Logger log = LoggerFactory.getLogger(ApprovalRequestStore.class);
 
+    @org.springframework.beans.factory.annotation.Value("${bank.id:local}")
+    private String bank;
+
+    private final WorkflowRelay relay;
+    private final RuleWorkflows workflows;
     private final ApprovalRepository approvals;
     private final LedgerService ledger;
     private final AuditLogWriter audit;
+    private final MemberRepository members;
+    private final ExpiryConversions conversions;
+    private final ActivationClient activations;
+    private final TransactionOperations transactions;
+    private final BankDecisionVerifier decisions;
 
-    public ApprovalRequestStore(ApprovalRepository approvals, LedgerService ledger, AuditLogWriter audit) {
+    public ApprovalRequestStore(ApprovalRepository approvals, LedgerService ledger,
+                                AuditLogWriter audit, MemberRepository members, ActivationClient activations,
+                                TransactionOperations transactions, BankDecisionVerifier decisions, ExpiryConversions conversions,
+                                RuleWorkflows workflows, WorkflowRelay relay) {
+        this.relay = relay;
+        this.workflows = workflows;
+        this.conversions = conversions;
+        this.transactions = transactions;
+        this.decisions = decisions;
         this.approvals = approvals;
         this.ledger = ledger;
         this.audit = audit;
+        this.members = members;
+        this.activations = activations;
+    }
+
+    @Transactional(readOnly = true)
+    public ApprovalRequest get(long id) {
+        return approvals.findById(id).orElseThrow(() -> CoreException.notFound("APPROVAL_NOT_FOUND", "id=" + id));
+    }
+
+    @Transactional(readOnly = true)
+    public List<ApprovalRequest> list(ApprovalStatus status, String type) {
+        return approvals.findByStatusOrderByApprovalRequestIdDesc(status).stream()
+                .filter(a -> type == null || type.equals(a.getRequestType())).toList();
     }
 
     @Transactional
     public ApprovalRequest create(String actor, long memberId, long programId, Long qualifyingDelta,
                                   Long redeemableDelta, String reason) {
+        members.findById(memberId).filter(m -> m.getProgramId().equals(programId))
+                .orElseThrow(() -> CoreException.notFound("MEMBER_NOT_FOUND", "member not in program"));
         ApprovalRequest req = approvals.save(ApprovalRequest.adjustment(
-                memberId, programId, qualifyingDelta, redeemableDelta, reason));
+                actor, memberId, programId, qualifyingDelta, redeemableDelta, reason));
         audit.record(actor, "ADJUSTMENT_REQUESTED", "approval_request",
                 String.valueOf(req.getApprovalRequestId()), null,
                 "delta(q=" + qualifyingDelta + ",r=" + redeemableDelta + ") reason=" + reason);
         return req;
     }
 
-    /** Confirm with the BEP Approval Workflow decision — writes the {@code Adjusted} Ledger entry. */
     @Transactional
-    public ApprovalRequest confirm(String actor, long approvalRequestId, String bepApprovalRef) {
-        if (bepApprovalRef == null || bepApprovalRef.isBlank()) {
-            throw CoreException.badRequest("BEP_REF_REQUIRED", "confirm requires a bepApprovalRef (4-eyes via BEP)");
+    public ApprovalRequest requestActivation(String actor, String type, long targetId, String key, Integer version) {
+        if (key != null) {
+            if (!"RULE_ACTIVATION".equals(type) || !key.matches("[A-Za-z0-9_.:-]{1,128}"))
+                throw CoreException.badRequest("INVALID_SUBMISSION", "invalid rule submission key");
+            approvals.lockSubmission(bank + ":" + key);
+            var prior = approvals.findBySubmissionBankAndSubmissionKey(bank, key);
+            if (prior.isPresent()) {
+                if (!prior.get().sameSubmission(actor, type, targetId, version))
+                    throw CoreException.conflict("SUBMISSION_CONFLICT", "different proposal for this key");
+                return prior.get();
+            }
         }
-        ApprovalRequest req = require(approvalRequestId);
-        if (req.getStatus() == ApprovalStatus.APPLIED) return req;   // idempotent
-        if (!req.isPending()) {
-            throw CoreException.conflict("APPROVAL_NOT_PENDING", "status=" + req.getStatus());
+        var target = activations.draft(type, targetId);
+        if (version != null && version != target.revision())
+            throw CoreException.conflict("STALE_VERSION", "draft changed");
+        var request = ApprovalRequest.activation(actor, type, target.programId(), targetId, target.revision());
+        if ("RULE_ACTIVATION".equals(type)) request.pinRequirements(target.requirements());
+        if (key != null) request.identify(bank, key, version);
+        approvals.save(request);
+        workflows.enqueue(request);
+        audit.record(actor, type + "_REQUESTED", "approval_request",
+                String.valueOf(request.getApprovalRequestId()), null, "target=" + targetId);
+        return request;
+    }
+
+    /** Persist a verified decision before contacting the draft owner. A retry first checks its receipt. */
+    public ApprovalRequest confirm(String actor, long approvalRequestId, String bepApprovalRef) {
+        ApprovalRequest decision;
+        try {
+            relay.requireOpen(approvalRequestId);
+            decision = transactions.execute(tx -> decide(actor, approvalRequestId, bepApprovalRef));
+        } catch (CoreException failure) {
+            blocked(actor, approvalRequestId, failure.code());
+            throw failure;
+        }
+        if (decision.getStatus() != ApprovalStatus.APPLYING) return decision;
+        return transactions.execute(tx -> {
+            var req = require(actor, approvalRequestId, bepApprovalRef);
+            if (req.getStatus() == ApprovalStatus.APPLIED) return req;
+            if (req.getStatus() != ApprovalStatus.APPLYING) {
+                throw CoreException.conflict("APPROVAL_NOT_PENDING", "decision changed");
+            }
+            try {
+                activations.activate(req, actor);
+            } catch (CoreException failure) {
+                if (failure.status() != org.springframework.http.HttpStatus.CONFLICT) throw failure;
+                req.activationConflict();
+                audit.record(actor, "ACTIVATION_REVIEW", "approval_request",
+                        String.valueOf(approvalRequestId), "APPLYING", failure.code());
+                return req;
+            }
+            req.apply(actor, bepApprovalRef, null);
+            audit.record(actor, req.getRequestType() + "_APPLIED", "approval_request",
+                    String.valueOf(approvalRequestId), "APPLYING", "APPLIED");
+            return req;
+        });
+    }
+
+    private ApprovalRequest decide(String actor, long approvalRequestId, String bepApprovalRef) {
+        ApprovalRequest req = require(actor, approvalRequestId, bepApprovalRef);
+        if (req.getStatus() == ApprovalStatus.APPLIED || req.getStatus() == ApprovalStatus.APPLYING) return req;
+        if (!req.isPending()) throw CoreException.conflict("APPROVAL_NOT_PENDING", "status=" + req.getStatus());
+        if ("EXPIRY_CHANGE".equals(req.getRequestType())) {
+            decisions.verify(req, actor, "APPROVED", bepApprovalRef);
+            conversions.approve(req);
+            req.apply(actor,bepApprovalRef,null);
+            audit.record(actor,"ExpiryApproved","expiry_conversion",String.valueOf(approvalRequestId),null,"AWAITING_NOTICE");
+            return req;
+        }
+        if (req.getTargetId() != null) {
+            var draft = activations.draft(req.getRequestType(), req.getTargetId());
+            if (draft.programId() != req.getProgramId() || req.getTargetVersion() == null
+                    || draft.revision() != req.getTargetVersion()
+                    || req.getRequirements() != null && !draft.requirements().equals(req.getRequirements())) {
+                throw CoreException.conflict("STALE_VERSION", "resubmit the current draft for approval");
+            }
+        }
+        decisions.verify(req, actor, "APPROVED", bepApprovalRef);
+        if (req.getTargetId() != null) {
+            req.beginActivation(actor, bepApprovalRef);
+            audit.record(actor, req.getRequestType() + "_APPROVED", "approval_request",
+                    String.valueOf(approvalRequestId), "PENDING", "APPLYING");
+            return req;
         }
         long q = req.getQualifyingDelta() != null ? req.getQualifyingDelta() : 0;
         long r = req.getRedeemableDelta() != null ? req.getRedeemableDelta() : 0;
         AppendResult applied = ledger.appendAdjusted(req.getMemberId(), req.getProgramId(), q, r,
                 req.getReason(), approvalRequestId, "approval-" + approvalRequestId);
-        req.apply(bepApprovalRef, applied.entry().entryId());
+        req.apply(actor, bepApprovalRef, applied.entry().entryId());
         approvals.save(req);
         audit.record(actor, "ADJUSTMENT_APPLIED", "approval_request",
                 String.valueOf(approvalRequestId), "PENDING",
-                "APPLIED bepRef=" + bepApprovalRef + " ledgerEntryId=" + applied.entry().entryId());
+                "APPLIED ledgerEntryId=" + applied.entry().entryId());
         log.debug("applied approvalRequestId={} ledgerEntryId={}", approvalRequestId, applied.entry().entryId());
         return req;
     }
 
-    @Transactional
+    private void blocked(String actor, long request, String code) {
+        transactions.executeWithoutResult(tx -> audit.record(actor, "DECISION_BLOCKED", "approval_request",
+                Long.toString(request), null, code));
+    }
+
     public ApprovalRequest reject(String actor, long approvalRequestId, String bepApprovalRef) {
-        ApprovalRequest req = require(approvalRequestId);
+        try {
+            relay.requireOpen(approvalRequestId);
+            return transactions.execute(tx -> rejectPending(actor, approvalRequestId, bepApprovalRef));
+        } catch (CoreException failure) {
+            blocked(actor, approvalRequestId, failure.code());
+            throw failure;
+        }
+    }
+
+    private ApprovalRequest rejectPending(String actor, long approvalRequestId, String bepApprovalRef) {
+        ApprovalRequest req = require(actor, approvalRequestId, bepApprovalRef);
         if (req.getStatus() == ApprovalStatus.REJECTED) return req;   // idempotent
         if (!req.isPending()) {
             throw CoreException.conflict("APPROVAL_NOT_PENDING", "status=" + req.getStatus());
         }
-        req.reject(bepApprovalRef);
+        decisions.verify(req, actor, "REJECTED", bepApprovalRef);
+        req.reject(actor, bepApprovalRef);
         approvals.save(req);
-        audit.record(actor, "ADJUSTMENT_REJECTED", "approval_request",
-                String.valueOf(approvalRequestId), "PENDING", "REJECTED bepRef=" + bepApprovalRef);
+        audit.record(actor, req.getRequestType() + "_REJECTED", "approval_request",
+                String.valueOf(approvalRequestId), "PENDING", "REJECTED");
         return req;
     }
 
-    private ApprovalRequest require(long id) {
-        return approvals.findById(id)
+    private ApprovalRequest require(String actor, long id, String bepApprovalRef) {
+        if (bepApprovalRef == null || bepApprovalRef.isBlank() || bepApprovalRef.length() > 128) {
+            throw CoreException.badRequest("BEP_REF_REQUIRED", "decision requires a bepApprovalRef");
+        }
+        ApprovalRequest request = approvals.findByApprovalRequestId(id)
                 .orElseThrow(() -> CoreException.notFound("APPROVAL_NOT_FOUND", "id=" + id));
+        if (request.getRequestedBy() == null || request.getRequestedBy().isBlank()) {
+            throw CoreException.conflict("MISSING_MAKER", "resubmit with a verified maker");
+        }
+        if (actor.equals(request.getRequestedBy())) {
+            throw CoreException.conflict("SAME_ACTOR", "maker cannot decide their own request");
+        }
+        if (!request.isPending() && (!actor.equals(request.getDecidedBy())
+                || !request.matchesDecision(bepApprovalRef))) {
+            throw CoreException.conflict("DECISION_CONFLICT", "another decision has already been recorded");
+        }
+        return request;
     }
 }

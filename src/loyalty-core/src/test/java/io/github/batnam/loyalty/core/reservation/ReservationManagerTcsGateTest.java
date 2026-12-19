@@ -49,6 +49,8 @@ class ReservationManagerTcsGateTest {
 
     private static Member member(Integer accepted) {
         Member m = mock(Member.class);
+        when(m.getProgramId()).thenReturn(7L);
+        when(m.getStatus()).thenReturn(io.github.batnam.loyalty.core.member.MemberStatus.ACTIVE);
         when(m.getTcsVersionAccepted()).thenReturn(accepted);
         when(m.getRedeemableBalance()).thenReturn(10_000L);
         return m;

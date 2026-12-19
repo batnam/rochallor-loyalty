@@ -14,6 +14,15 @@ import java.time.Instant;
  */
 public interface CapRepository extends JpaRepository<CapCounter, CapCounter.Key> {
 
+    @Query(value = """
+            select coalesce(
+                (select remaining from cap_counter where program_id=:program and rule_id=:rule and member_id=:member and window_key=:bucket),
+                (select least(remaining,:maximum) from cap_history where program_id=:program and rule_id=:rule and member_id=:member and window_key=:bucket),
+                :maximum)
+            """, nativeQuery = true)
+    long remaining(@Param("program") long program, @Param("rule") long rule, @Param("member") long member,
+                   @Param("bucket") String bucket, @Param("maximum") long maximum);
+
     /** Create the counter at its limit on first use; no-op if it already exists. */
     @Modifying
     @Query(value = """
@@ -24,6 +33,29 @@ public interface CapRepository extends JpaRepository<CapCounter, CapCounter.Key>
     void ensureCounter(@Param("programId") long programId, @Param("ruleId") long ruleId,
                        @Param("memberId") long memberId, @Param("windowKey") String windowKey,
                        @Param("limit") long limit, @Param("expiresAt") Instant expiresAt);
+
+    /** Old releases purged closed windows without an archive. A prior award rules out first use. */
+    @Query(value = """
+            select not exists (
+                select 1 from cap_counter where program_id=:program and rule_id=:rule and member_id=:member and window_key=:bucket
+                union all
+                select 1 from cap_history where program_id=:program and rule_id=:rule and member_id=:member and window_key=:bucket
+            ) and exists (
+                select 1 from idempotency_key k join earn_event_log e using(event_id)
+                join earn_source s on s.earn_source_code=e.source
+                where k.program_id=:program and k.member_id=:member
+                  and e.occurred_at>=:startAt and e.occurred_at<:endAt
+                  and (k.evaluation is null or exists (
+                      select 1 from jsonb_array_elements(cast(k.evaluation as jsonb)->'grants') g
+                       where (:rule<0 or g->>'sourceRef' like '%:'||cast(:rule as text)
+                           or g->>'sourceRef' like '%.'||cast(:rule as text))
+                         and greatest(cast(g->>'redeemableDelta' as bigint),cast(g->>'qualifyingDelta' as bigint))>0))
+                  and (s.earn_source_id=-:rule or (:rule>0 and
+                      (k.rule_versions is null or jsonb_exists(cast(k.rule_versions as jsonb),cast(:rule as text)))))
+            )
+            """, nativeQuery = true)
+    boolean missingHistory(@Param("program") long program, @Param("rule") long rule, @Param("member") long member,
+                           @Param("bucket") String bucket, @Param("startAt") Instant startAt, @Param("endAt") Instant endAt);
 
     /** Atomic conditional decrement. Returns rows affected: 1 = applied, 0 = cap exhausted. */
     @Modifying
@@ -70,9 +102,19 @@ public interface CapRepository extends JpaRepository<CapCounter, CapCounter.Key>
                 @Param("memberId") long memberId, @Param("windowKey") String windowKey,
                 @Param("n") long n);
 
-    /** Nightly purge of expired window counters (LIFE rows have NULL expires_at and are kept). */
+    /** Serialize the archive transfer with creation of late counters. */
     @Modifying
-    @Query(value = "DELETE FROM cap_counter WHERE expires_at IS NOT NULL AND expires_at < :now",
-            nativeQuery = true)
+    @Query(value = "LOCK TABLE cap_counter IN SHARE ROW EXCLUSIVE MODE", nativeQuery = true)
+    void lockForPurge();
+
+    @Modifying
+    @Query(value = """
+            with expired as (
+                delete from cap_counter where expires_at < :now returning *
+            )
+            insert into cap_history select * from expired
+            on conflict (program_id,rule_id,member_id,window_key)
+            do update set remaining=excluded.remaining
+            """, nativeQuery = true)
     int purgeExpired(@Param("now") Instant now);
 }

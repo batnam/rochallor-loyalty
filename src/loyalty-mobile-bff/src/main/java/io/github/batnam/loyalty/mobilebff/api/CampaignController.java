@@ -8,6 +8,8 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import static io.github.batnam.loyalty.mobilebff.api.dto.MobileDtos.requireCif;
+
 import java.util.List;
 
 /**
@@ -30,6 +32,6 @@ public class CampaignController {
 
     @GetMapping("/me/programs/{programId}/drawing-entries")
     public List<DrawingEntry> listMyDrawingEntries(@RequestParam long customerId, @PathVariable long programId) {
-        return campaign.listMyDrawingEntries(customerId, programId);
+        return campaign.listMyDrawingEntries(requireCif(customerId), programId);
     }
 }

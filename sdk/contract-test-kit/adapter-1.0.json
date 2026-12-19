@@ -1,0 +1,73 @@
+{
+  "operations": {
+    "/capabilities": "get",
+    "/disbursements": "post",
+    "/disbursements/{orderId}": "get",
+    "/map/card": "post",
+    "/v2/disbursements": "post"
+  },
+  "schemas": {
+    "Customer": {
+      "properties": {
+        "externalId": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "source": {
+          "pattern": "^[A-Z][A-Z0-9_]{0,31}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "externalId",
+        "source"
+      ]
+    },
+    "Money": {
+      "properties": {
+        "amountMinor": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "currency": {
+          "enum": [
+            "VND",
+            "USD",
+            "THB"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "amountMinor",
+        "currency"
+      ]
+    },
+    "Receipt": {
+      "properties": {
+        "externalRef": {
+          "maxLength": 255,
+          "minLength": 1,
+          "type": "string"
+        },
+        "orderId": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "PAID",
+            "DECLINED",
+            "PENDING"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "orderId",
+        "status"
+      ]
+    }
+  }
+}

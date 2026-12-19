@@ -1,5 +1,7 @@
 package io.github.batnam.loyalty.earning.dsl;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.Map;
 
 /**
@@ -27,17 +29,21 @@ public class DslInterpreter {
     public EarnOutcome evaluate(RuleDsl dsl, Map<String, Object> payload, MemberContext ctx) {
         long qualifying = 0;
         long redeemable = 0;
+        boolean proportional = true;
 
         for (RuleDsl.Row row : dsl.rows()) {
             if (!row.matches(payload)) {
                 continue;
             }
+            Condition amount = row.when().get("amount");
+            proportional &= row.earn().type() == RuleDsl.EarnType.RATE
+                    && (amount == null || amount instanceof Condition.Wildcard);
             long pts = rowPoints(dsl, row.earn(), payload, ctx);
             if (row.earn().balances().contains(RuleDsl.Balance.qualifying)) {
-                qualifying += pts;
+                qualifying = Math.addExact(qualifying, pts);
             }
             if (row.earn().balances().contains(RuleDsl.Balance.redeemable)) {
-                redeemable += pts;
+                redeemable = Math.addExact(redeemable, pts);
             }
             if (dsl.hitPolicy() == RuleDsl.HitPolicy.FIRST) {
                 break;
@@ -49,30 +55,24 @@ public class DslInterpreter {
             qualifying = Math.min(qualifying, perEventMax);
             redeemable = Math.min(redeemable, perEventMax);
         }
-        return new EarnOutcome(qualifying, redeemable);
+        return new EarnOutcome(qualifying, redeemable, proportional);
     }
 
     private long rowPoints(RuleDsl dsl, RuleDsl.Earn earn, Map<String, Object> payload, MemberContext ctx) {
-        double base = switch (earn.type()) {
-            case RATE -> (amount(payload) / earn.perAmount()) * earn.points();
-            case FIXED -> earn.points();
-        };
-        if (dsl.tierMultiplier()) {
-            base *= ctx.multiplier();
+        BigDecimal numerator = earn.points();
+        BigDecimal denominator = BigDecimal.ONE;
+        if (earn.type() == RuleDsl.EarnType.RATE) {
+            Object amount = payload.get("amount");
+            if (!Condition.isNumber(amount)) return 0;
+            numerator = numerator.multiply(Condition.decimal(amount));
+            denominator = earn.perAmount();
         }
-        return round(base, dsl.rounding());
-    }
-
-    private static double amount(Map<String, Object> payload) {
-        Object a = payload.get("amount");
-        return Condition.isNumber(a) ? Condition.toDouble(a) : 0d;
-    }
-
-    private static long round(double v, RuleDsl.Rounding mode) {
-        return switch (mode) {
-            case FLOOR -> (long) Math.floor(v);
-            case CEIL -> (long) Math.ceil(v);
-            case ROUND -> Math.round(v);
+        if (dsl.tierMultiplier()) numerator = numerator.multiply(BigDecimal.valueOf(ctx.multiplier()));
+        RoundingMode mode = switch (dsl.rounding()) {
+            case FLOOR -> RoundingMode.FLOOR;
+            case CEIL -> RoundingMode.CEILING;
+            case ROUND -> RoundingMode.HALF_UP;
         };
+        return numerator.divide(denominator, 0, mode).longValueExact();
     }
 }

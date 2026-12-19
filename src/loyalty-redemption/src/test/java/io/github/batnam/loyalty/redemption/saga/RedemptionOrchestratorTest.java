@@ -15,6 +15,7 @@ import io.github.batnam.loyalty.redemption.ledger.LedgerDtos.ReservationResponse
 import io.github.batnam.loyalty.redemption.reward.RewardView;
 import io.github.batnam.loyalty.redemption.reward.Rewards;
 import org.junit.jupiter.api.Test;
+import org.springframework.transaction.support.TransactionOperations;
 
 import java.time.Instant;
 import java.util.Optional;
@@ -70,37 +71,41 @@ class RedemptionOrchestratorTest {
             900, new RedemptionProperties.Outbox(100));
 
     private final RedemptionOrchestrator orchestrator = new RedemptionOrchestrator(
-            rewards, new EligibilityEngine(), ledger, registry, sagas, idem, outbox, props);
+            rewards, new EligibilityEngine(), ledger, registry, sagas, idem, outbox, props,
+            TransactionOperations.withoutTransaction(), null);
 
-    private RewardView cashbackReward() {
-        return new RewardView(REWARD, PROGRAM, "CASHBACK", COST, "{\"amount\":50000}", true);
+    private RewardView voucherReward() {
+        return new RewardView(REWARD, PROGRAM, "THIRD_PARTY_VOUCHER", COST, "{}", 1, true);
     }
 
     private void wireHappyDeps(FulfilmentResult adapterResult) {
-        when(idem.existsById(anyString())).thenReturn(false);
-        when(rewards.find(REWARD)).thenReturn(Optional.of(cashbackReward()));
+        when(rewards.find(REWARD)).thenReturn(Optional.of(voucherReward()));
         when(rewards.eligibilityRulesFor(REWARD)).thenReturn(EligibilityRules.NONE);
         when(rewards.tryReserveInventory(REWARD)).thenReturn(true);
         when(ledger.projection(MEMBER, PROGRAM)).thenReturn(
-                new MemberProjectionResponse(MEMBER, PROGRAM, 100_000, 0, "GOLD", "ACTIVE", Instant.now()));
-        when(sagas.countByMemberIdAndRewardIdAndStatus(MEMBER, REWARD, SagaStatus.COMMITTED)).thenReturn(0);
+                new MemberProjectionResponse(MEMBER, PROGRAM, 100_000, 0, "GOLD", "ACTIVE", Instant.now(), 3, null, "ELIGIBLE", 30));
+        when(sagas.usedSlots(MEMBER, REWARD)).thenReturn(0);
         when(ledger.reserve(eq(MEMBER), eq(PROGRAM), eq(COST), eq(REWARD), anyString())).thenReturn(
                 new ReservationResponse(RESERVATION, MEMBER, PROGRAM, COST, "HELD", null, Instant.now(), null));
-        when(sagas.save(any(RedemptionSaga.class))).thenAnswer(i -> i.getArgument(0));
-        when(registry.resolve(RewardType.CASHBACK)).thenReturn(adapter);
+        var saved = new java.util.concurrent.atomic.AtomicReference<RedemptionSaga>();
+        when(sagas.save(any(RedemptionSaga.class))).thenAnswer(i -> {
+            saved.set(i.getArgument(0));
+            return saved.get();
+        });
+        when(sagas.findBySagaId(any())).thenAnswer(i -> Optional.of(saved.get()));
+        when(registry.resolve(RewardType.THIRD_PARTY_VOUCHER)).thenReturn(adapter);
         when(adapter.fulfil(any())).thenReturn(adapterResult);
     }
 
     @Test
     void eligibilityRejectShortCircuitsBeforeReserve() {
-        when(idem.existsById(anyString())).thenReturn(false);
-        when(rewards.find(REWARD)).thenReturn(Optional.of(cashbackReward()));
+        when(rewards.find(REWARD)).thenReturn(Optional.of(voucherReward()));
         when(rewards.eligibilityRulesFor(REWARD)).thenReturn(EligibilityRules.NONE);
-        when(sagas.countByMemberIdAndRewardIdAndStatus(MEMBER, REWARD, SagaStatus.COMMITTED)).thenReturn(0);
+        when(sagas.usedSlots(MEMBER, REWARD)).thenReturn(0);
         when(ledger.projection(MEMBER, PROGRAM)).thenReturn(   // balance below cost
-                new MemberProjectionResponse(MEMBER, PROGRAM, 100, 0, "GOLD", "ACTIVE", Instant.now()));
+                new MemberProjectionResponse(MEMBER, PROGRAM, 100, 0, "GOLD", "ACTIVE", Instant.now(), 3, null, "ELIGIBLE", 30));
 
-        assertThatThrownBy(() -> orchestrator.submit(MEMBER, CUSTOMER, ACCOUNT, PROGRAM, REWARD, "idem-1", null))
+        assertThatThrownBy(() -> orchestrator.submit(MEMBER, CUSTOMER, ACCOUNT, PROGRAM, REWARD, "idem-1", null, false, null))
                 .isInstanceOf(RedemptionException.class)
                 .hasMessageContaining("INSUFFICIENT_BALANCE");
 
@@ -111,15 +116,14 @@ class RedemptionOrchestratorTest {
 
     @Test
     void inventoryExhaustionShortCircuitsBeforeReserve() {
-        when(idem.existsById(anyString())).thenReturn(false);
-        when(rewards.find(REWARD)).thenReturn(Optional.of(cashbackReward()));
+        when(rewards.find(REWARD)).thenReturn(Optional.of(voucherReward()));
         when(rewards.eligibilityRulesFor(REWARD)).thenReturn(EligibilityRules.NONE);
-        when(sagas.countByMemberIdAndRewardIdAndStatus(MEMBER, REWARD, SagaStatus.COMMITTED)).thenReturn(0);
+        when(sagas.usedSlots(MEMBER, REWARD)).thenReturn(0);
         when(ledger.projection(MEMBER, PROGRAM)).thenReturn(
-                new MemberProjectionResponse(MEMBER, PROGRAM, 100_000, 0, "GOLD", "ACTIVE", Instant.now()));
+                new MemberProjectionResponse(MEMBER, PROGRAM, 100_000, 0, "GOLD", "ACTIVE", Instant.now(), 3, null, "ELIGIBLE", 30));
         when(rewards.tryReserveInventory(REWARD)).thenReturn(false);
 
-        assertThatThrownBy(() -> orchestrator.submit(MEMBER, CUSTOMER, ACCOUNT, PROGRAM, REWARD, "idem-x", null))
+        assertThatThrownBy(() -> orchestrator.submit(MEMBER, CUSTOMER, ACCOUNT, PROGRAM, REWARD, "idem-x", null, false, null))
                 .isInstanceOf(RedemptionException.class)
                 .hasFieldOrPropertyWithValue("code", "INVENTORY_EXHAUSTED");
         verify(ledger, never()).reserve(anyLong(), anyLong(), anyLong(), anyLong(), anyString());
@@ -128,15 +132,15 @@ class RedemptionOrchestratorTest {
     @Test
     void syncSuccessReservesCommitsAndEmitsCompleted() {
         wireHappyDeps(FulfilmentResult.success("PH-TXN-1"));
-        when(ledger.commit(RESERVATION, "PH-TXN-1")).thenReturn(900L);
+        when(ledger.commit(RESERVATION, "PH-TXN-1", null)).thenReturn(900L);
 
-        RedemptionResult result = orchestrator.submit(MEMBER, CUSTOMER, ACCOUNT, PROGRAM, REWARD, "idem-2", null);
+        RedemptionResult result = orchestrator.submit(MEMBER, CUSTOMER, ACCOUNT, PROGRAM, REWARD, "idem-2", null, false, null);
 
         assertThat(result.status()).isEqualTo(SagaStatus.COMMITTED);
         assertThat(result.ledgerEntryId()).isEqualTo(900L);
         assertThat(result.replayed()).isFalse();
         verify(ledger).reserve(MEMBER, PROGRAM, COST, REWARD, "idem-2");
-        verify(ledger).commit(RESERVATION, "PH-TXN-1");
+        verify(ledger).commit(RESERVATION, "PH-TXN-1", null);
         verify(ledger, never()).release(anyLong(), anyString());
         verify(outbox).enqueue(anyString(), eq("RedemptionCompleted"),
                 eq("loyalty.redemption.completed.v1"), eq(String.valueOf(MEMBER)), any());
@@ -147,11 +151,11 @@ class RedemptionOrchestratorTest {
     void adapterFailureReleasesAndEmitsFailed() {
         wireHappyDeps(FulfilmentResult.failure("payment hub declined"));
 
-        RedemptionResult result = orchestrator.submit(MEMBER, CUSTOMER, ACCOUNT, PROGRAM, REWARD, "idem-3", null);
+        RedemptionResult result = orchestrator.submit(MEMBER, CUSTOMER, ACCOUNT, PROGRAM, REWARD, "idem-3", null, false, null);
 
         assertThat(result.status()).isEqualTo(SagaStatus.FAILED);
         verify(ledger).release(eq(RESERVATION), anyString());
-        verify(ledger, never()).commit(anyLong(), anyString());
+        verify(ledger, never()).commit(anyLong(), anyString(), any());
         verify(rewards).restoreInventory(REWARD);
         verify(outbox).enqueue(anyString(), eq("RedemptionFailed"),
                 eq("loyalty.redemption.failed.v1"), eq(String.valueOf(MEMBER)), any());
@@ -162,14 +166,22 @@ class RedemptionOrchestratorTest {
     void asyncPendingParksAtFulfillingWithNoCommitOrEvent() {
         wireHappyDeps(FulfilmentResult.pending("VOUCHER-REF-1"));
 
-        RedemptionResult result = orchestrator.submit(MEMBER, CUSTOMER, ACCOUNT, PROGRAM, REWARD, "idem-4", null);
+        RedemptionResult result = orchestrator.submit(MEMBER, CUSTOMER, ACCOUNT, PROGRAM, REWARD, "idem-4", null, false, null);
 
         assertThat(result.status()).isEqualTo(SagaStatus.FULFILLING);
         assertThat(result.externalRef()).isEqualTo("VOUCHER-REF-1");
-        verify(ledger, never()).commit(anyLong(), anyString());
+        verify(ledger, never()).commit(anyLong(), anyString(), any());
         verify(ledger, never()).release(anyLong(), anyString());
         verify(outbox, never()).enqueue(anyString(), anyString(), anyString(), anyString(), any());
         verify(idem).save(any(RedemptionIdempotency.class));   // submit WAS processed
+    }
+
+    @Test
+    void anotherProgramCannotRedeemThisReward() {
+        when(rewards.find(REWARD)).thenReturn(Optional.of(voucherReward()));
+        assertThatThrownBy(() -> orchestrator.submit(MEMBER, CUSTOMER, ACCOUNT, 2L, REWARD, "wrong-program", null, false, null))
+                .isInstanceOf(RedemptionException.class);
+        verify(rewards, never()).tryReserveInventory(anyLong());
     }
 
     @Test
@@ -177,17 +189,40 @@ class RedemptionOrchestratorTest {
         RedemptionSaga existing = RedemptionSaga.reserved(PROGRAM, MEMBER, REWARD, "CASHBACK", COST, RESERVATION);
         existing.beginFulfilling();
         existing.commit(900L, "PH-TXN-1");
-        when(idem.existsById("idem-dup")).thenReturn(true);
         when(idem.findById("idem-dup")).thenReturn(Optional.of(
                 RedemptionIdempotency.of("idem-dup", 123L)));
         when(sagas.findById(123L)).thenReturn(Optional.of(existing));
 
-        RedemptionResult result = orchestrator.submit(MEMBER, CUSTOMER, ACCOUNT, PROGRAM, REWARD, "idem-dup", null);
+        RedemptionResult result = orchestrator.submit(MEMBER, CUSTOMER, ACCOUNT, PROGRAM, REWARD, "idem-dup", null, false, null);
 
         assertThat(result.replayed()).isTrue();
         assertThat(result.status()).isEqualTo(SagaStatus.COMMITTED);
         verify(ledger, never()).reserve(anyLong(), anyLong(), anyLong(), anyLong(), anyString());
         verify(rewards, never()).find(anyLong());
+    }
+
+    @Test
+    void expiryAndLateWebhookReturnTheLastVoucherOnlyOnce() {
+        RedemptionSaga pending = RedemptionSaga.reserved(PROGRAM, MEMBER, REWARD, "THIRD_PARTY_VOUCHER", COST, RESERVATION);
+        pending.beginFulfilling();
+        pending.awaitResume("late");
+        when(sagas.findByReservationId(RESERVATION)).thenReturn(Optional.of(pending));
+        when(sagas.findByExternalRef("late")).thenReturn(Optional.of(pending));
+
+        orchestrator.reservationReleased(RESERVATION);
+        orchestrator.reservationReleased(RESERVATION);
+        orchestrator.resume("late", new PartnerOutcome(false, "late", null));
+        assertThat(pending.getLateDeliveryAt()).isNull();
+        orchestrator.resume("late", new PartnerOutcome(true, "late", null));
+        Instant reported = pending.getLateDeliveryAt();
+        assertThat(reported).isNotNull();
+        orchestrator.resume("late", new PartnerOutcome(true, "late", null));
+        assertThat(pending.getLateDeliveryAt()).isEqualTo(reported);
+
+        assertThat(pending.getStatus()).isEqualTo(SagaStatus.RELEASED);
+        verify(rewards).restoreInventory(REWARD);
+        verify(ledger, never()).commit(anyLong(), anyString(), any());
+        verify(outbox).enqueue(anyString(), eq("RedemptionFailed"), anyString(), anyString(), any());
     }
 
     @Test
@@ -200,12 +235,12 @@ class RedemptionOrchestratorTest {
         when(registry.resolve(RewardType.THIRD_PARTY_VOUCHER)).thenReturn(adapter);
         when(adapter.resume(eq("VOUCHER-REF-1"), any()))
                 .thenReturn(Optional.of(FulfilmentResult.success("VOUCHER-REF-1")));
-        when(ledger.commit(RESERVATION, "VOUCHER-REF-1")).thenReturn(901L);
+        when(ledger.commit(RESERVATION, "VOUCHER-REF-1", null)).thenReturn(901L);
 
         orchestrator.resume("VOUCHER-REF-1", new PartnerOutcome(true, "VOUCHER-REF-1", null));
 
         assertThat(parked.getStatus()).isEqualTo(SagaStatus.COMMITTED);
-        verify(ledger).commit(RESERVATION, "VOUCHER-REF-1");
+        verify(ledger).commit(RESERVATION, "VOUCHER-REF-1", null);
         verify(outbox).enqueue(anyString(), eq("RedemptionCompleted"), anyString(), anyString(), any());
     }
 
@@ -221,6 +256,12 @@ class RedemptionOrchestratorTest {
                 .thenReturn(Optional.of(FulfilmentResult.failure("partner could not provision")));
 
         orchestrator.resume("VOUCHER-REF-2", new PartnerOutcome(false, "VOUCHER-REF-2", null));
+        orchestrator.resume("VOUCHER-REF-2", new PartnerOutcome(true, "VOUCHER-REF-2", null));
+        Instant observed = parked.getLateDeliveryAt();
+        assertThat(observed).isNotNull();
+        orchestrator.resume("VOUCHER-REF-2", new PartnerOutcome(true, "VOUCHER-REF-2", null));
+        assertThat(parked.getLateDeliveryAt()).isEqualTo(observed);
+        verify(ledger, never()).commit(anyLong(), anyString(), any());
 
         assertThat(parked.getStatus()).isEqualTo(SagaStatus.FAILED);
         verify(ledger).release(eq(RESERVATION), anyString());
@@ -237,7 +278,7 @@ class RedemptionOrchestratorTest {
 
         orchestrator.resume("VOUCHER-REF-3", new PartnerOutcome(true, "VOUCHER-REF-3", null));
 
-        verify(ledger, never()).commit(anyLong(), anyString());
+        verify(ledger, never()).commit(anyLong(), anyString(), any());
         verify(ledger, never()).release(anyLong(), anyString());
         verify(outbox, never()).enqueue(anyString(), anyString(), anyString(), anyString(), any());
     }
@@ -246,6 +287,6 @@ class RedemptionOrchestratorTest {
     void resumeForUnknownExternalRefIsIgnored() {
         when(sagas.findByExternalRef("nope")).thenReturn(Optional.empty());
         orchestrator.resume("nope", new PartnerOutcome(true, "nope", null));
-        verify(ledger, never()).commit(anyLong(), anyString());
+        verify(ledger, never()).commit(anyLong(), anyString(), any());
     }
 }

@@ -31,8 +31,8 @@ public class JpaLedger implements Ledger {
     }
 
     @Override
-    public List<LedgerEntryView> findEarnedBySourceEvent(String originalEventId) {
-        return ledger.findEarnedBySourceEvent(originalEventId, originalEventId + ":%").stream()
+    public List<LedgerEntryView> findEarnedBySourceEvent(String originalEventId, long customerId) {
+        return ledger.findEarnedBySourceEvent(originalEventId, customerId).stream()
                 .map(JpaLedger::toView)
                 .toList();
     }

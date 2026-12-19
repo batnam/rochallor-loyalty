@@ -46,7 +46,8 @@ public class DrawingController {
                                                   @RequestBody DrawingCreateRequest req) {
         Drawing created = drawings.create(actor, campaignId, req.prize(), req.entryWindowStart(),
                 req.entryWindowEnd(), req.drawAt(), parseStrategy(req.selectionStrategy()),
-                req.winnersCount() == null ? 1 : req.winnersCount());
+                req.winnersCount() == null ? 1 : req.winnersCount(), req.entryBudget(),
+                Boolean.FALSE.equals(req.allowMultipleEntries()) ? Integer.valueOf(1) : req.entriesPerMember());
         return ResponseEntity.status(HttpStatus.CREATED).body(DrawingResponse.from(created, mapper));
     }
 

@@ -4,15 +4,17 @@
 |---|---|
 | Version | 0.1 — Initial Draft |
 | Status | DRAFT |
-| Last updated | 2026-05-26 |
+| Last updated | 2026-12-19 |
 | Author | Nam Vu |
-| Companion doc | [`docs/Digital-Loyalty-Arch.md`](../enterprise-architect.md) §11.2 |
+| Companion doc | [`docs/enterprise-architect.md`](../enterprise-architect.md) §11.2 |
 | Preceding view | [`level-1-system-context.md`](level-1-system-context.md) |
-| Glossary | [`CONTEXT.md`](../../CONTEXT.md) |
+| Glossary | [`CONTEXT.md`](../domain-context.md) |
 
 ---
 
 ## 1. Purpose & Scope
+
+> **Implemented lab behavior.** The lab runs seven Java services, four PostgreSQL databases and Kafka. External payment, identity, statement and transport dependencies are simulated. Cloud containers, mTLS and service levels describe the deployment target. Core owns program membership and receipts. Earning prepares one delivery per eligible program. Redemption tracks bank orders through settlement. Both BFFs can enforce bank IAM. See the [deployment profiles](../deployments/README.md) and [API catalogue](../supporting-artifacts/api-catalogue.md).
 
 This document is the **C4 Level 2 — Container** view of the Rochallor Loyalty Platform. Its single job is to answer:
 
@@ -30,7 +32,7 @@ It zooms inside the single "Rochallor Loyalty Platform" box drawn at [L1](level-
 
 **Out of scope (deliberately):**
 
-- Components *inside* a service — Membership Aggregate, Rule Engine, Reservation Manager, individual Fulfillment Adapters, Velocity Anomaly Consumer, etc. Those belong at [C4 Level 3](../enterprise-architect.md#113-c4-level-3--component-diagrams-phase-15), one diagram per high-complexity service.
+- Components *inside* a service — Membership Aggregate, Rule Engine, Reservation Manager, individual Fulfillment Adapters, Velocity Anomaly Consumer, etc. Those belong at [C4 Level 3](../enterprise-architect.md#103-c4-level-3-component-diagrams-delivered), one diagram per high-complexity service.
 - Wire-format specifics: topic names, schema versions, REST URIs, payload field lists — those live in the OpenAPI / AsyncAPI catalogues per [`Digital-Loyalty-Arch.md`](../enterprise-architect.md) §11.4.
 - Deployment topology: AZs, node groups, EKS clusters, DR region. See [`Digital-Loyalty-Arch.md`](../enterprise-architect.md) §6.2.
 - The five distinct BEP-operator personas — collapsed here to one "BEP Operator" archetype. The operator-level distinction is preserved at L1 [§4](level-1-system-context.md#4-actors).
@@ -271,8 +273,10 @@ mbff --> custsvc : display-name fetch
 mbff --> kc      : step-up auth (transaction PIN)
 
 ' Admin BFF
-abff --> core : Member admin / Approval requests
-abff --> earn : Program / Rule CRUD
+abff --> core : Members, approvals and alerts
+core --> earn : Rule activation and receipt
+core --> redm : Reward activation and receipt
+abff --> earn : Rule drafts and dry runs
 abff --> redm : Reward catalogue admin
 abff --> camp : Campaign / Drawing admin
 
@@ -352,9 +356,9 @@ together {
 }
 
 ' Inbound producers → MSK
-payhub  --> msk : paymenthub.*
-t24     --> msk : corebank.*
-custsvc --> msk : customer.*
+payhub  --> msk : loyalty.ingress.* via adapter
+t24     --> msk : loyalty.ingress.* via adapter
+custsvc --> msk : loyalty.ingress.* via adapter
 
 ' Internal publishers → MSK
 earn --> msk : loyalty.earning.*
@@ -364,14 +368,14 @@ camp --> msk : loyalty.campaign.*
 
 ' MSK → translated-event consumers (Bridge republishes to these)
 msk --> earn : loyalty.earn.translated.*
-msk --> core : loyalty.member.lifecycle.*
+msk --> core : member lifecycle, reversals, fraud alerts
 
 ' Bridge ↔ MSK (consume external + republish internal + velocity + fraud)
-msk    --> bridge : paymenthub.* /\ncorebank.* /\ncustomer.* /\nloyalty.ledger.*
-bridge --> msk    : loyalty.earn.translated.* /\nloyalty.member.lifecycle.* /\nloyalty.fraud.alert.*
+msk    --> bridge : loyalty.ingress.* / loyalty.earn.translated.v1
+bridge --> msk    : translated events, reversals, lifecycle, alerts and voucher outcomes
 
 ' MSK → downstream consumers
-msk --> abff  : loyalty.fraud.alert.*
+abff --> core  : REST, program fraud alerts
 msk --> notif : loyalty.*
 
 ' Partner webhook completing async saga (HTTP, but rendered here)
@@ -379,8 +383,8 @@ voucher --> bridge : webhook ·\nfulfilment completion
 
 note bottom of notif
   Topic naming: <producer>.<event>.v<n>
-  e.g. paymenthub.card_spend.v1,
-       loyalty.earning.PointsEarned.v1
+  e.g. loyalty.ingress.card_spend.v1,
+       loyalty.earning.points_earned.v1
   Serialized as JSON Schema; no registry —
   backward-compat enforced in CI.
 end note
@@ -400,16 +404,16 @@ All services run on `eks-loyalty-prod` (Java 21 + Spring Boot 4, per [§6.1](../
 |---|---|---|---|---|---|
 | **`loyalty-mobile-bff`** | (none — BFF aggregation only) | — | `apigw` | `core`, `redm`, `camp`, `redis`, `custsvc`, `kc` | — |
 | **`loyalty-admin-bff`** | (none — BFF aggregation only) | — | `apigw` | `core`, `earn`, `redm`, `camp` | — |
-| **`loyalty-core`** | Membership + Ledger (Shared Kernel) | ✅ `loyalty-core RDS` | `mbff`, `abff`, `earn`, `redm` | — | Consumes `loyalty.member.lifecycle.*`; publishes `loyalty.member.*` + `loyalty.ledger.*` |
-| **`loyalty-earning`** | Earning | ✅ `loyalty-earning RDS` | `abff` | `core` (writes Ledger entries) | Consumes `loyalty.earn.translated.*`; publishes `loyalty.earning.PointsEarned` |
+| **`loyalty-core`** | Membership and Ledger | Core database | Mobile, Admin, Earning, Redemption | Earning and Redemption for activation | Member lifecycle, reversals and fraud consumed. Member and ledger events published. |
+| **`loyalty-earning`** | Earning | Earning database | Admin and Core | Core for membership and grants | Consumes `loyalty.earn.translated.v1` and publishes `loyalty.earning.points_earned.v1` |
 | **`loyalty-redemption`** | Reward + Fulfillment | ✅ `loyalty-redemption RDS` | `mbff`, `abff` | `core` (reserve/commit/release), `camp` (Sweepstakes Entry), `payhub`, `voucher`, `s3` | Publishes `loyalty.redemption.*`; receives partner webhook via Bridge |
 | **`loyalty-campaign`** | Campaign | ✅ `loyalty-campaign RDS` | `mbff`, `abff`, `redm` | — | Publishes `loyalty.campaign.*` |
-| **`loyalty-integration-bridge`** | Integration Bridge (ACL) — **no business state** | — (stateless except Kafka consumer offsets) | (Voucher partner webhook) | — | Consumes `paymenthub.*` / `corebank.*` / `customer.*` / `loyalty.ledger.*`; publishes `loyalty.earn.translated.*` / `loyalty.member.lifecycle.*` / `loyalty.fraud.alert.*` |
+| **`loyalty-integration-bridge`** | Integration Bridge | — | Voucher webhook | — | Consumes ingress and translated events. Publishes canonical events, alerts and voucher outcomes. |
 
 **Notes:**
 
 - **The 8→7 collapse**: Membership and Ledger are 8 bounded contexts but co-deployed as `loyalty-core` because they need same-transaction guarantees (Shared Kernel). Reward + Fulfillment are also co-deployed as `loyalty-redemption` to keep the Saga in-process.
-- **No `loyalty-fraud` container** — fraud detection lives as the Velocity-Anomaly consumer inside `loyalty-integration-bridge`. The Fraud-Ops UI is served by `loyalty-admin-bff`. Both write to / read from `loyalty.fraud.alert.v1` on MSK.
+- **Fraud.** Bridge detects the event. Core persists it for the affected programs. Admin serves authorized fraud operations.
 - **No `loyalty-notification` container** — Loyalty publishes domain events; the Host Bank Platform's `notification-service` is the consumer that fans out to channels ([§6.6 of L1](level-1-system-context.md#66-outbound-notifications)).
 
 ### 4.2 Loyalty-Owned Data Containers
@@ -479,28 +483,28 @@ The Admin BFF is the sole sync entry point for BEP. It fans out to all four core
 - **Program / Rule authoring** → `loyalty-earning` (CRUD on Earn Sources + Rules; dry-run endpoint).
 - **Reward catalogue authoring** → `loyalty-redemption`.
 - **Campaign / Drawing authoring** → `loyalty-campaign`.
-- **Approval requests (adjustments + config activation) + Fraud-Ops console** → `loyalty-core` (the Ledger is where confirmed adjustments land; the 4-eyes runs in BEP's Approval Workflow with Loyalty storing only `bep_approval_ref`; alerts are read back from MSK via the Admin BFF's internal consumer).
+- **Approvals.** Core persists requests and applies adjustments or coordinates activation. The BFF checks role and program scope.
 
 ### 6.4 Earning flow (async)
 
-When a Member generates a qualifying event, the producing system (Payment Hub for card spend / reversals, or Core Banking Adapter for account events from v1.x) publishes a Domain Event on its own MSK topic. **`loyalty-integration-bridge`** is the sole consumer for that topic family; it translates the producer's schema to Loyalty's internal `EarnEvent` and republishes on `loyalty.earn.translated.v1`. **`loyalty-earning`** consumes that, evaluates active Rules, and calls **`loyalty-core`**'s Ledger API (sync REST) to write the Ledger entries. `loyalty-earning` then publishes `loyalty.earning.PointsEarned`, which **the Host Bank Platform's `notification-service`** consumes to notify the Member.
+The bank adapter publishes versioned ingress. Bridge validates and translates it. For bank profiles Earning freezes eligible memberships at the transaction time and prepares the grants for each program. Core records a receipt even for a zero award. Posted grants produce a per-program earned event. A refund can arrive before a receipt and resume when the original target is recorded.
 
-### 6.5 Redemption flow (sync saga + outbound fulfilment)
+### 6.5 Redemption flow and bank settlement
 
-A Member submits a redemption through the Mobile BFF, which calls **`loyalty-redemption`**. The Redemption Saga runs in-process:
+Mobile resolves the customer and program. Redemption persists the order and requests a Core hold.
 
-1. **`loyalty-redemption`** → **`loyalty-core`**: `reserve` Points (writes a `HELD` row in the Reservation table).
+1. Reserve an ordinary `HELD` hold or a protected `RECONCILING` hold for cashback.
 2. The Saga dispatches to the Fulfillment Adapter for the Reward Type:
-   - **Cashback** → `loyalty-redemption` → **Payment Hub** disbursement API (T-03), then `commit`.
-   - **3rd-Party Voucher** → `loyalty-redemption` → **3rd-Party Voucher Provider** (T-11); the partner's completion **webhook lands on `loyalty-integration-bridge`**, which signals the Saga to `commit`. This is the only flow crossing the Host Bank boundary.
+   - **Cashback.** Verify account and step-up in protected mode. Send a single bank order. Look up the original order if its outcome is uncertain.
+   - **Third-party voucher.** Process a signed partner webhook through Bridge. A late delivery after release needs separate review.
    - **Bill-Payment Voucher** → in-process; voucher PDF is written to **S3** and the code is emitted to the Member via `loyalty.redemption.Completed` → notification-service.
    - **Sweepstakes** → `loyalty-redemption` → `loyalty-campaign` to record the Drawing Entry (T-13).
-3. **`loyalty-redemption`** → **`loyalty-core`**: `commit` (turns the `HELD` row into a `Redeemed` Ledger entry) or `release` on failure.
-4. **`loyalty-redemption`** publishes `loyalty.redemption.Completed` or `loyalty.redemption.Failed`.
+3. Commit on success or release on confirmed failure. An uncertain bank transfer remains protected beyond TTL.
+4. Stage `loyalty.redemption.completed.v1` or `loyalty.redemption.failed.v1` at terminal settlement.
 
 ### 6.6 Member lifecycle
 
-`customer.closed.v1` events are consumed by **`loyalty-integration-bridge`** and translated to `loyalty.member.lifecycle.v1`, which **`loyalty-core`** consumes to close the Member (per the Member State Machine, [§3.5](../enterprise-architect.md#35-domain-state-machines)).
+The bank maps a customer closure to lifecycle ingress. Bridge translates the event to `loyalty.member.lifecycle.v1` and Core processes it against the customer’s memberships.
 
 ### 6.7 Outbound notifications
 
@@ -508,15 +512,15 @@ Every customer-visible Loyalty event (`PointsEarned`, `TierChanged`, `TierAtRisk
 
 ### 6.8 Velocity-anomaly / fraud
 
-**`loyalty-integration-bridge`** runs a second streaming consumer over `loyalty.ledger.v1` (the Ledger event stream published by `loyalty-core`), applies windowed velocity rules, and publishes `loyalty.fraud.alert.v1`. **`loyalty-admin-bff`** subscribes to this topic to surface alerts in the Fraud-Ops console; Fraud Ops then suspends Members through the same Admin BFF → `loyalty-core` path used for Manual Adjustments.
+Bridge monitors `loyalty.earn.translated.v1` and publishes `loyalty.fraud.alert.v1`. Core deduplicates by event and member. Admin reads the projection over REST with a required program filter in IAM mode.
 
 ---
 
 ## 7. Cross-References
 
 - **L1 view this decomposes:** [`level-1-system-context.md`](level-1-system-context.md)
-- **Roadmap entry:** [`docs/Digital-Loyalty-Arch.md`](../enterprise-architect.md) §11.2 — this file is the §11.2 deliverable
-- **Component view (next level):** [`docs/Digital-Loyalty-Arch.md`](../enterprise-architect.md) §11.3 — one L3 diagram per high-complexity service (`loyalty-core`, `loyalty-earning`, `loyalty-redemption`, `loyalty-campaign`, `loyalty-integration-bridge`)
-- **Touchpoint register:** [`docs/Digital-Loyalty-Arch.md`](../enterprise-architect.md) §8 — T-01…T-13
-- **Tech stack & deployment topology:** [`docs/Digital-Loyalty-Arch.md`](../enterprise-architect.md) §6.1 / §6.2
-- **Bounded Context Map (DDD):** [`docs/Digital-Loyalty-Arch.md`](../enterprise-architect.md) §4.2.1
+- **Roadmap entry:** [`docs/enterprise-architect.md`](../enterprise-architect.md) §11.2 — this file is the §11.2 deliverable
+- **Component view (next level):** [`docs/enterprise-architect.md`](../enterprise-architect.md) §11.3 — one L3 diagram per high-complexity service (`loyalty-core`, `loyalty-earning`, `loyalty-redemption`, `loyalty-campaign`, `loyalty-integration-bridge`)
+- **Touchpoint register:** [`docs/enterprise-architect.md`](../enterprise-architect.md) §8 — T-01…T-13
+- **Tech stack & deployment topology:** [`docs/enterprise-architect.md`](../enterprise-architect.md) §6.1 / §6.2
+- **Bounded Context Map (DDD):** [`docs/enterprise-architect.md`](../enterprise-architect.md) §4.2.1

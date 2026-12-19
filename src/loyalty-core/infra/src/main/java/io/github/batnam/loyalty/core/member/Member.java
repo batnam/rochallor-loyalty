@@ -87,8 +87,8 @@ public class Member {
 
     /** Written only by {@code BalanceProjection}. */
     public void applyBalanceDelta(long redeemableDelta, long qualifyingDelta) {
-        this.redeemableBalance += redeemableDelta;
-        this.qualifyingBalance += qualifyingDelta;
+        this.redeemableBalance = Math.addExact(this.redeemableBalance, redeemableDelta);
+        this.qualifyingBalance = Math.addExact(this.qualifyingBalance, qualifyingDelta);
         touch();
     }
 

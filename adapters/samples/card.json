@@ -1,0 +1,9 @@
+{
+  "transactionId": "purchase-001",
+  "stage": "SETTLED",
+  "source": "CIF",
+  "externalId": "00123",
+  "occurredAt": "2026-04-01T00:30:00Z",
+  "currency": "VND",
+  "amount": "50000"
+}

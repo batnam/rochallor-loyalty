@@ -1,5 +1,6 @@
 package io.github.batnam.loyalty.campaign.api.dto;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.batnam.loyalty.campaign.campaign.Campaign;
 import io.github.batnam.loyalty.campaign.drawing.Drawing;
@@ -44,16 +45,18 @@ public final class CampaignDtos {
 
     public record DrawingResponse(Long drawingId, Long campaignId, Object prize, Instant entryWindowStart,
                                   Instant entryWindowEnd, Instant drawAt, String selectionStrategy,
-                                  int winnersCount, String status) {
+                                  int winnersCount, String status, Integer entryBudget, Integer entriesPerMember) {
         public static DrawingResponse from(Drawing d, ObjectMapper mapper) {
             return new DrawingResponse(d.getDrawingId(), d.getCampaignId(), readJsonOrNull(d.getPrize(), mapper),
                     d.getEntryWindowStart(), d.getEntryWindowEnd(), d.getDrawAt(),
-                    d.getSelectionStrategy().name(), d.getWinnersCount(), d.getStatus().name());
+                    d.getSelectionStrategy().name(), d.getWinnersCount(), d.getStatus().name(),
+                    d.getEntryBudget(), d.getEntriesPerMember());
         }
     }
 
     public record DrawingCreateRequest(Object prize, Instant entryWindowStart, Instant entryWindowEnd,
-                                       Instant drawAt, String selectionStrategy, Integer winnersCount) {
+                                       @JsonAlias("scheduledAt") Instant drawAt, String selectionStrategy, Integer winnersCount,
+                                       Integer entryBudget, Integer entriesPerMember, Boolean allowMultipleEntries) {
     }
 
     // --- entries (T-13) ------------------------------------------------------
@@ -71,10 +74,10 @@ public final class CampaignDtos {
 
     // --- winners -------------------------------------------------------------
 
-    public record WinnerRecordResponse(Long drawingId, Long memberId, int winnerIndex, String seedHex,
+    public record WinnerRecordResponse(Long winnerId, Long drawingId, Long memberId, int winnerIndex, String seedHex,
                                        Instant drawnAt) {
         public static WinnerRecordResponse from(WinnerRecord w) {
-            return new WinnerRecordResponse(w.getDrawingId(), w.getMemberId(), w.getWinnerIndex(),
+            return new WinnerRecordResponse(w.getWinnerId(), w.getDrawingId(), w.getMemberId(), w.getWinnerIndex(),
                     w.getSeedHex(), w.getDrawnAt());
         }
     }

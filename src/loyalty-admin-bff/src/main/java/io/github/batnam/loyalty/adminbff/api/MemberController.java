@@ -8,6 +8,8 @@ import io.github.batnam.loyalty.adminbff.security.EmployeeIdentity;
 import io.github.batnam.loyalty.adminbff.security.Roles;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -26,9 +28,16 @@ public class MemberController {
         this.members = members;
     }
 
+    @PostMapping("/v2/members/lookup")
+    public List<MemberSummary> lookup(EmployeeIdentity caller, @RequestBody MemberClient.ExternalCustomer identity) {
+        caller.requireAnyRole(Roles.CS_MAKER, Roles.CS_CHECKER, Roles.READONLY);
+        return members.findMembers(identity);
+    }
+
     @GetMapping("/members")
     public List<MemberSummary> findMembers(EmployeeIdentity caller, @RequestParam long customerId) {
         caller.requireAnyRole(Roles.CS_MAKER, Roles.CS_CHECKER, Roles.READONLY);
+        if (customerId < 0) throw new IllegalArgumentException("a non-negative bank CIF is required");
         return members.findMembers(customerId);
     }
 

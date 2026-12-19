@@ -62,10 +62,15 @@ class RuleEngineTest {
     private final EarningProperties props = new EarningProperties(
             new EarningProperties.Topics("loyalty.earn.translated.v1", "loyalty.earning.points_earned.v1"),
             PROGRAM, new EarningProperties.Core("http://core"),
-            new EarningProperties.Outbox(100), new EarningProperties.CapPurge("0 0 3 * * *"));
+            new EarningProperties.Outbox(100), new EarningProperties.CapPurge("0 0 3 * * *"),
+            new EarningProperties.Recovery(20,60,500,24));
 
     private final RuleEngine engine = new RuleEngine(idem, rules, sourceCaps, new DslInterpreter(),
-            caps, ledger, outbox, props);
+            caps, ledger, outbox, props, org.springframework.transaction.support.TransactionOperations.withoutTransaction(),
+            new ObjectMapper().registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule()),
+            mock(io.github.batnam.loyalty.earning.replay.EarnEventLogRepository.class),
+            mock(io.github.batnam.loyalty.earning.policy.PolicyEvaluator.class),
+            mock(io.github.batnam.loyalty.earning.member.MemberResolver.class));
 
     private static final MemberRef MEMBER_REF = new MemberRef(MEMBER, PROGRAM, "ACTIVE", BigDecimal.ONE);
 
@@ -77,6 +82,7 @@ class RuleEngineTest {
     void noSourceCapByDefault() {
         // Default: no Source-Aggregate Cap configured (the seeded-empty production state), so existing
         // behaviour is unchanged. Tests that exercise the cap override this stub.
+        when(idem.delivered(anyString(), anyLong())).thenReturn(1);
         when(sourceCaps.findForSource(anyLong(), anyString())).thenReturn(Optional.empty());
     }
 
@@ -88,7 +94,7 @@ class RuleEngineTest {
     private ActiveRule rule(long ruleId, String dsl) {
         try {
             JsonNode node = MAPPER.readTree(dsl);
-            return new ActiveRule(ruleId, DslParser.parse(node));
+            return new ActiveRule(ruleId, 1, DslParser.parse(node));
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }
@@ -101,10 +107,9 @@ class RuleEngineTest {
     @Test
     void happyPathWritesLedgerEntryEnqueuesEventAndRecordsIdempotency() {
         List<ActiveRule> active = List.of(rule(7L, RATE_RULE));
-        when(idem.existsById("evt-1")).thenReturn(false);
         when(rules.findActiveForSource(eq(PROGRAM), eq("CARD_SPEND"), any())).thenReturn(active);
         when(caps.tryConsume(anyLong(), anyLong(), anyLong(), any(), anyLong(), any())).thenReturn(true);
-        when(ledger.appendEarned(any(), anyString())).thenReturn(100L);
+        when(ledger.postEvent(any())).thenReturn(List.of(100L));
 
         EarnResult result = engine.process(event("evt-1"), MEMBER_REF);
 
@@ -113,10 +118,12 @@ class RuleEngineTest {
         assertThat(result.totalRedeemableDelta()).isEqualTo(2);   // 25000/10000 floored
 
         ArgumentCaptor<LedgerEarnRequest> req = ArgumentCaptor.forClass(LedgerEarnRequest.class);
-        verify(ledger).appendEarned(req.capture(), eq("evt-1:7"));
+        verify(ledger).postEvent(req.capture());
+        assertThat(req.getValue().amount()).isEqualByComparingTo("25000");
+        assertThat(req.getValue().grants().getFirst().proportional()).isTrue();
         assertThat(req.getValue().memberId()).isEqualTo(MEMBER);
-        assertThat(req.getValue().sourceRef()).isEqualTo("evt-1:7");
-        assertThat(req.getValue().redeemableDelta()).isEqualTo(2);
+        assertThat(req.getValue().grants().getFirst().sourceRef()).isEqualTo("evt-1:7");
+        assertThat(req.getValue().grants().getFirst().redeemableDelta()).isEqualTo(2);
         assertThat(req.getValue().currency()).isEqualTo("USD");
 
         verify(outbox).enqueue(anyString(), eq("PointsEarned"), anyString(), eq(String.valueOf(MEMBER)), any());
@@ -125,13 +132,14 @@ class RuleEngineTest {
 
     @Test
     void replayShortCircuitsBeforeAnyRuleWork() {
-        when(idem.existsById("evt-dup")).thenReturn(true);
+        when(idem.findByEventIdOrderByProgramId("evt-dup"))
+                .thenReturn(List.of(IdempotencyKey.of("evt-dup", MEMBER, PROGRAM, null, "{}")));
 
         EarnResult result = engine.process(event("evt-dup"), MEMBER_REF);
 
         assertThat(result.replayed()).isTrue();
         verify(rules, never()).findActiveForSource(anyLong(), anyString(), any());
-        verify(ledger, never()).appendEarned(any(), anyString());
+        verify(ledger, never()).postEvent(any());
         verify(outbox, never()).enqueue(anyString(), anyString(), anyString(), anyString(), any());
         verify(idem, never()).save(any());
     }
@@ -142,11 +150,9 @@ class RuleEngineTest {
             {"dslVersion":1,"earnSource":"CARD_SPEND",
              "rows":[{"when":{"amount":"*"},"earn":{"type":"FIXED","points":50}}]}""";
         List<ActiveRule> active = List.of(rule(7L, RATE_RULE), rule(8L, fixed50));
-        when(idem.existsById("evt-2")).thenReturn(false);
         when(rules.findActiveForSource(eq(PROGRAM), eq("CARD_SPEND"), any())).thenReturn(active);
         when(caps.tryConsume(anyLong(), anyLong(), anyLong(), any(), anyLong(), any())).thenReturn(true);
-        when(ledger.appendEarned(any(), eq("evt-2:7"))).thenReturn(100L);
-        when(ledger.appendEarned(any(), eq("evt-2:8"))).thenReturn(101L);
+        when(ledger.postEvent(any())).thenReturn(List.of(100L, 101L));
 
         EarnResult result = engine.process(event("evt-2"), MEMBER_REF);
 
@@ -157,14 +163,13 @@ class RuleEngineTest {
     @Test
     void capExhaustionDropsTheFireButStillRecordsIdempotency() {
         List<ActiveRule> active = List.of(rule(7L, RATE_RULE));
-        when(idem.existsById("evt-3")).thenReturn(false);
         when(rules.findActiveForSource(eq(PROGRAM), eq("CARD_SPEND"), any())).thenReturn(active);
         when(caps.tryConsume(anyLong(), anyLong(), anyLong(), any(), anyLong(), any())).thenReturn(false);
 
         EarnResult result = engine.process(event("evt-3"), MEMBER_REF);
 
         assertThat(result.entryIds()).isEmpty();
-        verify(ledger, never()).appendEarned(any(), anyString());
+        verify(ledger).postEvent(org.mockito.ArgumentMatchers.argThat(batch -> batch.grants().isEmpty()));
         verify(outbox, never()).enqueue(anyString(), anyString(), anyString(), anyString(), any());
         verify(idem).save(any(IdempotencyKey.class));   // event WAS processed — replay must short-circuit next time
     }
@@ -182,11 +187,11 @@ class RuleEngineTest {
     void sourceAggregateCapBoundsCumulativeAwardAcrossRulesAndEvents() {
         List<ActiveRule> active = List.of(rule(7L, FIXED_700), rule(8L, FIXED_700));
         SourceCapConfig cap = new SourceCapConfig(-1L, 1000L, null, null);
-        when(idem.existsById(anyString())).thenReturn(false);
         when(rules.findActiveForSource(eq(PROGRAM), eq("CARD_SPEND"), any())).thenReturn(active);
         when(sourceCaps.findForSource(PROGRAM, "CARD_SPEND")).thenReturn(Optional.of(cap));
         when(caps.tryConsume(anyLong(), anyLong(), anyLong(), any(), anyLong(), any())).thenReturn(true);
-        when(ledger.appendEarned(any(), anyString())).thenReturn(1L);
+        when(ledger.postEvent(any())).thenAnswer(invocation -> invocation.<LedgerEarnRequest>getArgument(0)
+                .grants().stream().map(grant -> 1L).toList());
 
         // Mocked source-cap drawdown against a shared 1000-point daily budget.
         long[] budget = {1000L};
@@ -215,11 +220,10 @@ class RuleEngineTest {
     @Test
     void noSourceCapConfiguredLeavesBehaviourUnchanged() {
         List<ActiveRule> active = List.of(rule(7L, FIXED_700), rule(8L, FIXED_700));
-        when(idem.existsById("evt-nocap")).thenReturn(false);
         when(rules.findActiveForSource(eq(PROGRAM), eq("CARD_SPEND"), any())).thenReturn(active);
         when(sourceCaps.findForSource(PROGRAM, "CARD_SPEND")).thenReturn(Optional.empty());
         when(caps.tryConsume(anyLong(), anyLong(), anyLong(), any(), anyLong(), any())).thenReturn(true);
-        when(ledger.appendEarned(any(), anyString())).thenReturn(1L);
+        when(ledger.postEvent(any())).thenReturn(List.of(1L));
 
         EarnResult r = engine.process(event("evt-nocap"), MEMBER_REF);
 
@@ -236,9 +240,8 @@ class RuleEngineTest {
          "rows":[{"when":{"amount":"*"},"earn":{"type":"FIXED","points":100}}]}""";
 
     private void stubHappyPath(String eventId) {
-        when(idem.existsById(eventId)).thenReturn(false);
         when(caps.tryConsume(anyLong(), anyLong(), anyLong(), any(), anyLong(), any())).thenReturn(true);
-        when(ledger.appendEarned(any(), anyString())).thenReturn(1L);
+        when(ledger.postEvent(any())).thenReturn(List.of(1L));
     }
 
     /** A tierMultiplier rule with the member's 2.0 multiplier doubles the award (100 -> 200). */

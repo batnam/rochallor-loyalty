@@ -3,6 +3,7 @@ package io.github.batnam.loyalty.core.domain.tier;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -55,5 +56,14 @@ class QualifyingWindowsTest {
         Instant start = QualifyingWindows.windowStart("CALENDAR_YEAR", NOW).orElseThrow();
         assertThat(start.atZone(ZoneOffset.UTC).getDayOfYear()).isEqualTo(1);
         assertThat(start.atZone(ZoneOffset.UTC).getHour()).isZero();
+    }
+
+    @Test
+    void yearStartsAtBankMidnight() {
+        Instant midnight = Instant.parse("2025-12-31T17:00:00Z");
+        ZoneId zone = ZoneId.of("Asia/Bangkok");
+        assertThat(QualifyingWindows.windowStart("CALENDAR_YEAR", midnight, zone)).contains(midnight);
+        assertThat(QualifyingWindows.windowStart("CALENDAR_YEAR", midnight.minusSeconds(1), zone))
+                .contains(Instant.parse("2024-12-31T17:00:00Z"));
     }
 }

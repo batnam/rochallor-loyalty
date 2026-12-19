@@ -12,6 +12,7 @@ import io.github.batnam.loyalty.core.ledger.EntryType;
 import io.github.batnam.loyalty.core.ledger.LedgerService;
 import io.github.batnam.loyalty.core.member.Member;
 import io.github.batnam.loyalty.core.member.MemberRepository;
+import io.github.batnam.loyalty.core.member.MemberStatus;
 import io.github.batnam.loyalty.core.outbox.OutboxRelay;
 import io.github.batnam.loyalty.core.program.Program;
 import io.github.batnam.loyalty.core.program.ProgramRepository;
@@ -22,6 +23,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Objects;
 
 /**
  * Reservation Manager — orchestrates the two-phase redemption flow (CONTEXT.md "Redemption",
@@ -65,13 +67,45 @@ public class ReservationManager {
     @Transactional
     public Reservation reserve(long memberId, long programId, long points, Long rewardId,
                                Integer ttlSeconds, String idempotencyKey) {
-        if (idempotencyKey != null) {
-            var existing = reservations.findByIdempotencyKey(idempotencyKey);
-            if (existing.isPresent()) return existing.get();
+        return reserve(memberId, programId, points, rewardId, ttlSeconds, idempotencyKey, null);
+    }
+
+    /** Hold and protect atomically. Only this order may later settle these points. */
+    @Transactional
+    public Reservation reserveCashback(long memberId, long customerId, long programId, long points,
+                                       Long rewardId, Integer ttlSeconds, String orderId) {
+        if (orderId == null || orderId.isBlank() || orderId.length() > 119) {
+            throw CoreException.badRequest("INVALID_ORDER", "cashback order ID required");
         }
-        // Member lock unchanged: read the balance under the Member's pessimistic lock.
+        return reserve(memberId, programId, points, rewardId, ttlSeconds, "cashback:" + orderId, customerId);
+    }
+
+    private Reservation reserve(long memberId, long programId, long points, Long rewardId,
+                                Integer ttlSeconds, String idempotencyKey, Long customerId) {
+        if (points <= 0 || (ttlSeconds != null && ttlSeconds <= 0)) {
+            throw CoreException.badRequest("INVALID_RESERVATION", "points and TTL must be positive");
+        }
+        // Serialise same-member retries before checking the key or computing available points.
         Member member = members.findByIdForUpdate(memberId)
                 .orElseThrow(() -> CoreException.notFound("MEMBER_NOT_FOUND", "unknown memberId=" + memberId));
+
+        if (customerId != null && !customerId.equals(member.getCustomerId())) {
+            throw CoreException.conflict("CUSTOMER_MISMATCH", "member belongs to another customer");
+        }
+        if (idempotencyKey != null) {
+            var existing = reservations.findByIdempotencyKey(idempotencyKey);
+            if (existing.isPresent()) {
+                Reservation held = existing.get();
+                if (held.memberId() != memberId || held.programId() != programId || held.points() != points
+                        || !Objects.equals(held.rewardId(), rewardId)) {
+                    throw CoreException.conflict("IDEMPOTENCY_CONFLICT", "key belongs to another reservation");
+                }
+                return held;
+            }
+        }
+        if (!member.getProgramId().equals(programId) || member.getStatus() != MemberStatus.ACTIVE) {
+            throw CoreException.conflict("MEMBER_INACTIVE", "active membership required for redemption");
+        }
 
         // T&Cs re-acceptance gate (CONTEXT.md "T&Cs Version"): a Member behind on the current version
         // cannot redeem — in grace (earn still allowed) and after the window both forbid redeem.
@@ -96,8 +130,18 @@ public class ReservationManager {
         Instant heldUntil = Instant.now().plus(ttl, ChronoUnit.SECONDS);
         Reservation r = reservations.save(
                 Reservation.hold(memberId, programId, points, rewardId, idempotencyKey, heldUntil));
+        if (customerId != null) {
+            r.protectCashback();
+            r = reservations.save(r);
+        }
         log.debug("reserved reservationId={} memberId={} points={}", r.reservationId(), memberId, points);
         return r;
+    }
+
+    @Transactional(readOnly = true)
+    public Reservation cashbackHold(String orderId) {
+        return reservations.findByIdempotencyKey("cashback:" + orderId)
+                .orElseThrow(() -> CoreException.notFound("RESERVATION_NOT_FOUND", "unknown payout order"));
     }
 
     /** Outcome of a commit: the committed reservation plus the Redeemed Ledger entry it wrote. */
@@ -107,16 +151,41 @@ public class ReservationManager {
     /** Phase 2a — commit: write the {@code Redeemed} Ledger entry. Idempotent on the reservation. */
     @Transactional
     public CommitResult commit(long reservationId, String externalRef) {
+        return commit(reservationId, externalRef, null);
+    }
+
+    /** A tier boost must grant qualifying points in the very same transaction as the debit. */
+    @Transactional
+    public CommitResult commit(long reservationId, String externalRef, Long qualifyingDelta) {
+        return commit(reservationId, externalRef, qualifyingDelta, null);
+    }
+
+    @Transactional
+    public CommitResult commit(long reservationId, String externalRef, Long qualifyingDelta, String orderId) {
         Reservation r = reservations.findForUpdate(reservationId)
                 .orElseThrow(() -> CoreException.notFound("RESERVATION_NOT_FOUND", "id=" + reservationId));
-        if (r.isCommitted()) {
-            return new CommitResult(r, null);   // idempotent replay (entry id was returned on the first commit)
+        if (orderId != null && (qualifyingDelta != null || externalRef == null || externalRef.isBlank())) {
+            throw CoreException.badRequest("INVALID_SETTLEMENT", "cashback requires a payment reference only");
         }
-        if (!r.isHeld()) {
+        checkOrder(r, orderId);
+        if (r.isCommitted()) {
+            return new CommitResult(r, ledger.redeemedEntryId("reservation-" + reservationId));
+        }
+        if (!r.isHeld() && !r.isReconciling()) {
             throw CoreException.conflict("RESERVATION_NOT_HELD", "status=" + r.status());
         }
+        if (r.isHeld() && !r.heldUntil().isAfter(Instant.now())) {
+            throw CoreException.conflict("RESERVATION_EXPIRED", "reservation expired before commit");
+        }
+        if (qualifyingDelta != null && qualifyingDelta <= 0) {
+            throw CoreException.badRequest("INVALID_TIER_BOOST", "qualifyingDelta must be positive");
+        }
         AppendResult redeemed = ledger.appendRedeemed(
-                r.memberId(), r.programId(), r.points(), "reservation-" + reservationId);
+                r.memberId(), r.programId(), r.points(), "reservation-" + reservationId, r.createdAt());
+        if (qualifyingDelta != null) {
+            ledger.appendEarn(r.memberId(), r.programId(), "tierboost-reservation-" + reservationId,
+                    qualifyingDelta, 0, "TIER_BOOST", null, Instant.now());
+        }
         r.commit(externalRef);
         reservations.save(r);
         outbox.enqueue("ledger", "loyalty.ledger.RedemptionCommitted", ledgerTopic,
@@ -131,12 +200,25 @@ public class ReservationManager {
     /** Phase 2b — release: restore the hold, no Ledger entry. Idempotent. Also used by the TTL Sweeper. */
     @Transactional
     public Reservation release(long reservationId, String reason) {
+        return release(reservationId, reason, null);
+    }
+
+    private static void checkOrder(Reservation r, String orderId) {
+        if (r.isReconciling() && orderId == null
+                || orderId != null && (!("cashback:" + orderId).equals(r.idempotencyKey()) || r.isHeld())) {
+            throw CoreException.conflict("ORDER_MISMATCH", "cashback order does not match the reservation");
+        }
+    }
+
+    @Transactional
+    public Reservation release(long reservationId, String reason, String orderId) {
         Reservation r = reservations.findForUpdate(reservationId)
                 .orElseThrow(() -> CoreException.notFound("RESERVATION_NOT_FOUND", "id=" + reservationId));
+        checkOrder(r, orderId);
         if (r.isReleased()) {
             return r;   // idempotent replay
         }
-        if (!r.isHeld()) {
+        if (!r.isHeld() && !r.isReconciling()) {
             throw CoreException.conflict("RESERVATION_NOT_HELD", "status=" + r.status());
         }
         r.release();

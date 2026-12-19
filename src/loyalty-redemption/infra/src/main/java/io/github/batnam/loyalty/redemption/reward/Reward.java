@@ -78,8 +78,31 @@ public class Reward {
         return r;
     }
 
+    @Column(name = "activation_request_id")
+    private Long activationRequestId;
+
+    public Long getActivationRequestId() { return activationRequestId; }
+
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "activation_receipts", nullable = false)
+    private java.util.Map<String, Integer> activationReceipts = new java.util.HashMap<>();
+
+    public Integer approvedRevision(Long requestId) {
+        return activationReceipts.get(requestId.toString());
+    }
+
+    public void recordActivation(Long requestId) {
+        activationReceipts.put(requestId.toString(), rewardRevision);
+        activationRequestId = requestId;
+    }
+
     public void activate() { this.status = RewardStatus.ACTIVE; }
     public void archive() { this.status = RewardStatus.ARCHIVED; }
+
+    public void pauseForRevision(Long newCost) {
+        status = RewardStatus.DRAFT;
+        changePointCost(newCost == null ? pointCost : newCost);
+    }
 
     public void changePointCost(long newCost) {
         this.pointCost = newCost;

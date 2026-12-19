@@ -2,15 +2,19 @@ package io.github.batnam.loyalty.campaign.api;
 
 import io.github.batnam.loyalty.campaign.api.dto.CampaignDtos.DrawingEntryRequest;
 import io.github.batnam.loyalty.campaign.api.dto.CampaignDtos.DrawingEntryResponse;
+import io.github.batnam.loyalty.campaign.drawing.DrawingEntryRepository.MemberEntry;
 import io.github.batnam.loyalty.campaign.drawing.EntryService;
 import io.github.batnam.loyalty.campaign.drawing.EntryService.RecordResult;
 import io.github.batnam.loyalty.campaign.error.CampaignException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
+
+import java.util.List;
 
 /**
  * Entries API (loyalty-campaign.yaml, tag Entries / T-13). The single T-13 surface: called by
@@ -25,6 +29,11 @@ public class EntryController {
 
     public EntryController(EntryService entries) {
         this.entries = entries;
+    }
+
+    @GetMapping("/members/{memberId}/programs/{programId}/drawing-entries")
+    public List<MemberEntry> list(@PathVariable long memberId, @PathVariable long programId) {
+        return entries.listByMember(memberId, programId);
     }
 
     @PostMapping("/drawings/{drawingId}/entries")

@@ -18,8 +18,6 @@ admin-bff:
     base-url: ${REDEMPTION_BASE_URL:http://localhost:8083}
   campaign:
     base-url: ${CAMPAIGN_BASE_URL:http://localhost:8084}
-  bridge:
-    base-url: ${BRIDGE_BASE_URL:http://localhost:8085}
 
 logging:
   level:

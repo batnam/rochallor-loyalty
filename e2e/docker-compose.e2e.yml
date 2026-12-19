@@ -1,7 +1,4 @@
-# E2E overlay for the base src/docker-compose.yml. Adds a single WireMock container that
-# stands in for the two external systems loyalty-redemption calls (Host Bank Payment Hub and
-# the 3rd-party voucher partner), and points redemption's base-url env vars at it. The base
-# stack stays untouched — `docker compose up` for plain local dev is unaffected.
+# The E2E stack isolates the bank statement from Loyalty and preserves WireMock for the original journey.
 #
 # Run (the pytest harness does this for you):
 #   E2E_WIREMOCK_MAPPINGS=<abs path to e2e/wiremock/mappings> \
@@ -11,9 +8,26 @@
 # E2E_WIREMOCK_MAPPINGS is an ABSOLUTE path injected by the test so the bind mount is immune to
 # Compose's first-file-wins relative-path resolution when layering files from two directories.
 
-name: rochallor-loyalty-platform
+name: rochallor-loyalty-e2e
 
 services:
+  core-proxy:
+    image: python:3.12-slim
+    command: ["python", "/core_proxy.py"]
+    volumes:
+      - ../e2e/core_proxy.py:/core_proxy.py:ro
+    ports:
+      - "127.0.0.1:9302:8080"
+
+  payment-hub:
+    image: python:3.12-slim
+    command: ["python", "/payment_hub.py"]
+    volumes:
+      - ../e2e/payment_hub.py:/payment_hub.py:ro
+      - statement:/data
+    ports:
+      - "127.0.0.1:9301:8080"
+
   wiremock:
     image: wiremock/wiremock:3.9.1
     command: ["--port", "8080", "--verbose"]
@@ -22,11 +36,42 @@ services:
     ports:
       - "9300:8080"
 
+  loyalty-integration-bridge:
+    environment:
+      BRIDGE_VELOCITY_MAXEARNSPERWINDOW: "2"
+
+  loyalty-earning:
+    environment:
+      SPRING_FLYWAY_LOCATIONS: classpath:db/migration,filesystem:/fixtures
+    volumes:
+      - ../e2e/fixtures/earning:/fixtures:ro
+
+  loyalty-core:
+    environment:
+      CORE_RESERVATION_SWEEP_DELAY: PT1S
+
+  loyalty-campaign:
+    environment:
+      CAMPAIGN_SCHEDULER_POLL_CRON: "*/2 * * * * *"
+
   loyalty-redemption:
     # Merges onto the base service's environment (Compose unions mapping-type fields).
     environment:
-      PAYMENT_HUB_BASE_URL: http://wiremock:8080
+      REDEMPTION_OUTBOX_INITIAL_DELAY: PT15S
+      REDEMPTION_RESERVATION_TTL_SECONDS: "12"
+      REDEMPTION_CASHBACK_RETRY_DELAY: PT2S
+      REDEMPTION_CASHBACK_POLL: PT1S
+      REDEMPTION_CASHBACK_ACCOUNT_KEY: synthetic-test-only-cashback-key
+      CORE_BASE_URL: http://core-proxy:8080
+      PAYMENT_HUB_BASE_URL: http://payment-hub:8080
       VOUCHER_PARTNER_BASE_URL: http://wiremock:8080
     depends_on:
+      core-proxy:
+        condition: service_started
       wiremock:
         condition: service_started
+      payment-hub:
+        condition: service_started
+
+volumes:
+  statement:

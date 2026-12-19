@@ -1,7 +1,10 @@
 # Rochallor Loyalty Platform — Threat Model (STRIDE)
 
-> **Artifact §11.4** of [`enterprise-architect.md`](../enterprise-architect.md#114-supporting-artifacts-to-build).
-> STRIDE analysis of the platform with a deliberate focus on the **points-fraud surface** (Points are money-equivalent value; the bank funds them from interchange/float under a zero-fee model — [R5](../enterprise-architect.md#10-risks--cross-team-dependencies)). Builds on the Security Reference Architecture ([§7.1](../enterprise-architect.md#71-security-reference-architecture)) and Fraud & Audit ([§7.4](../enterprise-architect.md#74-fraud--audit)).
+**Implementation boundary.** The threat diagram shows the target bank environment. The [lab](../deployments/README.md) uses synthetic IAM only in protected runs. Its default stack trusts fixtures. Do not expose local ports, internal APIs, debug controls or secret material to other networks. Production IAM, service authentication, access policies, certificates, archive controls and incident response require bank validation.
+
+
+> **Artifact §10.4** of [`enterprise-architect.md`](../enterprise-architect.md#104-supporting-artifacts-to-build).
+> STRIDE analysis of the platform with a deliberate focus on the **points-fraud surface** (Points are money-equivalent value; the bank funds them from interchange/float under a zero-fee model — [R5](../enterprise-architect.md#9-risks-cross-team-dependencies)). Builds on the Security Reference Architecture ([§7.1](../enterprise-architect.md#71-security-reference-architecture)) and Fraud & Audit ([§7.4](../enterprise-architect.md#74-fraud-audit)).
 
 ---
 
@@ -104,7 +107,7 @@ ABFF --> CORE
 ABFF --> EARN
 ABFF --> REDM
 ABFF --> CAMP
-EARN --> CORE : POST /ledger/earn
+EARN --> CORE : POST /ledger/earn-events
 REDM --> CORE : reserve/commit/release
 MBFF ..> HBP : tx-PIN step-up, display-name
 MBFF ..> HBP
@@ -143,13 +146,13 @@ REDM ..> PART : voucher provision (outbound)
 
 | EP | Entry point | Trust boundary | Authn |
 |---|---|---|---|
-| EP1 | Mobile BFF `/api/loyalty/mobile/*` | TB1→TB2 | Customer JWT (retail-banking realm) |
-| EP2 | Admin BFF `/api/loyalty/admin/*` | TB1→TB2 | Employee JWT + role (business-employee-portal realm) |
+| EP1 | Mobile BFF | TB1→TB2 | Bank context, exact identity headers, program membership and status ownership |
+| EP2 | Admin BFF | TB1→TB2 | Bank employee context, roles and program grants |
 | EP3 | `paymenthub.*` topics (earn/reversal) | TB5→TB4→Bridge | Topic ACL; producer-owned, stable `eventId` |
 | EP4 | `corebank.*` topics | TB5→TB4→Bridge | Topic ACL |
 | EP5 | `customer.closed.v1` | TB5→TB4→Bridge | Topic ACL |
 | EP6 | Partner voucher webhook | TB6→Bridge | HMAC signature |
-| EP7 | Inter-service REST (`/ledger/earn`, `/reservations/*`) | within TB2 | mTLS + service identity |
+| EP7 | Internal REST | Within TB2 | Enforce private routing and authenticated transport in the target deployment |
 | EP8 | Program-lifecycle migration | out-of-band (PR + deploy) | GitLab review + Platform team + Legal sign-off |
 
 ---
@@ -158,8 +161,8 @@ REDM ..> PART : voucher provision (outbound)
 
 | Element | S | T | R | I | D | E |
 |---|---|---|---|---|---|---|
-| **Mobile BFF** (EP1) | JWT | input validation, idempotency | ledger trail | own-data only | rate-limit, P9 degrade | scope to JWT member |
-| **Admin BFF** (EP2) | JWT | BEP approval on writes | audit log + `bep_approval_ref` | role + Program scope | rate-limit | BEP Approval Workflow |
+| **Mobile BFF** (EP1) | Bank IAM | Header matching and idempotency | Ledger trail | Scoped member | Rate limits planned | Step-up for protected cashback |
+| **Admin BFF** (EP2) | Bank IAM | Independent decision proof | Actor and public reference | Program scope | Rate limits planned | Role and program checks |
 | **Integration Bridge** (EP3–6) | topic ACL / HMAC | schema-validate→DLQ, pure translators | — | — | DLQ, idempotent producer, velocity degraded | ACL: consume-only on external topics |
 | **loyalty-core / Ledger** (A1) | mTLS | append-only + immutability trigger, `UNIQUE(source_ref,entry_type)` | immutable ledger | balances not PII | advisory-lock expiry | single-writer (P5) |
 | **loyalty-earning** (A3) | mTLS | DSL schema-validation, caps | rule audit log | — | consumer-lag alert | no Drools/Groovy |
@@ -174,17 +177,17 @@ Likelihood/Impact/Risk ∈ {L, M, H, C}. "Control" cites the existing mitigation
 
 | ID | STRIDE | Threat | Element | Existing control | Residual | Recommendation |
 |---|---|---|---|---|---|---|
-| **T-01** | Spoofing | Forged/replayed customer JWT redeems on another member | EP1 | Authentication Service JWT validation at GW; member derived from `sub` (never path) | L | Enforce short token TTL + audience binding; reject `memberId` in client payloads (already designed) |
-| **T-02** | Tampering | Replayed earn event double-credits Points | EP3 / A1 | `eventId` idempotency; `UNIQUE(source_ref, entry_type)` makes re-insert a no-op | L | Monitor duplicate-`eventId` rate as a fraud signal |
+| **T-01** | Spoofing | A customer accesses another member’s order | EP1 | Match the verified external identity and program, then check ownership | L | Verify the bank’s issuer and expiry settings during onboarding |
+| **T-02** | Tampering | Replay creates extra awards | EP3 / A1 | Source comparison, frozen target set, pending delivery and ledger receipts | L | Alert on conflicting reuse of an event ID |
 | **T-03** | Tampering | Forged `CardSpendPosted` injected to MSK to mint Points | EP3 / A1 | **Network-internal MSK + IAM/mTLS/SASL-SCRAM + topic ACLs**; damage bounded by caps; velocity + async settlement reconciliation | L | Decided posture: detective-first with a documented escalate-to-signing trigger; CI cross-tenant ACL test (R6) |
 | **T-04** | Tampering | Malicious/buggy Earning Rule double-credits every Member | A3 | Constrained DSL, schema-validated at save, no code execution; dry-run sandbox | M | Rule activation is **approval-gated via BEP**; Finance approval on cost-per-point-affecting rules (R5) |
-| **T-05** | Elevation | Compromised CS account drains/balloons balances | EP2 / A4 | Approval delegated to **BEP's Approval Workflow** — 4-eyes, Job Roles, caps; Loyalty applies only on a hardened `confirm` (mTLS + BEP assertion) | L | Harden the confirm seam (T-22 / DD-9); alert on adjustment volume per actor; periodic access recert |
+| **T-05** | Elevation | Compromised CS account raises an unauthorized adjustment | EP2 / A4 | Separate actors, scoped roles, verified decision in IAM mode | M | Review unusual operator activity and bank limits |
 | **T-06** | Elevation | Approver self-approves via two accounts (collusion) | EP2 / A4 | BEP Job Roles + segregation-of-duties in its Approval Workflow | M | SoD review; anomaly detection on approver pairing frequency (in BEP) |
 | **T-07** | Tampering | Direct UPDATE/DELETE of `point_ledger` to rewrite history | A1/A5 | **`trg_point_ledger_immutable`** rejects UPDATE/DELETE (validated); append-only (P5) | L | Restrict RDS write grants; alert on DDL/trigger changes |
 | **T-08** | Tampering | Reservation race → oversell limited-stock reward / over-spend | A1 | Atomic point+inventory decrement in one txn; `effective_balance` check; `CHECK(remaining≤total)` | L | Load-test concurrent redeem on a single reward |
 | **T-09** | Spoofing | Forged partner webhook commits a redemption never fulfilled | EP6 | HMAC signature verification; schema-validate→DLQ | M | **HMAC key rotation** policy + replay window (nonce/timestamp); reconcile against partner job state |
-| **T-10** | Elevation | Step-up bypass on high-value redemption | EP1 | `X-Step-Up-Token` required; `403 STEP_UP_REQUIRED` (§7.1) | M | Server-side enforce threshold (never trust client); bind step-up token to the specific redemption + amount |
-| **T-11** | Tampering | "Spend-fast-after-refund" — redeem before clawback lands | A1 | Negative balance allowed; redemption blocked while `<0`; core-driven clawback writes the full original amount | L | Monitor refund→redeem timing; the invariant already removes the economic gain |
+| **T-10** | Elevation | Reuse of a step-up proof for another cashback order | EP1 | Verify owner, account, customer, quote and single-order use in IAM mode | M | Test the bank provider’s revocation and expiry behavior |
+| **T-11** | Tampering | Redemption before a delayed refund | A1 | Apply incremental reversals to original grants, block overspending | L | Monitor time to reconcile and investigate missing original transactions |
 | **T-12** | Tampering | Sweepstakes winner selection manipulated | A5 | `SEEDED_RNG`/`WEIGHTED` draws are seed-replayable (`winner_record{seed_hex,winner_index}` + HMAC secret + frozen entry order/weights); `FIRST_N` is arrival-deterministic (no seed); `winner_record` immutable + tamper-evident | M | Protect/rotate the HMAC seed secret (KMS); publish verification procedure; separate seed custody from operators; freeze `WEIGHTED` weights at entry |
 | **T-13** | Spoofing | Duplicate sweepstakes entries to inflate win odds | CAMP | `UNIQUE(idempotency_key)`; `(drawing_id, member_id)` uniqueness unless multi-entry configured | L | Default single-entry; cap entries per member per drawing |
 | **T-14** | Repudiation | Admin denies making a config/adjustment change | A5 | Per-service audit log `{actor, action, before/after}` ≥7yr, **hash-chained + DB-immutable, nightly-sealed to S3 Object Lock WORM with a chain-divergence verifier**; `approval_request` + `bep_approval_ref` link approved changes; BEP holds the approver identity | L | **Resolved (G1).** Residual: the GOVERNANCE-bypass principal — SCP-restrict + CloudTrail-alert; escalate to COMPLIANCE + KMS-signed checkpoints if insider risk rises |
@@ -195,7 +198,8 @@ Likelihood/Impact/Risk ∈ {L, M, H, C}. "Control" cites the existing mitigation
 | **T-19** | Elevation | BEP creates a Program (mint a new currency) without authority | EP8 | **No BEP path** — Program create is a migration; Legal sign-off for `AUTO_ENROLL_*` | L | Keep migration-only; PR template enforces Legal gate |
 | **T-20** | Tampering | Poison message wedges a Bridge consumer | EP3–6 | Per-topic DLQ on schema-validation failure (Bridge L3) | L | Alert on DLQ growth; poison-pill quarantine runbook |
 | **T-21** | Tampering | Multi-Program broadcast abuse — one swipe earns excessively across N programs | A1/A3 | Per-Program independent caps; Source-Aggregate + Per-Member daily caps (§7.4) | M | Cross-program aggregate cost monitor (R5); cap tuning per program |
-| **T-22** | Spoofing / Elevation | Forged/replayed BEP→Loyalty `confirm` applies an *unapproved* change (the new trust boundary created by delegating maker-checker to BEP) | EP2 (`confirm`) | mTLS service identity + a verifiable BEP approval assertion; `confirm` idempotent on `requestId` | M | Specify the assertion + verification in detailed design (DD-9); this seam **replaced** Loyalty-internal 4-eyes, so it carries that weight |
+| **T-22** | Spoofing / elevation | Unauthorized activation or changed draft | EP2 | Independent checker, bound proof in protected mode, expected version and owner receipt | M | Verify production BEP integration and investigate `REVIEW` |
+| **T-23** | Integrity | A lost payment response prompts a duplicate payout or premature release | A1 | Durable order ID, protected hold, status lookup and separate bank evidence | M | Reconcile the original order before closing a case |
 
 ---
 
@@ -203,13 +207,13 @@ Likelihood/Impact/Risk ∈ {L, M, H, C}. "Control" cites the existing mitigation
 
 The earn → ledger → redeem → clawback lifecycle is the crown-jewel fraud surface. Walking it by phase:
 
-**Earn-side.** The two ways to mint illegitimate Points are (a) **forge/replay an earn event** — countered by topic ACLs (T-03), `eventId` idempotency, and the `UNIQUE(source_ref, entry_type)` ledger constraint (T-02); and (b) **tamper an Earning Rule** so legitimate events over-credit — countered by the constrained DSL with no code execution and save-time schema validation (T-04). The residual earn risks are now **contained**: producer-identity spoofing is bounded by the network-internal MSK + IAM/mTLS/SASL-SCRAM + caps + velocity + async reconciliation posture, and **rule activation is approval-gated via BEP**. Caps (Source-Aggregate, Per-Rule, Per-Member daily) bound the blast radius of any earn exploit and the multi-program broadcast case (T-21).
+**Earn.** Apply the bank’s enrollment interval at transaction time. Preserve the source ID, amount, currency, customer and timestamp. Reuse the original grants on retry. Profile changes cannot create eligibility for an already resolved source.
 
-**Redeem-side.** Two-phase redemption (P6) plus mandatory idempotency keys neutralise duplicate-redeem on retry. The real risks are **reservation races/oversell** (atomic point+inventory decrement, T-08) and **step-up bypass** on high-value redemptions — the threshold must be enforced server-side and the step-up token bound to the specific redemption/amount (T-10). Negative balances are allowed by design; redemption is blocked while `< 0`, which removes the economic gain from the spend-fast-after-refund exploit (T-11).
+**Redeem.** Verify the customer, beneficiary account and exact reward quote. A lost bank response leaves the hold protected. A pending outcome is reconciled by the original bank order. A late voucher enters its own review process.
 
-**Adjust-side.** Manual issuance of Points is the highest-trust insider action. Approval is **delegated to BEP's existing Approval Workflow** (4-eyes, Job Roles, caps); Loyalty applies the change only on a `confirm` callback and stores a `bep_approval_ref`. This trades Loyalty-internal enforcement (the former DB CHECK) for two residuals: **collusion** within BEP's approver pool (T-06, operational SoD), and **the confirm seam** (T-22) — which therefore must be mTLS + BEP-assertion authenticated and idempotent.
+**Adjust.** Core enforces independent actors. The protected profile also checks bank evidence, then fingerprints it. An interrupted activation resumes from the original approval. Do not log the raw proof or use the public reference as a credential.
 
-**Clawback-side.** Refund clawback writes the full original amount as compensating `Reversed` entries even into negative balance, so a refund cannot be "out-run". It is **core-driven**: the Bridge translates `payment_reversed` → `loyalty.payment.reversed.v1` and `loyalty-core` reverses its own entries by `source_ref`; the Bridge never writes the Ledger (P5), so the single-writer invariant holds.
+**Clawback.** Core associates each refund with original grants. Partial refunds apply the additional reversal only. A refund received before the earn waits for receipts. A no-target purchase produces no point debit.
 
 **Sweepstakes.** Fairness is the asset. Seeded-RNG with an audit-replayable `winner_record` lets any winner be re-verified given the seed + HMAC secret (T-12); the control hinges on **seed-secret custody** (KMS, separated from operators). Entry inflation is bounded by idempotency keys and per-drawing entry caps (T-13).
 
@@ -224,9 +228,9 @@ The earn → ledger → redeem → clawback lifecycle is the crown-jewel fraud s
 | G1 | **Audit-log tamper-evidence** — **RESOLVED.** Each `*_audit_log` is hash-chained (`prev_hash`/`row_hash`) + DB-tier immutable in Postgres, then nightly-sealed as chained NDJSON segments to S3 Object Lock (GOVERNANCE, ≥7yr WORM); a ShedLock verifier alerts on chain divergence. Detective posture with a documented escalate-to-COMPLIANCE+KMS-signing trigger; `point_ledger` exports route to the same WORM bucket | — | done |
 | G2 | **Partner webhook replay/rotation.** HMAC verified but no documented nonce/timestamp window or key-rotation cadence | M | Add replay protection (timestamp + nonce) and a documented HMAC key-rotation policy (T-09) |
 | G3 | **Producer identity on MSK** — **RESOLVED.** Posture: network-internal MSK + IAM/mTLS/SASL-SCRAM + topic ACLs (preventive); caps + velocity (limiting); async settlement reconciliation (detective); documented escalate-to-signing trigger. CI cross-tenant ACL test added | — | done |
-| G4 | **Config activation governance** — **RESOLVED.** Adjustments *and* economic config activation are approval-gated via BEP's Approval Workflow | — | done |
-| G8 | **Confirm-seam hardening.** Delegating maker-checker to BEP moved the trust boundary to the BEP→Loyalty `confirm` call (T-22) | H | mTLS service identity + verifiable BEP approval assertion; idempotent on `requestId` (DD-9) |
-| G5 | **Step-up binding.** Token must be bound to redemption id + amount, enforced server-side | M | Specify step-up token scope in detailed design (T-10) |
+| G4 | **Config activation.** Admin opens pending requests and owners guard revisions. | — | Verify the bank’s routing and role assignment. |
+| G8 | **Approval integration.** The lab verifies synthetic evidence. | H | Validate bank proof binding, revocation, recovery and authenticated transport. |
+| G5 | **Step-up and ownership.** Protected cashback checks the exact quote. | M | Verify the bank account and step-up services with production-like test credentials. |
 | G6 | **Velocity detection gap on restart.** Cold-start rebuild window emits no fraud alerts | M | Snapshot sliding-window state; alert on the detection-gap duration (T-16) |
 | G7 | **Secrets & key management.** Sweepstakes seed secret, HMAC keys, mTLS certs, DB creds | M | KMS/Secrets Manager with rotation; cert-manager rotation (already in §7.1); seed-secret custody separated from drawing operators (T-12) |
 
@@ -246,3 +250,7 @@ The earn → ledger → redeem → clawback lifecycle is the crown-jewel fraud s
 ---
 
 *Threat model is v0.1, aligned with the v0.1 architecture and the 2026-05-27 decisions. Re-run STRIDE when the confirm-seam assertion (G8/DD-9) is specified and when the 3rd-party voucher partner contract (R2) is finalised.*
+
+## Extension lab trust boundaries
+
+The [lab](extension-lab.md) separates the approval gateway, coordinator, Wasm host and connector credentials. The runner has no imports or bank credentials. A failure can still affect other calls to the shared runner. Keep the lab isolated, review dependency updates, authenticate every service hop and investigate ambiguous submissions before reopening.

@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Policy Studio · Rochallor Loyalty</title>
+  <link rel="stylesheet" href="studio.css">
+  <script defer src="studio.js"></script>
+</head>
+<body>
+<header><div><strong>Rochallor</strong> / Loyalty</div><span>Policy Studio</span></header>
+<main>
+<section class="line">
+  <label>Chương trình<input type="number" id="program" value="1" min="1"></label>
+  <label class="grow">Mã truy cập nhân viên<input type="password" id="token" autocomplete="off" placeholder="Để trống nếu đăng nhập qua cổng nội bộ"></label>
+  <button id="load">Tải phiên bản</button>
+  <label class="grow">Lịch sử<select id="versions"><option value="">Tạo chính sách mới</option></select></label>
+</section>
+<p id="status" role="status">Chọn chương trình và tải phiên bản để bắt đầu.</p>
+<p id="limits" hidden></p>
+<div class="line"><h1 class="grow">Chính sách tích điểm</h1>
+<button id="table" aria-pressed="true">Bảng điều kiện</button><button id="code" aria-pressed="false">Biểu thức và JSON</button></div>
+<section>
+<div id="visual">
+  <div class="line">
+    <label class="grow">Nguồn giao dịch<select id="source"><option>CARD_SPEND</option></select></label>
+    <label>Hàm phân loại<select id="module"><option value="">Không dùng</option></select></label>
+    <label>Kỳ tính<select id="window"><option value="DAY">Ngày</option><option value="MONTH">Tháng</option><option value="LIFE">Trọn đời</option></select></label>
+    <label>Trần chung (điểm)<input type="number" min="0" id="limit" placeholder="Không giới hạn"></label>
+    <label>Chia trần<select id="split"><option value="PRIORITY">Theo ưu tiên</option><option value="PROPORTIONAL">Theo tỷ lệ</option></select></label>
+  </div>
+  <label>Điều kiện tham gia<input id="eligible" list="conditions"></label>
+  <datalist id="conditions"><option value="amount > 0"><option value="tier == 'GOLD'"><option value="currency == 'VND'"><option value="true"></datalist>
+  <p>Dùng &amp;&amp; cho “và”, || cho “hoặc” và dấu ngoặc để nhóm. Thứ tự ưu tiên bắt đầu từ 0.</p>
+  <div class="scroll"><table>
+    <thead><tr><th>Quyền lợi</th><th>Nhóm</th><th>Ưu tiên</th><th>Khi</th><th>Điểm</th><th>Số dư</th><th></th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table></div>
+  <div class="line"><button id="add">+ Quyền lợi</button><div id="groups" class="line"></div></div>
+</div>
+<label id="raw" hidden>Cấu hình DSL v2<textarea id="json" rows="19" spellcheck="false"></textarea></label>
+</section>
+<section>
+<details id="packages">
+  <summary>Gói module của ngân hàng</summary>
+  <label>Gói JSON từ SDK<textarea id="package" rows="3" spellcheck="false"></textarea></label>
+  <div class="line"><button id="register">Nộp gói</button><button id="inspect">Xem hồ sơ</button></div>
+  <label>Phiên bản đã nộp<select id="inspection"></select></label>
+  <pre id="moduleDetail"></pre>
+  <p>Kiểm tra quyền, kết quả kiểm định và các chính sách phụ thuộc. Thu hồi dừng thực thi ngay.
+    Để quay lui, phát hành chính sách kế tiếp dùng phiên bản còn quyền.</p>
+  <div class="line">
+    <label>Thao tác<select id="moduleAction">
+      <option value="APPROVE">Duyệt gói</option><option value="GRANT">Cấp cho chương trình</option>
+      <option value="RETIRE">Ngừng hỗ trợ</option><option value="REVOKE">Thu hồi</option>
+    </select></label>
+    <label>Mã lý do<input id="reason" placeholder="Ví dụ VERIFIED"></label>
+    <button id="reviewModule">Xác nhận thao tác</button>
+  </div>
+</details>
+</section>
+<section>
+<details id="shared">
+  <summary>Dữ kiện dùng chung và nâng cấp theo lô</summary>
+  <div class="line">
+    <label class="grow">Tên dữ kiện<input id="factName" autocomplete="off"></label>
+    <label>Phiên bản hiện tại<input id="factVersion" type="number" min="1" value="1"></label>
+    <button id="findFact">Tìm chính sách phụ thuộc</button>
+  </div>
+  <p id="factSummary" role="status"></p>
+  <label>Chọn một hoặc nhiều chính sách<select id="dependencies" multiple size="5"></select></label>
+  <label>Định nghĩa mới<textarea id="replacement" rows="6" spellcheck="false"></textarea></label>
+  <p>Khi được duyệt, các thay đổi chỉ tạo hoặc cập nhật bản nháp. Mỗi bản cần được duyệt phát hành riêng.</p>
+  <div class="line"><button id="previewUpgrade">Lưu mô phỏng 30 ngày</button><button id="sendUpgrade" disabled>Gửi duyệt nâng cấp</button></div>
+  <pre id="impact"></pre>
+</details>
+</section>
+<div class="panels">
+<section>
+  <h2>Mô phỏng</h2>
+  <label>Dữ liệu<select id="mode"><option value="samples">Mẫu theo thứ tự nhập</option><option value="history">Lịch sử chương trình</option></select></label>
+  <label id="inputs">Mẫu giao dịch JSON<textarea id="samples" rows="6" spellcheck="false">[
+  {"subject":"A","facts":{"amount":10000,"currency":"VND"}},
+  {"subject":"A","facts":{"amount":5000,"currency":"VND"}}
+]</textarea></label>
+  <div class="line" id="history" hidden><label>Từ<input type="datetime-local" id="from"></label><label>Đến trước<input type="datetime-local" id="to"></label></div>
+  <button id="simulate" class="primary">Chạy thử</button>
+  <div class="line" id="comparisons" hidden>
+    <label>So với phiên bản<select id="compareModule"></select></label>
+    <button id="compare">So sánh trên cùng bộ mẫu</button>
+  </div>
+  <pre id="comparison"></pre>
+  <p id="summary" role="status"></p><pre id="result"></pre>
+  <hr>
+  <h2>Tra cứu quyết định</h2>
+  <label>Mã giao dịch<input id="event" autocomplete="off"></label>
+  <button id="lookup">Tra cứu giao dịch</button>
+  <pre id="receipt"></pre>
+</section>
+<section>
+  <h2>Phát hành</h2>
+  <label>Bắt đầu theo giờ máy tính<input type="datetime-local" id="start"></label>
+  <p>Để trống để bắt đầu khi duyệt. Thay thế phiên bản đang có sẽ giữ hạn mức đã dùng theo mặc định.</p>
+  <div class="line"><button id="save">Lưu bản mới</button><button id="submit" class="primary" disabled>Gửi duyệt</button></div>
+  <hr>
+  <h2>Hồ sơ phê duyệt</h2>
+  <label>Trạng thái<select id="queueState">
+    <option value="PENDING">Chờ duyệt</option><option value="APPLYING">Đang áp dụng</option>
+    <option value="REVIEW">Tra soát</option><option value="APPLIED">Đã áp dụng</option>
+    <option value="REJECTED">Từ chối</option>
+  </select></label>
+  <button id="requests">Tra cứu</button>
+  <label>Hồ sơ<select id="request"></select></label>
+  <pre id="detail"></pre>
+  <button id="flow" disabled>Đối chiếu workflow</button>
+  <pre id="flowDetail"></pre>
+  <label>Mã xác nhận BEP<input id="approval" autocomplete="off"></label>
+  <button id="approve" disabled>Xác nhận phê duyệt</button>
+</section>
+</div>
+</main>
+</body>
+</html>

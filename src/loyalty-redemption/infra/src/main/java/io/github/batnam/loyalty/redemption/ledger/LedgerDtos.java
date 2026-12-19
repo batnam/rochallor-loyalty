@@ -24,32 +24,20 @@ public final class LedgerDtos {
     }
 
     /** Body of {@code POST /reservations/{id}/commit} (Phase 2). */
-    public record CommitRequest(String externalRef) {
+    public record CommitRequest(String externalRef, Long qualifyingDelta) {
     }
 
     /** Body of {@code POST /reservations/{id}/release}. */
     public record ReleaseRequest(String reason) {
     }
 
-    /** Body of {@code POST /ledger/earn} (loyalty-core.yaml {@code EarnRequest}). A TIER_BOOST
-     *  qualifying-only grant sets {@code qualifyingDelta>0}, {@code redeemableDelta=0}. */
-    public record EarnRequest(Long memberId, Long programId, String earnSourceCode, String sourceRef,
-                              Long qualifyingDelta, Long redeemableDelta, String currency, Instant occurredAt) {
-    }
-
-    /** Response of {@code POST /ledger/earn} ({@code LedgerEntry}); {@code entryId} is the appended entry. */
-    public record LedgerEntryResponse(Long entryId, Long memberId, Long programId, String entryType,
-                                      long qualifyingDelta, long redeemableDelta, String sourceRef,
-                                      Instant createdAt) {
-    }
-
-    /**
-     * Response of {@code GET /members/{id}/programs/{pid}/projection} — the read-side balance + tier the
-     * Eligibility Engine gates against. v1 core exposes balance + tierCode + status only (no segment /
-     * currency / tenure / tier ordinal), so those gates stay dormant until the projection is enriched.
-     */
+    /** Core supplies the tier and the balance available after all current holds. */
     public record MemberProjectionResponse(Long memberId, Long programId, long redeemableBalance,
                                            long qualifyingBalance, String tierCode, String status,
-                                           Instant asOf) {
+                                           Instant asOf, Integer tierOrdinal, Long effectiveRedeemableBalance,
+                                           String eligibilityStatus, Integer tenureDays) {
+        public long availablePoints() {
+            return effectiveRedeemableBalance == null ? redeemableBalance : effectiveRedeemableBalance;
+        }
     }
 }

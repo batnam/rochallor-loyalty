@@ -32,14 +32,14 @@ campaign:
   # v1 single Program, 1:1 customer<->member. programId carried on every request; the create request does
   # not supply programCode (it is not in the OpenAPI schema), so responses use this configured default.
   default-program-id: 1
-  default-program-code: RETAIL
+  default-program-code: RDB_REWARDS
   selection:
     # HMAC secret for SEEDED_RNG/WEIGHTED seed derivation (L3 §3.3). The only non-public selection input;
     # rotated annually by platform SRE. winner_record retains the seed hex so any draw stays re-verifiable.
     hmac-secret: ${SELECTION_HMAC_SECRET:dev-only-rotate-me}
   # Drawing Scheduler poll cadence — fires Winner Selection for OPEN drawings past their draw_at.
   scheduler:
-    poll-cron: "0 * * * * *"   # every minute
+    poll-cron: "${CAMPAIGN_SCHEDULER_POLL_CRON:0 * * * * *}"   # every minute
   outbox:
     relay-batch-size: 100
 

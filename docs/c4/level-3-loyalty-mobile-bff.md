@@ -4,37 +4,39 @@
 |---|---|
 | Version | 0.1 — Initial Draft |
 | Status | DRAFT |
-| Last updated | 2026-05-31 |
+| Last updated | 2026-12-19 |
 | Author | Nam Vu |
-| Companion doc | [`docs/Digital-Loyalty-Arch.md`](../enterprise-architect.md) §10.3 |
+| Companion doc | [`docs/enterprise-architect.md`](../enterprise-architect.md) §10.3 |
 | Preceding view | [`level-2-containers.md`](level-2-containers.md) |
 | Sibling views | [`level-3-loyalty-admin-bff.md`](level-3-loyalty-admin-bff.md), [`level-3-loyalty-redemption.md`](level-3-loyalty-redemption.md) |
-| Service guide | [`src/loyalty-mobile-bff/DETAILED-DESIGN.md`](../../src/loyalty-mobile-bff/DETAILED-DESIGN.md) |
-| Glossary | [`CONTEXT.md`](../../CONTEXT.md) |
+| Service guide | [`src/loyalty-mobile-bff/DETAILED-DESIGN.md`](https://github.com/batnam/rochallor-loyalty/blob/main/src/loyalty-mobile-bff/DETAILED-DESIGN.md) |
+| Glossary | [`CONTEXT.md`](../domain-context.md) |
 
 ---
 
 ## 1. Purpose & Scope
 
+> **Implemented lab behavior.** With bank IAM configured, only the five customer v2 operations and health checks are available. Verify the bearer through the IAM context endpoint, match exactly one `X-Identity-Source` and `X-External-Customer-Id` pair, then resolve membership in the requested program. The unprotected local fixture retains the v1 CIF endpoints. Treat those as trusted test inputs. See the [deployment profiles](../deployments/README.md) and [API catalogue](../supporting-artifacts/api-catalogue.md).
+
 This document is the **C4 Level 3 — Component** view for the `loyalty-mobile-bff` service. Its single job is to answer:
 
-> **What components live inside `loyalty-mobile-bff`, how does the `customerId` on the request reach the controllers, and how does the BFF aggregate `loyalty-core` / `loyalty-redemption` / `loyalty-campaign` into the customer contract?**
+> **How does Mobile verify customer identity, select the requested membership and protect redemption status?**
 
-It zooms inside the single `loyalty-mobile-bff` rectangle drawn at [L2 §3.1](level-2-containers.md#31-static-topology). The service is an **aggregation-only** edge: it owns **no datastore** and produces/consumes **no Kafka**. Every component is either an API controller, an Anti-Corruption client to one upstream, or a cross-cutting concern (error translation, problem rendering). It does **no token handling** — the gateway Authentication Service has already verified the token and injected the `customerId` before the request arrives.
+This view expands the Mobile BFF in [Level 2](level-2-containers.md). Mobile owns no ledger or membership data.
 
 > **Note on the L3 set.** Earlier drafts deliberately omitted an L3 for the BFFs (pure aggregation, no internal bounded context). Now that the BFF is implemented as a Spring service with per-tag controllers, per-upstream ACL clients, and an upstream-error translator, an L3 component view earns its place — it is the smallest accurate picture of *how a request becomes a fan-out*.
 
 **In scope:**
 
 - The application-level components inside `loyalty-mobile-bff`.
-- How the `customerId` (the Host Bank CIF) on the request — injected by the gateway Authentication Service — reaches the controllers (query param / body), and the internal `customerId → memberId` map (v1 1:1).
+- How Mobile matches the verified identity and program to a Core member.
 - The three Anti-Corruption clients and the upstreams they front.
 - The sync/async redemption status mirror and the upstream-error → RFC-7807 translation.
 
 **Out of scope (deliberately):**
 
 - The internals of `loyalty-core` / `loyalty-redemption` / `loyalty-campaign` — those are their own L3 views.
-- Customer-token verification, `customerId` injection, rate limiting, and TLS termination — those live in AWS API Gateway / the Authentication Service (L2).
+- Bank issuance of credentials, rate limiting and gateway TLS termination.
 - The ElastiCache Redis read-through cache, Customer-Service display-name fetch, and Keycloak step-up challenge — wired-through / deferred (see §7).
 
 ---
@@ -46,7 +48,7 @@ It zooms inside the single `loyalty-mobile-bff` rectangle drawn at [L2 §3.1](le
 | Sub-view | Scope | What it answers |
 |---|---|---|
 | **§3.1 Static Topology** | All components + the three upstream clients + external neighbours | *What lives inside `loyalty-mobile-bff` and how is the fan-out wired?* |
-| **§3.2 Aggregated Read Path** | Gateway / Auth Service → controller (`?customerId=`) → core client | *How does a `customerId` on the request become an aggregated read?* |
+| **§3.2 Aggregated Read Path** | Verify identity, resolve program membership and read | *Which member can the caller see?* |
 | **§3.3 Redemption Path** | `POST /redemptions` → redemption client → sync 200 / async 202 + poll | *How does the BFF mirror the two-phase Saga to the app?* |
 
 **Common legend** is identical to [`level-3-loyalty-redemption.md` §2](level-3-loyalty-redemption.md#2-reading-the-diagrams). Conventions specific to this service:
@@ -125,18 +127,18 @@ rectangle "**loyalty-mobile-bff**" <<svc>> {
 
 ' Inbound
 app --> gw   : HTTPS + customer token
-gw  --> pctl : /api/loyalty/mobile/* (?customerId=, prefix stripped)
-gw  --> rctl : /api/loyalty/mobile/* (customerId in query / body)
-gw  --> cctl : /api/loyalty/mobile/* (?customerId=)
+gw  --> pctl : v2 identity and program
+gw  --> rctl : redemption and status
+gw  --> cctl : legacy campaign reads
 
-' Controllers -> clients  (customerId -> memberId, v1 1:1, inside the clients)
+' Controllers use Core for membership
 pctl --> ccl  : programs / balance / tier / history
 rctl --> rcl  : rewards / redeem / poll
 cctl --> cacl : campaigns / drawing entries
 
 ' Clients -> upstreams
-ccl  --> core : REST (memberId = customerId, v1 1:1)
-rcl  --> redm : REST (customerId + accountNumber,\n Idempotency-Key, X-Step-Up-Token)
+ccl  --> core : REST (resolve identity and program)
+rcl  --> redm : REST (member, account, key and proof)
 cacl --> camp : REST (status=LIVE)
 
 ' Cross-cutting
@@ -156,7 +158,7 @@ end note
 
 ### 3.2 Aggregated Read Path
 
-The shape shared by every `/me/*` read: the gateway Authentication Service has already verified the customer token and injected `?customerId=`, the controller binds it with `@RequestParam long customerId`, and the Core Client calls `loyalty-core` after mapping `customerId → memberId` (v1 1:1). Balance, tier, transaction history, enrolled programs, and expiring cohorts all follow this path.
+The protected flow resolves customer context before returning a program balance. A deployment without bank IAM is a compatibility fixture.
 
 <p align="center">
   <img src="../images/level-3-loyalty-mobile-bff-read.svg" alt="">
@@ -164,54 +166,51 @@ The shape shared by every `/me/*` read: the gateway Authentication Service has a
 
 ```plantuml
 @startuml level-3-loyalty-mobile-bff-read
-title C4 Level 3 — loyalty-mobile-bff — Aggregated read (balance example)
-
+hide footbox
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 13
+skinparam titleFontSize 19
+skinparam titleFontColor #102F47
 skinparam sequence {
-  ArrowColor       #073661
-  LifeLineBorderColor #073661
-  ParticipantBorderColor #073661
-  ParticipantBackgroundColor #e8f0fe
-  ParticipantFontColor #073661
+  ArrowColor #156A78
+  LifeLineBorderColor #92A8B0
+  ParticipantBackgroundColor #EDF7F6
+  ParticipantBorderColor #337B7B
+  ParticipantFontColor #15394C
+  ParticipantFontStyle bold
+  GroupHeaderFontColor #173450
+  GroupBackgroundColor #F3F6FA
 }
-
-participant "RDB Mobile App"     as app
-participant "AWS API Gateway\n+ Authentication Service" as gw
-participant "Program Controller" as ctl
-participant "Core Client"        as cli
-participant "loyalty-core"       as core
-
-app -> gw : GET /api/loyalty/mobile/me/programs/{id}/balance\n(customer token)
-gw  -> gw : Authentication Service verifies token;\n inject customerId; rate limit; strip prefix
-gw  -> ctl : GET /me/programs/{id}/balance?customerId=42
-activate ctl
-ctl -> ctl : @RequestParam long customerId = 42\n(missing -> 400; no auth/401 here)
-ctl -> cli : getBalance(customerId=42, programId)
-cli -> cli : memberId = customerId  (v1 1:1)
-cli -> core : GET /members/42/programs/{id}/balance
-core --> cli : Balance {programId, programCode,\n redeemable, effectiveRedeemable, qualifying}
-cli --> ctl : Balance
-ctl --> app : 200 OK Balance
-deactivate ctl
-
-note over ctl, core
-  Same shape for /me/programs, /tier,
-  /transactions (cursor+limit), /expiring-points.
-  The edge is keyed by customerId; the client maps
-  it to the internal memberId when it calls core.
-end note
-
+title Customer identity and program-scoped balance
+actor Customer
+participant "Mobile BFF" as Mobile
+participant "Bank IAM" as IAM
+participant Core
+Customer -> Mobile : GET /v2/me/programs/{programId}/balance
+Mobile -> IAM : Check bearer credential in protected mode
+IAM --> Mobile : Customer pair and allowed programs
+Mobile -> Mobile : Verify both headers and program
+Mobile -> Core : Look up source and external ID
+Core --> Mobile : Internal customer key
+Mobile -> Core : Resolve program membership
+Core --> Mobile : Member ID
+Mobile -> Core : Read member projection for program
+Core --> Mobile : Booked points, available points and tier
+Mobile --> Customer : Balance for authorized program
 @enduml
 ```
 
 **Why this design:**
 
-- **The BFF does no token handling** — the gateway Authentication Service verifies the customer token and injects the `customerId`, so re-verifying at the BFF would duplicate the JWKS dependency for no gain. The edge is keyed by `customerId` (the CIF); a missing required `customerId` is a normal Spring `400`, not a BFF `401`.
-- **`customerId → memberId` is an internal mapping** — the edge speaks `customerId` only; the Anti-Corruption clients map it to the internal `memberId` (1:1 in v1) when they call core/redemption/campaign, which keep their internal names.
-- **Pure pass-through** — read controllers add no logic beyond binding `customerId`; the upstream owns the projection shape.
+- **Authorization.** Match the verified identity to the supplied headers and refuse duplicate or conflicting identifiers.
+- **Membership.** Core resolves a member for each customer and program. A CIF cannot substitute for the internal member ID.
+- **Ownership.** A status lookup must match both the member and the program.
 
 ### 3.3 Redemption Path
 
-The only customer write. Its body is `RedeemRequest{customerId, accountNumber, programId, rewardId}`. The BFF forwards `customerId` (CIF) + `accountNumber` (the CASA for a cashback credit) + the `Idempotency-Key` + optional `X-Step-Up-Token` verbatim, sets the internal `memberId = customerId` (v1 1:1), and **mirrors the upstream status code** — `200` for a synchronous commit, `202` for an async partner hand-off the app then polls. The Host Bank Payment Hub is addressed by CIF + account, never by `memberId`. The internal Saga status is mapped to the narrower customer enum (`COMMITTED → COMPLETED`, `RELEASED → FAILED`).
+Use v2 opt-in for consent. A separate redemption request carries the reward and account plus an idempotency key. Protected cashback also needs step-up proof. Save the order ID and query the same program for its status.
 
 <p align="center">
   <img src="../images/level-3-loyalty-mobile-bff-redeem.svg" alt="">
@@ -219,54 +218,46 @@ The only customer write. Its body is `RedeemRequest{customerId, accountNumber, p
 
 ```plantuml
 @startuml level-3-loyalty-mobile-bff-redeem
-title C4 Level 3 — loyalty-mobile-bff — Redemption submit (sync / async) + poll
-
+hide footbox
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 13
+skinparam titleFontSize 19
+skinparam titleFontColor #102F47
 skinparam sequence {
-  ArrowColor       #073661
-  LifeLineBorderColor #073661
-  ParticipantBorderColor #073661
-  ParticipantBackgroundColor #e8f0fe
-  ParticipantFontColor #073661
+  ArrowColor #156A78
+  LifeLineBorderColor #92A8B0
+  ParticipantBackgroundColor #EDF7F6
+  ParticipantBorderColor #337B7B
+  ParticipantFontColor #15394C
+  ParticipantFontStyle bold
+  GroupHeaderFontColor #173450
+  GroupBackgroundColor #F3F6FA
 }
-
-participant "RDB Mobile App"    as app
-participant "Reward Controller" as ctl
-participant "Redemption Client" as cli
-participant "Upstream Error Handler" as err
-participant "loyalty-redemption" as redm
-
-== Submit ==
-app -> ctl : POST /redemptions {customerId, accountNumber, programId, rewardId}\nIdempotency-Key, X-Step-Up-Token?
-activate ctl
-ctl -> cli : redeem(customerId, accountNumber, programId, rewardId, idemKey, stepUpToken)
-cli -> redm : POST /redemptions {memberId=customerId, customerId, accountNumber, programId, rewardId, stepUpToken}\n(Idempotency-Key forwarded; Payment Hub addressed by CIF + account)
-activate redm
-alt sync adapter (cashback / internal voucher / sweepstakes)
-  redm --> cli : 200 {status=COMMITTED, externalRef}
-  cli -> cli : mapStatus(COMMITTED) -> COMPLETED
-  cli --> ctl : RedeemOutcome(200, result)
-  ctl --> app : 200 OK {status=COMPLETED}
-else async adapter (3rd-party voucher)
-  redm --> cli : 202 {status=FULFILLING}
-  cli --> ctl : RedeemOutcome(202, result)
-  ctl --> app : 202 Accepted {status=FULFILLING}
-else rejected (eligibility / balance / step-up / inventory)
-  redm --> err : 4xx Problem {code}
-  err -> err : translate -> BffException(status, code)
-  err --> app : same status, Problem {code}
+title Submit a protected redemption and check status
+actor Customer
+participant "Mobile BFF" as Mobile
+participant Core
+participant Redemption
+Customer -> Mobile : POST /v2/redemptions with key and proof
+Mobile -> Mobile : Match identity and program
+Mobile -> Core : Resolve customer and member keys
+Mobile -> Redemption : Submit with original idempotency key
+alt Synchronous commitment
+  Redemption --> Mobile : COMMITTED
+  Mobile --> Customer : 200 COMPLETED
+else Bank result still unknown
+  Redemption --> Mobile : RECONCILING
+  Mobile --> Customer : 202 PENDING
+  Customer -> Mobile : GET /v2/me/programs/{programId}/redemptions/{id}
+  Mobile -> Redemption : Read status
+  Mobile -> Mobile : Check membership and ownership
+  Mobile --> Customer : Current customer-visible result
+else Voucher awaiting partner
+  Redemption --> Mobile : FULFILLING
+  Mobile --> Customer : 202 FULFILLING
 end
-deactivate redm
-deactivate ctl
-
-== Poll (async only) ==
-app -> ctl : GET /redemptions/{id}
-ctl -> cli : getRedemption(id)
-cli -> redm : GET /redemptions/{id}
-redm --> cli : {status=COMMITTED, externalRef=voucherCode}
-cli -> cli : mapStatus -> COMPLETED
-cli --> ctl : RedemptionResult
-ctl --> app : 200 OK {status=COMPLETED, externalRef}
-
 @enduml
 ```
 
@@ -282,12 +273,12 @@ ctl --> app : 200 OK {status=COMPLETED, externalRef}
 
 | # | Component | Concern | Writes | Reads | Triggered by |
 |---|---|---|---|---|---|
-| 1 | **Program Controller** | API (Programs, Balance & History) | — | — | HTTPS via API Gateway; binds `customerId` (query param / body) |
-| 2 | **Reward Controller** | API (Rewards & Redemption) | — | — | HTTPS via API Gateway; reads `customerId` from query / `RedeemRequest` body |
-| 3 | **Campaign Controller** | API (Campaigns) | — | — | HTTPS via API Gateway; binds `customerId` (query param) |
-| 4 | **Core Client** | Anti-corruption (→ `loyalty-core`); maps `customerId → memberId` (v1 1:1) | — | — | Program Controller |
-| 5 | **Redemption Client** | Anti-corruption (→ `loyalty-redemption`); maps `customerId → memberId` (v1 1:1) | — | — | Reward Controller |
-| 6 | **Campaign Client** | Anti-corruption (→ `loyalty-campaign`); maps `customerId → memberId` (v1 1:1) | — | — | Campaign Controller |
+| 1 | **Program Controller** | Opt-in and program reads | — | — | Verified v2 identity or legacy fixture |
+| 2 | **Reward Controller** | Redemption and status | — | — | Verified program member or legacy fixture |
+| 3 | **Campaign Controller** | Campaign reads | — | — | Legacy fixture |
+| 4 | **Core Client** | Anti-corruption (→ `loyalty-core`); uses the resolved program member | — | — | Program Controller |
+| 5 | **Redemption Client** | Anti-corruption (→ `loyalty-redemption`); uses the resolved program member | — | — | Reward Controller |
+| 6 | **Campaign Client** | Anti-corruption (→ `loyalty-campaign`); uses the resolved program member | — | — | Campaign Controller |
 | 7 | **Upstream Error Handler** | Cross-cutting | — | — | Any `RestClient` 4xx/5xx (`defaultStatusHandler`) |
 | 8 | **Problem Advice** | Cross-cutting | — | — | Any `BffException` thrown in a controller |
 
@@ -309,7 +300,7 @@ All components are **stateless**; none owns a table or a topic.
 
 | Direction | Counterparty | Mechanism | Triggers which component |
 |---|---|---|---|
-| Sync inbound | RDB Mobile App (via AWS API Gateway + Authentication Service) | REST/JSON; token verified upstream, `customerId` injected | Controllers (bind `customerId` from query / body) |
+| Sync inbound | Mobile client | REST/JSON | Verified customer v2 endpoints in bank IAM mode |
 | Sync outbound | `loyalty-core` | REST/JSON via mTLS | Core Client (programs / balance / tier / history) |
 | Sync outbound | `loyalty-redemption` | REST/JSON via mTLS | Redemption Client (catalogue / redeem / poll) |
 | Sync outbound | `loyalty-campaign` | REST/JSON via mTLS | Campaign Client (live campaigns / drawing entries) |
@@ -319,14 +310,14 @@ All components are **stateless**; none owns a table or a topic.
 ## 7. Invariants & Cross-References
 
 - **Aggregation only — no datastore, no Kafka.** Every piece of state lives in an upstream; the BFF is a stateless composer.
-- **The edge is keyed by `customerId`; the BFF does no token handling.** The gateway Authentication Service verifies the customer token and injects the `customerId` (the CIF) into the request (query param for reads + `opt-out`, body for `opt-in` / `tcs-acceptance` / `redeem`); the BFF never sees or decodes a JWT. A missing required `customerId` is a normal `400`, not a BFF `401`.
-- **`customerId → memberId` is internal-only.** The Anti-Corruption clients map the edge `customerId` to the internal `memberId` (1:1 in v1) when they call core/redemption/campaign; the edge never uses `memberId`.
-- **The BFF mirrors upstream, it does not orchestrate.** Redemption's 200/202 and its Saga status are reflected, with only the status-enum mapping as local logic.
+- **Customer identity.** A configured IAM endpoint is mandatory for protected requests. Failed verification cannot fall back to the compatibility path.
+- **Member identity.** Resolve each program separately. A customer can have multiple memberships.
+- **Response mapping.** Preserve the upstream HTTP 200 or 202. An unsettled bank payout appears as `PENDING`.
 - **Upstream errors are translated, not leaked** — same status + RFC-7807 `code`, never a blanket 500.
 
-**Deferred / wired-through (matches platform deferrals):** all customer-token handling lives upstream in the gateway Authentication Service (token verify + `customerId` injection) — the BFF does none of it; the OpenAPI `customerJwt` bearer scheme is kept as edge-level documentation (a token is still required at the gateway) but the BFF itself does not process it. Also: the ElastiCache Redis read-through cache (reads pass straight to core in v1); the Customer-Service display-name fetch (T-06); the Keycloak step-up challenge/verify (the token is forwarded to redemption, not minted here); mTLS wiring (cluster infra).
+**Bank rollout.** Replace the IAM simulator and validate the bank’s credential lifecycle, account checks and step-up proof service.
 
-> **Upstream dependency note.** Several customer reads (`/members/{id}/programs`, …/`balance`, …/`transactions`, …/`tier`, …/`expiring-points`, …/`opt-in|opt-out|tcs-acceptance`) are the member-scoped projections this BFF needs from `loyalty-core`; they **extend core's v1 internal API** (which today publishes the Reservation API + a slim projection). The BFF defines what it needs from its upstreams.
+> Core provides identity lookup and balances. Redemption owns orders, settlement and status.
 
 Next L3 view: [`level-3-loyalty-admin-bff.md`](level-3-loyalty-admin-bff.md) — employee identity + role gating, the approval lifecycle, authoring fan-out.
 

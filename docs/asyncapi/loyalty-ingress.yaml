@@ -1,4 +1,7 @@
 asyncapi: '2.6.0'
+id: https://github.com/batnam/rochallor-loyalty/blob/main/docs/asyncapi/loyalty-ingress.yaml
+tags:
+  - name: loyalty-ingress
 info:
   title: Loyalty Integration Contract — Inbound (Host Bank → Loyalty)
   version: '0.1.0'
@@ -10,37 +13,23 @@ info:
     are **owned and versioned by the Loyalty platform**, and every Host Bank deployment is
     responsible for producing events that conform to them.
 
-    **How a bank integrates.** The Host Bank builds a **bank-side adapter** (outside the Loyalty
-    repo, owned by the deployment/integration team) that consumes the bank's native stream — e.g.
-    HBP's `ph.transaction.transaction-event`
-    ([`deployments/hbp/asyncapi/transaction-events.asyncapi.yaml`](../../deployments/hbp/asyncapi/transaction-events.asyncapi.yaml))
-    — and emits events on these channels. The adapter owns the bank-specific concerns the
-    platform deliberately refuses to absorb: de-duplicating multi-`step` events down to the single
-    settled event, resolving `accountNumber → customerId`, and propagating `traceparent`.
-
-    **Two-layer ingress.**
-    These `loyalty.ingress.*` channels are **Layer 1** (bank-facing, one channel per earn source,
-    self-describing — the bank need not know Loyalty's `earn_source_code` taxonomy).
-    `loyalty-integration-bridge` validates each ingress event against its JSON Schema (failure → a
-    per-channel DLQ), stamps the canonical
-    `source`, and re-emits the internal **Layer 2** canonical event `loyalty.earn.translated.v1`
-    ([`loyalty-integration-bridge.yaml`](loyalty-integration-bridge.yaml)) which `loyalty-earning`
-    consumes unchanged.
-
-    **Customer-scoped, not member-scoped.** Ingress events
-    carry **`customerId`** and are **keyed on `customerId`** — **no `memberId`, no `programId`**.
-    The Bridge does not resolve members or programs; `loyalty-earning` resolves
-    `customerId → Member(s)` and broadcasts to every enrolled Program
-    (v1 is single-Program, so 1:1).
-
-    **A note on PII.** These channels carry `customerId` only — never PAN, card last-4, name, phone,
-    or NRC (the platform's PII boundary; see CONTEXT.md). A bank-side adapter that has such fields
-    must drop them before producing here.
-
-    Serialization: JSON (Spring Kafka `JsonSerializer`/`JsonDeserializer`),
-    JSON Schema, no registry.
+    The bank adapter normalizes the settled event, preserves the event ID on replay and
+    supplies trace context. The SDK includes a reference adapter and synthetic fixtures.
+    The five v1 ingress topics remain available for numeric CIF deployments.
+    loyalty.ingress.v2 carries source, externalId, channel and a nested event with integer
+    minor units for supported monetary fields. Preserve the exact external ID as text.
+    Bridge validates the event, resolves the customer key through Core and forwards the
+    canonical internal message. Invalid ingress is routed to the corresponding DLQ.
+    Earning selects memberships by program and event time on bank profiles. Sending a
+    pre-enrollment purchase later or replaying it cannot confer retroactive eligibility.
+    Send only the identifiers required by the selected JSON contract. Exclude PAN, account
+    numbers, card digits, names and personal contact data. Do not include internal program or member IDs.
+  license:
+    name: Apache License 2.0
+    url: https://github.com/batnam/rochallor-loyalty/blob/main/LICENSE
   contact:
-    name: Loyalty Platform —  (contract owner)
+    name: Rochallor Loyalty Platform
+    url: https://github.com/batnam/rochallor-loyalty/issues
 defaultContentType: application/json
 
 servers:
@@ -52,6 +41,88 @@ servers:
       - mtls: []
 
 channels:
+  loyalty.ingress.v2:
+    description: |
+      Lab adapter envelope for an already registered external customer. The identity source
+      and original string are resolved by Core. Do not include account or card details here.
+      Use the same stable event ID as on v1 when replaying. The nested event has the channel's
+      business fields. The adapter must omit customerId and schemaVersion inside the event.
+      Use positive integer amountMinor for a purchase, deposit or individual refund, with an
+      explicit currency. VND has scale 0. USD and THB have scale 2. Do not send amount in v2.
+      Lifecycle events contain neither money field. The Bridge validates business fields with
+      the channel constraints and converts once to decimal currency units for the canonical DSL.
+      An unresolved identity or conflicting envelope goes to loyalty.ingress.v2.dlq.
+    publish:
+      operationId: onExternalCustomerEvent
+      message:
+        name: ExternalCustomerEvent
+        messageId: ExternalCustomerEvent
+        payload:
+          type: object
+          required: [schemaVersion, source, externalId, channel, event]
+          properties:
+            schemaVersion: { type: integer, enum: [2] }
+            source: { type: string, pattern: '^[A-Z][A-Z0-9_]{0,31}$' }
+            externalId: { type: string, minLength: 1, maxLength: 128 }
+            channel: { type: string, enum: [card_spend, payment, reversal, term_deposit, customer_lifecycle] }
+            event:
+              type: object
+              required: [eventId, occurredAt]
+              properties:
+                eventId: { type: string, minLength: 1 }
+                occurredAt: { type: string, format: date-time }
+                amountMinor: { type: integer, minimum: 1, maximum: 9223372036854775807 }
+                currency: { type: string, enum: [VND, USD, THB] }
+              not:
+                anyOf:
+                  - required: [amount]
+                  - required: [customerId]
+                  - required: [schemaVersion]
+                  - required: [externalId]
+          not: { required: [customerId] }
+          oneOf:
+            - properties:
+                channel: { enum: [card_spend] }
+                event:
+                  required: [amountMinor, currency]
+                  properties:
+                    mcc: { type: [string, 'null'] }
+                    merchantId: { type: [string, 'null'] }
+            - properties:
+                channel: { enum: [payment] }
+                event:
+                  required: [amountMinor, currency, paymentType]
+                  properties:
+                    paymentType: { enum: [BILL_PAYMENT, FUND_TRANSFER, P2P_TRANSFER, QR_PAYMENT, TOPUP, OTHER] }
+                    billerCategory: { type: [string, 'null'] }
+                    recipientRelationship: { enum: [OWN_ACCOUNT, OWN_CUSTOMER, OTHER_CUSTOMER, EXTERNAL_BANK, null] }
+                    topupTarget: { enum: [MOBILE_AIRTIME, E_WALLET, PREPAID_CARD, null] }
+                    merchantId: { type: [string, 'null'] }
+            - properties:
+                channel: { enum: [reversal] }
+                event:
+                  required: [amountMinor, currency, originalEventId, reversalEventId]
+                  properties:
+                    originalEventId: { type: string, minLength: 1 }
+                    reversalEventId: { type: string, minLength: 1 }
+            - properties:
+                channel: { enum: [term_deposit] }
+                event:
+                  required: [amountMinor, currency, termMonths]
+                  properties:
+                    termMonths: { type: integer, minimum: 1 }
+            - properties:
+                channel: { enum: [customer_lifecycle] }
+                event:
+                  required: [lifecycleType]
+                  properties:
+                    lifecycleType: { enum: [CUSTOMER_CLOSED] }
+                    reason: { type: [string, 'null'] }
+                  not:
+                    anyOf:
+                      - required: [amountMinor]
+                      - required: [currency]
+
   loyalty.ingress.card_spend.v1:
     description: |
       A **settled** card purchase (POS or e-commerce). One event per settled transaction — the
@@ -274,6 +345,7 @@ components:
       properties:
         eventId:
           type: string
+          minLength: 1
           description: |
             Bank-stable, globally-unique idempotency key for this settled spend. Carried through to
             the canonical event's `eventId`; downstream dedups on it. The adapter must guarantee the
@@ -282,6 +354,8 @@ components:
           example: "hbp:cardspend:TXN20260529000789"
         customerId:
           type: integer
+          minimum: 0
+          maximum: 9223372036854775807
           format: int64
           description: Bank CIF / customer identifier. Required — resolves the bank-native "no customerId" gap.
           example: 100990001
@@ -292,7 +366,7 @@ components:
           example: "2026-05-29T10:30:00Z"
         amount:
           type: number
-          format: double
+          exclusiveMinimum: 0
           description: Settled amount in `currency`, from the customer's debited perspective. No FX normalisation.
           example: 42.50
         currency:
@@ -312,6 +386,7 @@ components:
           example: "M00012345"
         schemaVersion:
           type: integer
+          enum: [1]
           description: In-payload schema revision. 1 at launch.
           example: 1
 
@@ -321,12 +396,15 @@ components:
       properties:
         eventId:
           type: string
+          minLength: 1
           description: |
             Bank-stable, globally-unique idempotency key for this opened deposit. Carried through to
             the canonical event's `eventId`; downstream dedups on it.
           example: "hbp:termdeposit:TD20260529000789"
         customerId:
           type: integer
+          minimum: 0
+          maximum: 9223372036854775807
           format: int64
           description: Bank CIF / customer identifier.
           example: 100990001
@@ -337,7 +415,7 @@ components:
           example: "2026-05-29T10:30:00Z"
         amount:
           type: number
-          format: double
+          exclusiveMinimum: 0
           description: Deposit principal in `currency`. No FX normalisation.
           example: 50000.00
         currency:
@@ -347,10 +425,12 @@ components:
           example: "USD"
         termMonths:
           type: integer
+          exclusiveMinimum: 0
           description: Deposit term length in months.
           example: 12
         schemaVersion:
           type: integer
+          enum: [1]
           description: In-payload schema revision. 1 at launch.
           example: 1
 
@@ -360,10 +440,13 @@ components:
       properties:
         eventId:
           type: string
+          minLength: 1
           description: Bank-stable, globally-unique idempotency key for this completed payment. Carried through to the canonical event's eventId.
           example: "hbp:payment:TXN20260529000901"
         customerId:
           type: integer
+          minimum: 0
+          maximum: 9223372036854775807
           format: int64
           description: Bank CIF / customer identifier (the payer — the customer being debited).
           example: 100990001
@@ -374,7 +457,7 @@ components:
           example: "2026-05-29T11:00:00Z"
         amount:
           type: number
-          format: double
+          exclusiveMinimum: 0
           description: Debited amount in `currency`, customer's perspective. No FX normalisation.
           example: 50000.0
         currency:
@@ -414,6 +497,7 @@ components:
           description: For QR_PAYMENT — merchant identifier, if known.
         schemaVersion:
           type: integer
+          enum: [1]
           description: In-payload schema revision. 1 at launch.
           example: 1
 
@@ -423,24 +507,31 @@ components:
       properties:
         eventId:
           type: string
+          minLength: 1
           description: Bank-stable idempotency key for this reversal.
           example: "hbp:reversal:RV20260529000045"
         customerId:
           type: integer
+          minimum: 0
+          maximum: 9223372036854775807
           format: int64
         occurredAt:
           type: string
           format: date-time
         originalEventId:
           type: string
+          minLength: 1
           description: eventId of the earn event being reversed; loyalty-core matches source_ref on it.
           example: "hbp:cardspend:TXN20260529000789"
         reversalEventId:
           type: string
+          minLength: 1
+          description: Globally unique refund identifier. Reuse only for identical retries.
           example: "RV20260529000045"
         amount:
           type: number
-          format: double
+          exclusiveMinimum: 0
+          description: Positive incremental refund in original currency units. Omit for a full remaining reversal.
           nullable: true
         currency:
           type: string
@@ -448,6 +539,7 @@ components:
           nullable: true
         schemaVersion:
           type: integer
+          enum: [1]
           example: 1
 
     CustomerLifecyclePayload:
@@ -456,9 +548,12 @@ components:
       properties:
         eventId:
           type: string
+          minLength: 1
           example: "hbp:lifecycle:CL20260529000003"
         customerId:
           type: integer
+          minimum: 0
+          maximum: 9223372036854775807
           format: int64
         occurredAt:
           type: string
@@ -473,4 +568,5 @@ components:
           nullable: true
         schemaVersion:
           type: integer
+          enum: [1]
           example: 1

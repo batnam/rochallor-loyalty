@@ -2,6 +2,14 @@ package io.github.batnam.loyalty.core;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.batnam.loyalty.core.config.BankDeployment;
+import io.github.batnam.loyalty.core.workflow.RuleWorkflows;
+import io.github.batnam.loyalty.core.member.CustomerIdentityStore;
+import io.github.batnam.loyalty.core.api.dto.EarnEventRequest;
+import io.github.batnam.loyalty.core.api.dto.EarnEventRequest.Grant;
+import io.github.batnam.loyalty.core.reversal.EarnPosting;
+import io.github.batnam.loyalty.core.reversal.ReversalService;
+import io.github.batnam.loyalty.core.reversal.PaymentStore;
 import io.github.batnam.loyalty.core.approval.ApprovalRequest;
 import io.github.batnam.loyalty.core.approval.ApprovalRequestStore;
 import io.github.batnam.loyalty.core.cohort.CohortRepository;
@@ -40,6 +48,8 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
+import java.math.BigDecimal;
+import java.util.concurrent.Executors;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -73,6 +83,8 @@ class CoreIntegrationTest {
 
     @DynamicPropertySource
     static void props(DynamicPropertyRegistry registry) {
+        registry.add("bank.identity.reverification-key", () -> "test-review");
+        registry.add("bank.expiry.notice-key", () -> "test-only");
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);
@@ -85,10 +97,18 @@ class CoreIntegrationTest {
     }
 
     @Autowired LedgerService ledger;
+    @Autowired EarnPosting posting;
+    @Autowired ReversalService reversals;
+    @Autowired PaymentStore payments;
+    @Autowired io.github.batnam.loyalty.core.api.LedgerController legacyLedger;
     @Autowired ReservationManager reservations;
     @Autowired MembershipAggregate membership;
+    @Autowired io.github.batnam.loyalty.core.api.ProjectionController projections;
+    @Autowired CustomerIdentityStore identities;
     @Autowired ApprovalRequestStore approvals;
+    @Autowired RuleWorkflows workflows;
     @Autowired ProgramExpiryProcessor expiry;
+    @Autowired io.github.batnam.loyalty.core.approval.ExpiryConversions conversions;
     @Autowired io.github.batnam.loyalty.core.program.ProgramConfigService programConfig;
     @Autowired io.github.batnam.loyalty.core.job.TierReevaluationProcessor tierReeval;
     @Autowired io.github.batnam.loyalty.core.job.TcsGraceJob tcsGraceJob;
@@ -101,8 +121,210 @@ class CoreIntegrationTest {
     @Autowired EntityManager em;
     @Autowired org.springframework.transaction.PlatformTransactionManager txManager;
 
+    @Test
+    @Transactional
+    void missingWorkflowCredentialDoesNotBypassAnExistingPause() {
+        var request = ApprovalRequest.activation("maker", "RULE_ACTIVATION", PROGRAM, 1, 1);
+        workflows.configure(PROGRAM, "admin", new RuleWorkflows.Route(
+                RuleWorkflows.Mode.PAUSED, RuleWorkflows.Owner.ROCHALLOR, 1));
+        assertThatThrownBy(() -> workflows.enqueue(request)).isInstanceOfSatisfying(CoreException.class,
+                error -> assertThat(error.code()).isEqualTo("WORKFLOW_PAUSED"));
+    }
+
     private long newMember(long customerId) {
         return membership.optIn(PROGRAM, customerId, 1).getMemberId();
+    }
+
+    @Test
+    @org.springframework.transaction.annotation.Transactional
+    void bankBindingRejectsDriftAndProfileRemoval() {
+        var cif = new BankDeployment.Identity("CIF", "CIF");
+        var programs = List.of(new BankDeployment.Program(1, "RDB_REWARDS", "VND", java.time.LocalDate.EPOCH));
+        var profile = new BankDeployment("bank-a", "Asia/Ho_Chi_Minh", cif, programs);
+        assertThat(identities.bindDeployment(profile)).isTrue();
+        assertThat(identities.bindDeployment(profile)).isTrue();
+        assertThat(identities.bindDeployment(new BankDeployment("bank-b", profile.zone(), cif, programs))).isFalse();
+        assertThat(identities.bindDeployment(new BankDeployment("bank-a", "UTC", cif, programs))).isFalse();
+        assertThat(identities.bindDeployment(new BankDeployment(null, null, null, null))).isFalse();
+        assertThat(identities.bindDeployment(new BankDeployment("bank-a", profile.zone(), cif,
+                List.of(new BankDeployment.Program(1, "WRONG", "VND", java.time.LocalDate.EPOCH))))).isFalse();
+        for (var changed : List.of(new BankDeployment.Program(1, "RDB_REWARDS", "USD", java.time.LocalDate.EPOCH),
+                new BankDeployment.Program(1, "RDB_REWARDS", "VND", java.time.LocalDate.EPOCH.plusDays(1)))) {
+            assertThat(identities.bindDeployment(new BankDeployment("bank-a", profile.zone(), cif, List.of(changed))))
+                    .isFalse();
+        }
+    }
+
+    @Test
+    @org.springframework.transaction.annotation.Transactional
+    void earnTargetsRespectTheOriginalActivePeriodAndExcludeLaterEnrolments() {
+        em.createNativeQuery("""
+                insert into program(program_id, program_code, qualifying_metric, expiry_months, current_tcs_version)
+                values (2,'SECOND','LIFETIME',12,1)
+                """).executeUpdate();
+        long first = newMember(2801);
+        em.flush();
+        Instant beforeExit = databaseTime();
+        membership.optOut(first);
+        em.flush();
+        Instant between = databaseTime();
+        membership.optIn(PROGRAM, 2801, 1);
+        long second = membership.optIn(2, 2801, 1).getMemberId();
+        em.flush();
+        Instant afterReturn = databaseTime();
+        assertThat(projections.earnTargets(2801, beforeExit)).extracting("memberId").containsExactly(first);
+        assertThat(projections.earnTargets(2801, between)).isEmpty();
+        assertThat(projections.earnTargets(2801, afterReturn)).extracting("memberId").containsExactly(first, second);
+        assertThat(projections.earnTargets(2801, Instant.EPOCH)).isEmpty();
+        var initial = projections.enrollment(2801, PROGRAM, Instant.EPOCH);
+        assertThat(initial.prior()).isEqualTo("FIRST");
+        assertThat(initial.member().memberId()).isEqualTo(first);
+        assertThat(initial.member().activeSince()).isBeforeOrEqualTo(beforeExit);
+        var reentry = projections.enrollment(2801, PROGRAM, between);
+        assertThat(reentry.prior()).isEqualTo("OPTED_OUT");
+        assertThat(reentry.member().activeSince()).isAfter(between);
+        assertThat(projections.enrollment(2801, PROGRAM, beforeExit).member()).isNull();
+        assertThat(projections.enrollment(2801, 2, between).prior()).isEqualTo("FIRST");
+    }
+
+    @Test
+    @org.springframework.transaction.annotation.Transactional
+    void legacyGapRequiresReviewInsteadOfAnEmptyTargetList() {
+        em.createNativeQuery("""
+                insert into program(program_id, program_code, qualifying_metric, expiry_months, current_tcs_version)
+                values (2,'SECOND','LIFETIME',12,1)
+                """).executeUpdate();
+        long id = newMember(2802);
+        membership.optIn(2, 2802, 1);
+        em.flush();
+        Instant at = databaseTime();
+        em.createNativeQuery("""
+                update membership_history set legacy_baseline=true, observed_at=clock_timestamp()
+                  where member_id=:id
+                """).setParameter("id", id).executeUpdate();
+        assertThat(projections.scopedTargets(2802, at)).extracting("status")
+                .containsExactly("HISTORY_UNKNOWN", "ACTIVE");
+        assertThatThrownBy(() -> projections.earnTargets(2802, at)).isInstanceOfSatisfying(
+                CoreException.class, error -> assertThat(error.code()).isEqualTo("MEMBERSHIP_HISTORY_UNKNOWN"));
+    }
+
+    @Test
+    @org.springframework.transaction.annotation.Transactional
+    void refundWaitsForDelayedTargetAndDoesNotReapplyTheFirst() {
+        em.createNativeQuery("""
+                insert into program(program_id, program_code, qualifying_metric, expiry_months, current_tcs_version)
+                values (2,'SECOND','LIFETIME',12,1)
+                """).executeUpdate();
+        long one = newMember(2803);
+        long two = membership.optIn(2, 2803, 1).getMemberId();
+        em.flush();
+        Instant when = databaseTime();
+        var targets = List.of(1L, 2L);
+        var first = new EarnEventRequest("split", 2803, one, 1, "CARD_SPEND", BigDecimal.TEN, "USD", when,
+                List.of(new Grant("split:1." + one + ".1", 100, 100, true)), targets);
+        var second = new EarnEventRequest("split", 2803, two, 2, "CARD_SPEND", BigDecimal.TEN, "USD", when,
+                List.of(new Grant("split:2." + two + ".1", 40, 40, true)), targets);
+        posting.post(first);
+        em.flush();
+        reversals.reversePaymentEvent("split", "split-half", 2803, BigDecimal.valueOf(5), "USD");
+        assertThat(payments.cases(0)).anyMatch(r -> r.reversalId().equals("split-half") && r.status().equals("WAITING"));
+        posting.post(first);
+        posting.post(second);
+        posting.post(second);
+        reversals.reversePaymentEvent("split", "split-half", 2803, BigDecimal.valueOf(5), "USD");
+        assertThat(members.findById(one).orElseThrow().getRedeemableBalance()).isEqualTo(50);
+        assertThat(members.findById(two).orElseThrow().getRedeemableBalance()).isEqualTo(20);
+        assertThat(payments.cases(0)).noneMatch(r -> r.reversalId().equals("split-half"));
+        assertThat(em.createNativeQuery("""
+                select count(*) from payment_refund_target t join payment_refund r on t.refund_id=r.id
+                where r.reversal_id='split-half' and t.status='APPLIED'
+                """, Long.class).getSingleResult()).isEqualTo(2L);
+        assertThatThrownBy(() -> legacyLedger.earn("split:1",
+                new io.github.batnam.loyalty.core.api.dto.EarnRequest(one, 1L, "CARD_SPEND", "split:1",
+                        100L, 100L, "USD", when))).isInstanceOf(CoreException.class);
+        assertThatThrownBy(() -> posting.post(new EarnEventRequest("split", 2803, one, 1, "CARD_SPEND",
+                BigDecimal.TEN, "USD", when, first.grants(), List.of(1L)))).isInstanceOf(CoreException.class);
+    }
+
+    @Test
+    @org.springframework.transaction.annotation.Transactional
+    void enrollmentTimeoutClosesOnlyMissingTargetsAndFinalizesRefunds() {
+        long one = newMember(2810);
+        em.flush();
+        var first = new EarnEventRequest("defer", 2810, one, 1, "CARD_SPEND", BigDecimal.TEN, "USD", databaseTime(),
+                List.of(new Grant("defer:1." + one + ".1", 100, 100, true)), List.of(1L, 2L));
+        posting.post(first);
+        reversals.reversePaymentEvent("defer", "defer-half", 2810, BigDecimal.valueOf(5), "USD");
+        assertThat(payments.cases(0)).anyMatch(r -> r.reversalId().equals("defer-half"));
+        posting.closeEnrollment("defer", List.of(2L));
+        posting.closeEnrollment("defer", List.of(2L));
+        reversals.reversePaymentEvent("defer", "defer-final", 2810, BigDecimal.valueOf(5), "USD");
+        assertThat(payments.cases(0)).noneMatch(r -> r.originalId().equals("defer"));
+        assertThat(members.findById(one).orElseThrow().getRedeemableBalance()).isZero();
+        assertThatThrownBy(() -> posting.closeEnrollment("defer", List.of(1L))).isInstanceOf(CoreException.class);
+    }
+
+    @Test
+    void closedMembershipCannotReturnThroughOptOutOrNewProgram() {
+        long member = newMember(2931);
+        membership.closeForCustomer(2931, "CUSTOMER_CLOSED");
+        assertThatThrownBy(() -> membership.optOut(member)).isInstanceOf(CoreException.class);
+        assertThatThrownBy(() -> membership.optIn(PROGRAM,2931,1)).isInstanceOf(CoreException.class);
+        assertThatThrownBy(() -> membership.optIn(2,2931,1)).isInstanceOf(CoreException.class);
+        var verified = Instant.now();
+        assertThatThrownBy(() -> membership.reverify(2931,"wrong","proof",verified)).isInstanceOf(CoreException.class);
+        membership.reverify(2931,"test-review","proof",verified);
+        assertThat(members.findById(member).orElseThrow().getStatus().name()).isEqualTo("CLOSED");
+        assertThat(membership.optIn(PROGRAM,2931,1).getMemberId()).isEqualTo(member);
+        membership.closeForCustomer(2931, "CUSTOMER_CLOSED");
+        membership.reverify(2931,"test-review","proof",verified);
+        assertThatThrownBy(() -> membership.optIn(PROGRAM,2931,1)).isInstanceOf(CoreException.class);
+    }
+
+    @Test
+    void explicitNoTargetsResolvesEarlyAndLaterRefunds() {
+        var event = new PaymentStore.Unallocated("none", 2804, "CARD_SPEND", BigDecimal.TEN, "USD", Instant.now());
+        reversals.reversePaymentEvent("none", "none-first", 2804, BigDecimal.ONE, "USD");
+        posting.noTargets(event);
+        posting.noTargets(event);
+        reversals.reversePaymentEvent("none", "none-second", 2804, null, "USD");
+        assertThat(payments.cases(0)).noneMatch(r -> r.originalId().equals("none"));
+        reversals.reversePaymentEvent("none", "none-duplicate", 2804, BigDecimal.ONE, "USD");
+        assertThat(payments.cases(0)).anyMatch(r -> r.reversalId().equals("none-duplicate")
+                && r.reason().equals("EXCEEDS_ORIGINAL"));
+        long m = newMember(2804);
+        assertThatThrownBy(() -> posting.post(new EarnEventRequest("none", 2804, m, PROGRAM, "CARD_SPEND",
+                BigDecimal.TEN, "USD", event.occurredAt(), List.of()))).isInstanceOf(CoreException.class);
+    }
+
+    @Test
+    @org.springframework.transaction.annotation.Transactional
+    void delayedClosureExcludesEventsAfterBusinessClose() {
+        long id = newMember(2805);
+        em.flush();
+        Instant before = databaseTime();
+        Instant closed = databaseTime();
+        Instant after = databaseTime();
+        membership.closeForCustomer(2805, "CUSTOMER_CLOSED", closed);
+        assertThat(projections.earnTargets(2805, before)).extracting("memberId").containsExactly(id);
+        assertThat(projections.earnTargets(2805, after)).isEmpty();
+    }
+
+    private Instant databaseTime() {
+        return (Instant) em.createNativeQuery("select clock_timestamp()", Instant.class).getSingleResult();
+    }
+
+    @Test
+    void overflowAndImpreciseMoneyLeaveNoPartialBalance() {
+        long m = newMember(2701);
+        ledger.appendEarn(m, PROGRAM, "overflow:base", 0, 1, "TOPUP", "VND", Instant.now());
+        assertThatThrownBy(() -> posting.post(new EarnEventRequest("overflow", 2701, m, PROGRAM,
+                "TOPUP", BigDecimal.ONE, "VND", Instant.now(),
+                List.of(new Grant("overflow:1", 0, Long.MAX_VALUE, true))))).isInstanceOf(CoreException.class);
+        assertThatThrownBy(() -> posting.post(new EarnEventRequest("imprecise", 2701, m, PROGRAM,
+                "TOPUP", new BigDecimal("12.345"), "USD", Instant.now(),
+                List.of(new Grant("imprecise:1", 0, 1, true))))).isInstanceOf(CoreException.class);
+        assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(1);
     }
 
     @Test
@@ -119,19 +341,71 @@ class CoreIntegrationTest {
     }
 
     @Test
+    void unresolvedPayoutSurvivesExpiryAndOnlyItsOrderCanSettle() {
+        long m = newMember(2401);
+        ledger.appendEarn(m, PROGRAM, "earn:2401", 100, 100, "CARD_SPEND", "USD", Instant.now());
+        assertThatThrownBy(() -> reservations.reserveCashback(m, 2402, PROGRAM, 80, 9L, 5, "order-1"))
+                .isInstanceOf(CoreException.class);
+        long id = reservations.reserveCashback(m, 2401, PROGRAM, 80, 9L, 5, "order-1").reservationId();
+        backdateReservationTtl(id, Instant.now().minusSeconds(30));
+        ttlSweeper.sweep();
+        assertThat(reservations.reserveCashback(m, 2401, PROGRAM, 80, 9L, 5, "order-1").reservationId())
+                .isEqualTo(id);
+        assertThatThrownBy(() -> reservations.reserve(m, PROGRAM, 21, null, null, "again:2401"))
+                .isInstanceOf(CoreException.class);
+        assertThatThrownBy(() -> reservations.release(id, "TTL_EXPIRED")).isInstanceOf(CoreException.class);
+        assertThatThrownBy(() -> reservations.commit(id, "paid", null, "other")).isInstanceOf(CoreException.class);
+        var settled = reservations.commit(id, "paid", null, "order-1");
+        assertThat(reservations.commit(id, "paid", null, "order-1").ledgerEntryId()).isEqualTo(settled.ledgerEntryId());
+        assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(20);
+    }
+
+    @Test
     void reserveThenCommitConsumesCohortsFifo() {
         long m = newMember(2002);
         ledger.appendEarn(m, PROGRAM, "earn:2002:a", 0, 100, "CARD_SPEND", "USD", Instant.now().minusSeconds(60));
         ledger.appendEarn(m, PROGRAM, "earn:2002:b", 0, 200, "CARD_SPEND", "USD", Instant.now());
 
         Reservation held = reservations.reserve(m, PROGRAM, 150, 9L, null, "idem:2002:1");
-        reservations.commit(held.reservationId(), "disbursement-xyz");
+        var committed = reservations.commit(held.reservationId(), "disbursement-xyz");
+        assertThat(reservations.commit(held.reservationId(), "disbursement-xyz").ledgerEntryId())
+                .isEqualTo(committed.ledgerEntryId());
 
         assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(150);
         List<PointCohort> ordered = cohorts.findByMemberIdAndProgramIdOrderByEarnedAtAsc(m, PROGRAM);
         assertThat(ordered.get(0).getConsumedAmount()).isEqualTo(100);   // oldest fully consumed
         assertThat(ordered.get(1).getConsumedAmount()).isEqualTo(50);    // remainder from next
         assertThat(ledgerRepo.findBySourceRefAndEntryType("reservation-" + held.reservationId(), EntryType.Redeemed)).isPresent();
+    }
+
+    @Test
+    void tierBoostGrantAndDebitCommitTogetherAndReplayOnce() {
+        long m = newMember(2300);
+        ledger.appendEarn(m, PROGRAM, "earn:2300:1", 0, 100, "CARD_SPEND", "USD", Instant.now());
+        long id = reservations.reserve(m, PROGRAM, 90, 9L, null, "idem:2300:1").reservationId();
+        assertThatThrownBy(() -> reservations.commit(id, "boost", -1L)).isInstanceOf(CoreException.class);
+        assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(100);
+        assertThat(ledgerRepo.findBySourceRefAndEntryType("reservation-" + id, EntryType.Redeemed)).isEmpty();
+        var result = reservations.commit(id, "boost", 2000L);
+        assertThat(reservations.commit(id, "boost", 2000L).ledgerEntryId()).isEqualTo(result.ledgerEntryId());
+        var member = members.findById(m).orElseThrow();
+        assertThat(member.getRedeemableBalance()).isEqualTo(10);
+        assertThat(member.getQualifyingBalance()).isEqualTo(2000);
+    }
+
+    @Test
+    void reservationKeyCannotBeReusedForADifferentMemberOrCost() {
+        long m = newMember(2301);
+        ledger.appendEarn(m, PROGRAM, "earn:2301", 0, 100, "CARD_SPEND", "USD", Instant.now());
+        assertThatThrownBy(() -> reservations.reserve(m, PROGRAM, 0, 9L, null, "zero"))
+                .isInstanceOf(CoreException.class);
+        var held = reservations.reserve(m, PROGRAM, 80, 9L, null, "idem:2301");
+        assertThat(reservations.reserve(m, PROGRAM, 80, 9L, null, "idem:2301").reservationId())
+                .isEqualTo(held.reservationId());
+        assertThatThrownBy(() -> reservations.reserve(m, PROGRAM, 90, 9L, null, "idem:2301"))
+                .isInstanceOf(CoreException.class);
+        assertThatThrownBy(() -> reservations.reserve(m + 1, PROGRAM, 80, 9L, null, "idem:2301"))
+                .isInstanceOf(CoreException.class);
     }
 
     @Test
@@ -223,6 +497,45 @@ class CoreIntegrationTest {
     }
 
     @Test
+    void rejoinWaitsForExpiryBeforeReadingTheBalance() throws Exception {
+        long member = newMember(2944);
+        ledger.appendEarn(member,PROGRAM,"expiry-race",70,70,"CARD_SPEND","USD",Instant.now().minus(800, ChronoUnit.DAYS));
+        membership.optOut(member);
+        try (var pool = Executors.newSingleThreadExecutor()) {
+            var pending = new org.springframework.transaction.support.TransactionTemplate(txManager).execute(status -> {
+                expiry.expireProgram(PROGRAM,Instant.now());
+                em.flush();
+                var rejoin = pool.submit(() -> membership.optIn(PROGRAM,2944,1));
+                long until = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+                while (System.nanoTime() < until) {
+                    if (Boolean.TRUE.equals(em.createNativeQuery("""
+                            select exists(select 1 from pg_stat_activity
+                              where pg_backend_pid()=any(pg_blocking_pids(pid)))
+                            """).getSingleResult())) return rejoin;
+                }
+                throw new AssertionError("rejoin never waited for the expiry transaction");
+            });
+            assertThat(pending.get(10,java.util.concurrent.TimeUnit.SECONDS).getRedeemableBalance()).isZero();
+            assertThat(members.findById(member).orElseThrow().getRedeemableBalance()).isZero();
+        }
+    }
+
+    @Test
+    void rejoiningBeforeTheNightlyJobOnlyRestoresUnexpiredPoints() {
+        long member = newMember(2943);
+        ledger.appendEarn(member, PROGRAM, "expired-at-return", 70, 70, "CARD_SPEND", "USD",
+                Instant.now().minus(800, ChronoUnit.DAYS));
+        ledger.appendEarn(member, PROGRAM, "valid-at-return", 30, 30, "CARD_SPEND", "USD", Instant.now());
+        membership.optOut(member);
+        var back = membership.optIn(PROGRAM, 2943, 1);
+        assertThat(back.getMemberId()).isEqualTo(member);
+        assertThat(back.getRedeemableBalance()).isEqualTo(30);
+        assertThat(back.getCurrentTierCode()).isEqualTo("BRONZE");
+        expiry.expireProgram(PROGRAM, Instant.now());
+        assertThat(members.findById(member).orElseThrow().getRedeemableBalance()).isEqualTo(30);
+    }
+
+    @Test
     void expiryJobExpiresUnconsumedCohort() {
         long m = newMember(2008);
         // earned 25 months ago; seed Program expiry is 24 months -> cohort is past expiry now.
@@ -262,10 +575,273 @@ class CoreIntegrationTest {
     }
 
     @Test
+    void reversalMatchesOnlyTheOriginalEventAndItsCustomer() {
+        long m = newMember(2211);
+        for (String ref : List.of("order_1:7", "order_1:8", "order_1:part:7", "orderX1:7")) {
+            ledger.appendEarn(m, PROGRAM, ref, 100, 100, "CARD_SPEND", "USD", Instant.now());
+        }
+        long other = newMember(2212);
+        ledger.appendEarn(other, PROGRAM, "order_1:9", 10, 10, "CARD_SPEND", "USD", Instant.now());
+        template.send("loyalty.payment.reversed.v1", "2211", """
+                {"originalEventId":"order_1","reversalEventId":"rev-1","customerId":2211}""");
+        awaitReversed(m, "order_1:8");
+        assertThat(members.findById(other).orElseThrow().getRedeemableBalance()).isEqualTo(10);
+        assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(200);
+    }
+
+    @Test
+    void legacyGrantCannotBeReplacedByAChangedOrEmptyRuleSet() {
+        long m = newMember(2601);
+        ledger.appendEarn(m, PROGRAM, "old:partial:1", 7, 7, "TOPUP", "USD", Instant.now());
+        for (var grants : List.of(List.<Grant>of(), List.of(new Grant("old:partial:2", 5, 5, true)))) {
+            assertThatThrownBy(() -> posting.post(new EarnEventRequest("old:partial", 2601, m, PROGRAM,
+                    "TOPUP", BigDecimal.ONE, "USD", Instant.now(), grants))).isInstanceOf(CoreException.class)
+                    .hasFieldOrPropertyWithValue("code", "EARN_CONFLICT");
+        }
+        assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(7);
+        refund("old:partial", "old-reversal", 2601);
+        assertThat(payments.cases(0)).anyMatch(r -> "MISSING_ORIGINAL_AMOUNT".equals(r.reason()));
+    }
+
+    @Test
+    void legacyGrantWithWrongCustomerIsNotAnEarlyRefund() {
+        long m = newMember(2602);
+        ledger.appendEarn(m, PROGRAM, "old:foreign:1", 7, 7, "TOPUP", "USD", Instant.now());
+        reversals.reversePaymentEvent("old:foreign", "wrong-customer", 2603, null, null);
+        assertThat(payments.cases(0)).anyMatch(r -> r.status().equals("REJECTED")
+                && "CUSTOMER_MISMATCH".equals(r.reason()));
+        assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(7);
+    }
+
+    @Test
+    void concurrentRefundsApplyToActualPostCapGrantsAndTheirOwnCohorts() throws Exception {
+        long m = newMember(2501);
+        ledger.appendEarn(m, PROGRAM, "unrelated:1", 20, 20, "CARD_SPEND", "USD", Instant.now().minusSeconds(3600));
+        var event = new EarnEventRequest("many", 2501, m, PROGRAM, "TOPUP",
+                new BigDecimal("0.03"), "USD", Instant.now(),
+                List.of(new Grant("many:1", 10, 10, true), new Grant("many:2", 4, 5, true)));
+        var receipt = posting.post(event);
+        assertThat(posting.post(event)).isEqualTo(receipt);
+        try (var pool = Executors.newFixedThreadPool(3)) {
+            var first = pool.submit(() -> refund("many", "a", 2501));
+            var duplicate = pool.submit(() -> refund("many", "a", 2501));
+            var second = pool.submit(() -> refund("many", "b", 2501));
+            first.get();
+            duplicate.get();
+            second.get();
+        }
+        // Granted 10+5, reclaimed floor(20/3)+floor(10/3) = 9. Qualifying 10+4 less 6+2.
+        assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(26);
+        assertThat(members.findById(m).orElseThrow().getQualifyingBalance()).isEqualTo(26);
+        assertThat(cohorts.findByMemberIdAndProgramIdOrderByEarnedAtAsc(m, PROGRAM))
+                .extracting(PointCohort::remaining).containsExactlyInAnyOrder(20L, 4L, 2L);
+        reversals.reversePaymentEvent("many", "remainder", 2501, null, null);
+        assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(20);
+        assertThat(members.findById(m).orElseThrow().getQualifyingBalance()).isEqualTo(20);
+    }
+
+    private void refund(String event, String id, long customer) {
+        reversals.reversePaymentEvent(event, id, customer, new BigDecimal("0.01"), "USD");
+    }
+
+    @Test
+    void waitingRefundResolvesWhenNoRuleFiresAndConflictingGrantIsRejected() {
+        long m = newMember(2502);
+        refund("empty", "no-points", 2502);
+        assertThat(payments.cases(0)).anyMatch(r -> r.reversalId().equals("no-points") && r.status().equals("WAITING"));
+        Instant when = Instant.now();
+        posting.post(new EarnEventRequest("empty", 2502, m, PROGRAM, "TOPUP", BigDecimal.ONE, "USD", when, List.of()));
+        assertThat(payments.cases(0)).noneMatch(r -> r.reversalId().equals("no-points"));
+        assertThatThrownBy(() -> posting.post(new EarnEventRequest("empty", 2502, m, PROGRAM, "TOPUP",
+                BigDecimal.ONE, "USD", when, List.of(new Grant("empty:1", 1, 1, true)))))
+                .isInstanceOf(CoreException.class).hasFieldOrPropertyWithValue("code", "EARN_CONFLICT");
+        assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isZero();
+    }
+
+    @Test
+    void spentPointsCanBecomeDebtAndAmbiguousPoliciesRequireReview() {
+        long m = newMember(2503);
+        posting.post(new EarnEventRequest("spent", 2503, m, PROGRAM, "TOPUP", new BigDecimal("0.02"),
+                "USD", Instant.now(), List.of(new Grant("spent:1", 10, 10, true))));
+        reservations.commit(reservations.reserve(m, PROGRAM, 10, null, null, "spent-key").reservationId(), "spent");
+        refund("spent", "spent-part", 2503);
+        assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(-5);
+        assertThatThrownBy(() -> reservations.reserve(m, PROGRAM, 1, null, null, "overdrawn"))
+                .isInstanceOf(CoreException.class);
+        posting.post(new EarnEventRequest("fixed", 2503, m, PROGRAM, "TOPUP", BigDecimal.ONE,
+                "USD", Instant.now(), List.of(new Grant("fixed:1", 10, 10, false))));
+        refund("fixed", "fixed-part", 2503);
+        assertThat(payments.cases(0)).anyMatch(r -> r.reversalId().equals("fixed-part")
+                && r.reason().equals("NON_PROPORTIONAL_REWARD"));
+        assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(5);
+    }
+
+    @Test
+    void shorteningAnOldCohortRequiresApprovalDeliveryEvidenceAndFullGrace() {
+        long member = newMember(2921);
+        var earned = Instant.now().atZone(java.time.ZoneOffset.UTC).minusMonths(15).toInstant();
+        posting.post(new EarnEventRequest("grace", 2921, member, PROGRAM, "TOPUP", BigDecimal.TEN, "USD",
+                earned, List.of(new Grant("grace:1", 0, 100, true, null, 24))));
+        var cohort = cohorts.findByMemberIdAndProgramIdOrderByEarnedAtAsc(member, PROGRAM).getFirst();
+        var change = new io.github.batnam.loyalty.core.approval.ExpiryConversions.Change(cohort.getCohortId(),12,7);
+        assertThatThrownBy(() -> conversions.propose(2,"maker",change)).isInstanceOf(CoreException.class);
+        var plan = conversions.propose(PROGRAM,"maker",change);
+        assertThat(plan.remaining()).isEqualTo(100);
+        assertThat(plan.proposed()).isBefore(Instant.now());
+        long id = plan.requestId();
+        assertThatThrownBy(() -> conversions.notice(PROGRAM,id,"test-only","delivered")).isInstanceOf(CoreException.class);
+        assertThatThrownBy(() -> approvals.confirm("maker",id,"approval")).isInstanceOf(CoreException.class);
+        approvals.confirm("checker",id,"approval");
+        assertThatThrownBy(() -> conversions.notice(PROGRAM,id,"wrong","delivered")).isInstanceOf(CoreException.class);
+        expiry.expireProgram(PROGRAM,Instant.now().plusSeconds(864000));
+        assertThat(cohorts.findById(change.cohortId()).orElseThrow().getExpiresAt()).isEqualTo(cohort.getExpiresAt());
+        var notified = conversions.notice(PROGRAM,id,"test-only","delivered");
+        assertThat(conversions.notice(PROGRAM,id,"test-only","delivered")).isEqualTo(notified);
+        expiry.expireProgram(PROGRAM,notified.effectiveAt().minusSeconds(1));
+        assertThat(members.findById(member).orElseThrow().getRedeemableBalance()).isEqualTo(100);
+        expiry.expireProgram(PROGRAM,notified.effectiveAt().plusSeconds(1));
+        expiry.expireProgram(PROGRAM,notified.effectiveAt().plusSeconds(2));
+        assertThat(members.findById(member).orElseThrow().getRedeemableBalance()).isZero();
+        assertThat(conversions.get(PROGRAM,id).original()).isEqualTo(cohort.getExpiresAt());
+    }
+
+    @Test
+    void expiryMonthsArePinnedToEachIssuedCohort() {
+        long member = newMember(2910);
+        var at = Instant.parse("2024-02-29T04:30:00Z");
+        for (int months : List.of(24, 12)) {
+            var grant = new Grant("expire-" + months + ":1", 0, 100, true, null, months);
+            var request = new EarnEventRequest("expire-" + months, 2910, member, PROGRAM, "TOPUP",
+                    BigDecimal.TEN, "USD", at, List.of(grant));
+            posting.post(request);
+            posting.post(request);
+            at = at.plusSeconds(1);
+        }
+        assertThat(cohorts.findByMemberIdAndProgramIdOrderByEarnedAtAsc(member, PROGRAM))
+                .extracting("expiresAt").containsExactly(Instant.parse("2026-02-28T04:30:00Z"),
+                        Instant.parse("2025-02-28T04:30:01Z"));
+        expiry.expireProgram(PROGRAM, Instant.parse("2025-03-01T00:00:00Z"));
+        var after = members.findById(member).orElseThrow();
+        assertThat(after.getRedeemableBalance()).isEqualTo(100);
+        assertThat(after.getQualifyingBalance()).isZero();
+    }
+
+    @Test
+    void expiryLeavesProtectedAmountsForSettlementAndExpiresOnlyReleasedRemainders() {
+        for (long customer : List.of(2923L,2924L)) {
+            long m = newMember(customer);
+            String key = "held-expiry-" + customer;
+            ledger.appendEarn(m, PROGRAM, key, 100, 100, "TOPUP", "USD", Instant.now());
+            long hold = reservations.reserveCashback(m,customer,PROGRAM,70,9L,5,key).reservationId();
+            var later = Instant.now().atZone(java.time.ZoneOffset.UTC).plusMonths(25).toInstant();
+            expiry.expireProgram(PROGRAM,later);
+            assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(70);
+            if (customer == 2923L) reservations.commit(hold,"paid",null,key);
+            else reservations.release(hold,"declined",key);
+            expiry.expireProgram(PROGRAM,later.plusSeconds(1));
+            assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isZero();
+            assertThat(cohorts.findByMemberIdAndProgramIdOrderByEarnedAtAsc(m,PROGRAM).getFirst().remaining()).isZero();
+        }
+    }
+
+    @Test
+    void aFullRefundBeforeAnIndependentGrantLeavesNothingToSpend() {
+        long member = newMember(2925);
+        var at = Instant.now();
+        var base = new Grant("pending:1." + member + ".8.0",50,50,true,new EarnEventRequest.Recovery(false,false,false),null);
+        var extra = new Grant("pending:1." + member + ".8.1",30,30,true,base.recovery(),null);
+        reversals.reversePaymentEvent("pending","pending-full",2925,null,"USD");
+        posting.post(new EarnEventRequest("pending",2925,member,PROGRAM,"TOPUP",BigDecimal.TEN,"USD",at,
+                List.of(base),List.of(PROGRAM),true));
+        assertThat(members.findById(member).orElseThrow().getRedeemableBalance()).isZero();
+        var complete = new EarnEventRequest("pending",2925,member,PROGRAM,"TOPUP",BigDecimal.TEN,"USD",at,
+                List.of(base,extra),List.of(PROGRAM));
+        posting.post(complete);
+        posting.post(complete);
+        assertThat(members.findById(member).orElseThrow().getRedeemableBalance()).isZero();
+    }
+
+    @Test
+    void aPendingGroupCanOnlyAppendAndRefundReconcilesAfterCompletion() {
+        long member = newMember(2912);
+        var base = new Grant("part:1." + member + ".8.0", 50, 50, true,
+                new EarnEventRequest.Recovery(false, false, false), null);
+        var bonus = new Grant("part:1." + member + ".8.1", 30, 30, true, base.recovery(), null);
+        var at = Instant.now();
+        var started = new EarnEventRequest("part", 2912, member, PROGRAM, "TOPUP", BigDecimal.TEN, "USD",
+                at, List.of(base), List.of(PROGRAM), true);
+        posting.post(started);
+        posting.post(started);
+        assertThat(members.findById(member).orElseThrow().getRedeemableBalance()).isEqualTo(50);
+        assertThatThrownBy(() -> posting.post(new EarnEventRequest("part", 2912, member, PROGRAM, "TOPUP",
+                BigDecimal.TEN, "USD", at, List.of(bonus), List.of(PROGRAM)))).isInstanceOf(CoreException.class);
+        reversals.reversePaymentEvent("part", "part-half", 2912, BigDecimal.valueOf(5), "USD");
+        assertThat(members.findById(member).orElseThrow().getRedeemableBalance()).isEqualTo(25);
+        var complete = new EarnEventRequest("part", 2912, member, PROGRAM, "TOPUP", BigDecimal.TEN, "USD",
+                at, List.of(base, bonus), List.of(PROGRAM));
+        posting.post(complete);
+        posting.post(complete);
+        assertThat(members.findById(member).orElseThrow().getRedeemableBalance()).isEqualTo(40);
+        assertThat(payments.cases(0)).noneMatch(r -> r.originalId().equals("part"));
+        assertThatThrownBy(() -> posting.post(started)).isInstanceOf(CoreException.class);
+    }
+
+    @Test
+    void recoveryFloorRespectsAnExistingReservationWhenItSettlesLater() {
+        long member = newMember(2911);
+        var grant = new Grant("held-floor:1", 0, 100, true, new EarnEventRequest.Recovery(false, true, true), null);
+        posting.post(new EarnEventRequest("held-floor", 2911, member, PROGRAM, "TOPUP",
+                BigDecimal.TEN, "USD", Instant.now(), List.of(grant)));
+        var hold = reservations.reserve(member, PROGRAM, 70, null, null, "held-floor-key");
+        reversals.reversePaymentEvent("held-floor", "held-floor-end", 2911, BigDecimal.TEN, "USD");
+        assertThat(members.findById(member).orElseThrow().getRedeemableBalance()).isEqualTo(70);
+        reservations.commit(hold.reservationId(), "held-floor-settled");
+        assertThat(members.findById(member).orElseThrow().getRedeemableBalance()).isZero();
+        assertThat(payments.shortfalls(PROGRAM, 0)).anyMatch(s -> s.eventId().equals("held-floor") && s.redeemable()==70);
+    }
+
+    @Test
+    void boundedRecoveryDebitsOnlyRemainingPointsAndReportsTheUnrecoveredPartOnce() {
+        long member = newMember(2900);
+        var recovery = new EarnEventRequest.Recovery(false, true, true);
+        var grant = new Grant("bounded:1", 0, 100, true, recovery, null);
+        var request = new EarnEventRequest("bounded", 2900, member, PROGRAM, "TOPUP", BigDecimal.TEN,
+                "USD", Instant.now(), List.of(grant));
+        posting.post(request);
+        posting.post(request);
+        reservations.commit(reservations.reserve(member, PROGRAM, 70, null, null, "floor-key").reservationId(), "floor");
+        reversals.reversePaymentEvent("bounded", "bounded-first", 2900, BigDecimal.ONE, "USD");
+        reversals.reversePaymentEvent("bounded", "bounded-end", 2900, BigDecimal.valueOf(9), "USD");
+        reversals.reversePaymentEvent("bounded", "bounded-end", 2900, BigDecimal.valueOf(9), "USD");
+        assertThat(members.findById(member).orElseThrow().getRedeemableBalance()).isZero();
+        assertThat(payments.shortfalls(PROGRAM, 0)).filteredOn(s -> s.eventId().equals("bounded"))
+                .singleElement().satisfies(s -> {
+                    assertThat(s.qualifying()).isZero();
+                    assertThat(s.redeemable()).isEqualTo(70);
+                });
+        assertThat(payments.cases(0)).anyMatch(r -> r.reversalId().equals("bounded-end")
+                && r.reason().equals("RECOVERY_SHORTFALL"));
+    }
+
+    @Test
+    void amountlessLegacyReversalCannotDeductExpiredOrUnrelatedPoints() {
+        long m = newMember(2504);
+        ledger.appendEarn(m, PROGRAM, "legacy:7", 100, 100, "CARD_SPEND", "USD",
+                Instant.now().minus(900, ChronoUnit.DAYS));
+        expiry.expireProgram(PROGRAM, Instant.now());
+        ledger.appendEarn(m, PROGRAM, "fresh:8", 20, 20, "CARD_SPEND", "USD", Instant.now());
+        reversals.reversePaymentEvent("legacy", "after-expiry", 2504, null, "USD");
+        assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(20);
+        assertThat(payments.cases(0)).anyMatch(r -> r.reversalId().equals("after-expiry")
+                && "EXPIRED_POINTS".equals(r.reason()));
+        reversals.reversePaymentEvent("fresh", "wrong-currency", 2504, null, "VND");
+        assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(20);
+    }
+
+    @Test
     void paymentReversedClawsBackPoints() {
         long m = newMember(2013);
-        // Earn comes from loyalty-earning shaped as sourceRef = eventId:ruleId; the reversal matches by the
-        // bare eventId prefix (JpaLedger appends ":%").
+        // One event can fire multiple rules, each using sourceRef = eventId:ruleId.
         ledger.appendEarn(m, PROGRAM, "evt-REV-1:ruleA", 400, 400, "CARD_SPEND", "USD", Instant.now());
         assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(400);
         assertThat(members.findById(m).orElseThrow().getQualifyingBalance()).isEqualTo(400);
@@ -274,7 +850,7 @@ class CoreIntegrationTest {
         String body = """
                 {"eventId":"it:rev:1","eventType":"loyalty.payment.reversed.v1",
                  "occurredAt":"2026-06-01T10:30:00Z","schemaVersion":1,
-                 "originalEventId":"evt-REV-1"}""";
+                 "originalEventId":"evt-REV-1","reversalEventId":"rev-2013","customerId":2013}""";
         template.send("loyalty.payment.reversed.v1", "evt-REV-1", body);
 
         awaitReversed(m, "evt-REV-1:ruleA");
@@ -380,6 +956,8 @@ class CoreIntegrationTest {
 
         // Backdate the TTL into the past so the sweeper sees it as expired, then run the sweep.
         backdateReservationTtl(held.reservationId(), Instant.now().minus(10, ChronoUnit.MINUTES));
+        assertThatThrownBy(() -> reservations.commit(held.reservationId(), "late-webhook"))
+                .hasMessageContaining("expired");
         ttlSweeper.sweep();
 
         // The reservation is RELEASED, the 100 is fully reservable again, balance untouched, no ledger entry.

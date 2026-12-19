@@ -24,7 +24,7 @@ class ReservationTest {
     @Test
     void commitMovesToCommittedWithExternalRef() {
         Reservation r = Reservation.rehydrate(7L, 1L, 10L, 500, 9L, "idem-1",
-                ReservationStatus.HELD, null, TTL);
+                ReservationStatus.HELD, null, TTL, Instant.EPOCH);
         r.commit("disbursement-xyz");
         assertThat(r.isCommitted()).isTrue();
         assertThat(r.isHeld()).isFalse();
@@ -34,7 +34,7 @@ class ReservationTest {
     @Test
     void releaseMovesToReleased() {
         Reservation r = Reservation.rehydrate(7L, 1L, 10L, 500, 9L, "idem-1",
-                ReservationStatus.HELD, null, TTL);
+                ReservationStatus.HELD, null, TTL, Instant.EPOCH);
         r.release();
         assertThat(r.isReleased()).isTrue();
         assertThat(r.isHeld()).isFalse();

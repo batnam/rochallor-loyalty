@@ -24,6 +24,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionOperations;
 import org.springframework.web.client.RestClientResponseException;
 
 import java.util.Map;
@@ -36,9 +37,8 @@ import java.util.Optional;
  * saga from a partner outcome. The Saga is the only writer of {@code redemption_saga}; adapters only
  * return outcomes.
  *
- * <p>The in-process commit/release HTTP calls to core run inside this transaction — the design choice
- * that keeps the sub-second paths consistent (L3 §3.1). A reject (eligibility / inventory / balance) is
- * surfaced as a {@code 409} before any saga row exists.
+ * <p>Cashback and vouchers persist the request and inventory hold before dispatch. Other adapters retain
+ * their existing in-process transaction.
  */
 @Service
 public class RedemptionOrchestrator {
@@ -47,6 +47,8 @@ public class RedemptionOrchestrator {
     private static final ObjectMapper PARAMS = new ObjectMapper();
     private static final String AGGREGATE = "Redemption";
 
+    private final TransactionOperations transactions;
+    private final CashbackProcessor cashback;
     private final Rewards rewards;
     private final EligibilityEngine eligibility;
     private final LedgerClient ledger;
@@ -59,7 +61,10 @@ public class RedemptionOrchestrator {
     public RedemptionOrchestrator(Rewards rewards, EligibilityEngine eligibility,
                                   LedgerClient ledger, AdapterRegistry adapters, SagaRepository sagas,
                                   RedemptionIdempotencyRepository idempotency, OutboxRelay outbox,
-                                  RedemptionProperties props) {
+                                  RedemptionProperties props, TransactionOperations transactions,
+                                  CashbackProcessor cashback) {
+        this.transactions = transactions;
+        this.cashback = cashback;
         this.rewards = rewards;
         this.eligibility = eligibility;
         this.ledger = ledger;
@@ -70,33 +75,109 @@ public class RedemptionOrchestrator {
         this.props = props;
     }
 
-    @Transactional
     public RedemptionResult submit(long memberId, long customerId, String accountNumber, long programId,
-                                   long rewardId, String idempotencyKey, String stepUpToken) {
-        // Replay short-circuit: a key we've already processed returns its original saga verbatim.
-        if (idempotency.existsById(idempotencyKey)) {
-            RedemptionSaga original = sagas.findById(
-                    idempotency.findById(idempotencyKey).orElseThrow().getSagaId()).orElseThrow();
-            return RedemptionResult.of(original, true);
+                                   long rewardId, String idempotencyKey, String stepUpToken, boolean externalIdentity,
+                                   Integer rewardRevision) {
+        if (customerId < 0 && !externalIdentity) {
+            throw RedemptionException.badRequest("INVALID_CIF", "v1 requires a bank CIF");
         }
+        if (idempotencyKey == null || idempotencyKey.isBlank() || idempotencyKey.length() > 128) {
+            throw RedemptionException.badRequest("INVALID_KEY", "expected an idempotency key of 1 to 128 characters");
+        }
+        var request = new Request(memberId, customerId, accountNumber, programId, rewardId, idempotencyKey, externalIdentity, rewardRevision);
+        var replay = replay(request);
+        if (replay.isPresent()) return replay.get();
 
+        MemberProjectionResponse projection = ledger.projection(memberId, programId);
+        Started started = transactions.execute(tx -> {
+            idempotency.lockKey(idempotencyKey);
+            return replay(request).map(r -> new Started(r, null)).orElseGet(() -> start(request, projection, stepUpToken));
+        });
+        RedemptionResult result = started.result();
+        if (started.voucher() != null) {
+            var response = adapters.resolve(RewardType.THIRD_PARTY_VOUCHER).fulfil(started.voucher());
+            return transactions.execute(tx -> {
+                var saga = sagas.findBySagaId(result.sagaId()).orElseThrow();
+                if (saga.getStatus() == SagaStatus.FULFILLING) applyResult(saga, response);
+                return RedemptionResult.of(saga, false);
+            });
+        }
+        if (!result.replayed() && result.status() == SagaStatus.RESERVED) {
+            return cashback.dispatch(result.sagaId(), accountNumber);
+        }
+        return result;
+    }
+
+    private record Request(long memberId, long customerId, String account, long programId, long rewardId, String key,
+                           boolean externalIdentity, Integer rewardRevision) {}
+
+    private Optional<RedemptionResult> replay(Request request) {
+        return idempotency.findById(request.key()).map(key -> {
+            RedemptionSaga original = sagas.findById(key.getSagaId()).orElseThrow();
+            if (original.getMemberId() != request.memberId() || original.getProgramId() != request.programId()
+                    || original.getRewardId() != request.rewardId()
+                    || original.getCashback() != null && !cashback.matches(original.getCashback(),
+                            request.customerId(), request.account())) {
+                throw RedemptionException.conflict("IDEMPOTENCY_CONFLICT", "key belongs to another redemption");
+            }
+            if (original.getCashback() != null && original.getStatus() == SagaStatus.FAILED
+                    && original.getReservationId() == null) {
+                throw RedemptionException.conflict(original.getFailureReason(), "Core rejected the reservation");
+            }
+            return RedemptionResult.of(original, true);
+        });
+    }
+
+    private record Started(RedemptionResult result, SagaContext voucher) {}
+
+    private Started start(Request request, MemberProjectionResponse projection, String proof) {
+        long memberId = request.memberId();
+        long programId = request.programId();
+        long rewardId = request.rewardId();
+        String idempotencyKey = request.key();
         RewardView reward = rewards.find(rewardId)
+                .filter(r -> r.programId() == programId)
                 .orElseThrow(() -> RedemptionException.notFound("REWARD_NOT_FOUND", "reward " + rewardId));
 
-        // Eligibility gate — cheap rejects before any balance/inventory is touched.
-        MemberProjectionResponse projection = ledger.projection(memberId, programId);
-        MemberSnapshot member = new MemberSnapshot(null, null, null, projection.redeemableBalance(), null);
-        int priorRedemptions = sagas.countByMemberIdAndRewardIdAndStatus(memberId, rewardId, SagaStatus.COMMITTED);
-        EligibilityDecision decision = eligibility.check(reward.active(),
-                rewards.eligibilityRulesFor(rewardId), member, reward.pointCost(), priorRedemptions);
+        // A legacy request without a quote can only accept the initial catalogue price.
+        int quoted = request.rewardRevision() == null ? 1 : request.rewardRevision();
+        if (quoted != reward.revision()) {
+            throw RedemptionException.conflict("QUOTE_CHANGED", "refresh the reward and confirm the current price");
+        }
+        if (!"ACTIVE".equals(projection.status())) {
+            throw RedemptionException.conflict("MEMBER_INACTIVE", "active membership required for redemption");
+        }
+        if ("INELIGIBLE".equals(projection.eligibilityStatus())) {
+            throw RedemptionException.conflict("TCS_REACCEPTANCE_REQUIRED", "current terms must be accepted");
+        }
+        MemberSnapshot member = new MemberSnapshot(projection.tierOrdinal(), null, null, projection.availablePoints(), projection.tenureDays());
+        var gates = rewards.eligibilityRulesFor(rewardId);
+        if (gates.perMemberCap() != null) sagas.lockMemberCap(memberId + ":" + rewardId);
+        EligibilityDecision decision = eligibility.check(reward.active(), gates, member, reward.pointCost(),
+                sagas.usedSlots(memberId, rewardId));
         if (!decision.eligible()) {
             throw RedemptionException.conflict(decision.reason().name(),
                     "redemption not eligible: " + decision.reason());
         }
 
+        CashbackOrder order = null;
+        if (RewardType.CASHBACK.name().equals(reward.rewardTypeCode())) {
+            order = cashback.prepare(request.customerId(), request.account(), reward.revision(),
+                    parseParams(reward.fulfillmentParams()), request.externalIdentity());
+            cashback.authorize(order, request.account(), programId, rewardId, reward.revision(),
+                    reward.pointCost(), idempotencyKey, proof);
+        }
+
         // Inventory hold (atomic conditional decrement). Compensated on any later failure.
         if (!rewards.tryReserveInventory(rewardId)) {
             throw RedemptionException.conflict("INVENTORY_EXHAUSTED", "reward " + rewardId + " is out of stock");
+        }
+
+        if (order != null) {
+            RedemptionSaga intent = sagas.save(RedemptionSaga.cashback(programId, memberId, rewardId,
+                    reward.pointCost(), order));
+            idempotency.save(RedemptionIdempotency.of(idempotencyKey, intent.getSagaId()));
+            return new Started(RedemptionResult.of(intent, false), null);
         }
 
         // Phase 1 — reserve points in core. core is authoritative on balance (409 => restore inventory).
@@ -106,8 +187,9 @@ public class RedemptionOrchestrator {
         } catch (RestClientResponseException e) {
             rewards.restoreInventory(rewardId);
             if (e.getStatusCode().value() == 409) {
-                throw RedemptionException.conflict("INSUFFICIENT_BALANCE",
-                        "loyalty-core rejected the reservation (insufficient balance)");
+                String code = e.getResponseBodyAs(CoreProblem.class).code();
+                throw RedemptionException.conflict("BALANCE_INSUFFICIENT".equals(code)
+                        ? "INSUFFICIENT_BALANCE" : code, "loyalty-core rejected the reservation");
             }
             throw e;
         }
@@ -117,33 +199,39 @@ public class RedemptionOrchestrator {
         saga.beginFulfilling();
 
         // Phase 2 — dispatch the adapter and act on its outcome.
-        SagaContext ctx = new SagaContext(saga.getSagaId(), programId, memberId, customerId, accountNumber,
+        SagaContext ctx = new SagaContext(saga.getSagaId(), null, programId, memberId, request.customerId(), request.account(),
                 rewardId, reward.pointCost(), parseParams(reward.fulfillmentParams()));
-        FulfilmentResult result = adapters.resolve(RewardType.valueOf(reward.rewardTypeCode())).fulfil(ctx);
+        idempotency.save(RedemptionIdempotency.of(idempotencyKey, saga.getSagaId()));
+        RewardType type = RewardType.valueOf(reward.rewardTypeCode());
+        if (type == RewardType.THIRD_PARTY_VOUCHER) {
+            // This reference and the request key must be visible before the first partner POST.
+            saga.awaitResume("saga-" + saga.getSagaId());
+            return new Started(RedemptionResult.of(saga, false), ctx);
+        }
+        applyResult(saga, adapters.resolve(type).fulfil(ctx));
+        return new Started(RedemptionResult.of(saga, false), null);
+    }
 
+    private void applyResult(RedemptionSaga saga, FulfilmentResult result) {
         switch (SagaDecider.onFulfilment(result, null)) {
             case SagaAction.Commit c -> {
-                Long entryId = ledger.commit(reservation.reservationId(), c.outcomeRef());
+                Long entryId = ledger.commit(saga.getReservationId(), c.outcomeRef(), result.qualifyingDelta());
                 saga.commit(entryId, c.outcomeRef());
                 emitCompleted(saga);
             }
             case SagaAction.Park p -> saga.awaitResume(p.externalRef());   // park; Resume Consumer finishes it
             case SagaAction.Release r -> {
-                ledger.release(reservation.reservationId(), r.ledgerDetail());
-                rewards.restoreInventory(rewardId);
+                ledger.release(saga.getReservationId(), r.ledgerDetail());
+                rewards.restoreInventory(saga.getRewardId());
                 saga.fail(r.failureReason());
                 emitFailed(saga, r.failureReason());
             }
         }
-
-        sagas.save(saga);
-        idempotency.save(RedemptionIdempotency.of(idempotencyKey, saga.getSagaId()));
-        return RedemptionResult.of(saga, false);
     }
 
     /**
      * Resume a parked (FULFILLING) saga from a partner outcome (L3 §3.3). Looked up by {@code externalRef};
-     * a terminal saga is a silent no-op (a duplicate webhook), and an unknown ref is ignored.
+     * a confirmed delivery after release must be reviewed without changing the financial result.
      */
     @Transactional
     public void resume(String externalRef, PartnerOutcome outcome) {
@@ -154,7 +242,10 @@ public class RedemptionOrchestrator {
         }
         RedemptionSaga saga = found.get();
         if (saga.getStatus().isTerminal()) {
-            log.debug("resume on terminal saga {} ({}) — no-op", saga.getSagaId(), saga.getStatus());
+            if (outcome.success() && RewardType.THIRD_PARTY_VOUCHER.name().equals(saga.getRewardTypeCode())
+                    && saga.recordLateDelivery()) {
+                log.warn("Voucher delivered after release, review saga={}", saga.getSagaId());
+            }
             return;
         }
 
@@ -170,7 +261,7 @@ public class RedemptionOrchestrator {
         // Correlation ref is the parked externalRef; the decider prefers a fresh adapter ref over it.
         switch (SagaDecider.onFulfilment(result, externalRef)) {
             case SagaAction.Commit c -> {
-                Long entryId = ledger.commit(saga.getReservationId(), c.outcomeRef());
+                Long entryId = ledger.commit(saga.getReservationId(), c.outcomeRef(), result.qualifyingDelta());
                 saga.commit(entryId, c.outcomeRef());
                 emitCompleted(saga);
             }
@@ -184,6 +275,19 @@ public class RedemptionOrchestrator {
         }
         sagas.save(saga);
     }
+
+    /** Core already returned the points. Serialise with webhook handling before returning stock. */
+    @Transactional
+    public void reservationReleased(long reservationId) {
+        sagas.findByReservationId(reservationId).ifPresent(saga -> {
+            if (saga.getStatus() != SagaStatus.FULFILLING) return;
+            saga.release("RESERVATION_TTL_EXPIRED");
+            rewards.restoreInventory(saga.getRewardId());
+            emitFailed(saga, saga.getFailureReason());
+        });
+    }
+
+    private record CoreProblem(String code) {}
 
     private void emitCompleted(RedemptionSaga saga) {
         outbox.enqueue(AGGREGATE, "RedemptionCompleted", props.topics().redemptionCompleted(),

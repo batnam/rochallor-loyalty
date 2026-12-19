@@ -13,7 +13,7 @@ import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
  * (live campaigns + sweepstakes entries), composing their responses for the RDB Mobile App. The BFF does
  * no token handling: the gateway Authentication Service verifies the customer token and injects the CIF,
  * so the member identity ({@code memberId}/{@code customerId}) arrives in the request; v1 maps
- * {@code customerId} 1:1 to {@code memberId}.
+ * {@code customerId} to {@code memberId} through a program-scoped Core lookup.
  */
 @SpringBootApplication
 @ConfigurationPropertiesScan

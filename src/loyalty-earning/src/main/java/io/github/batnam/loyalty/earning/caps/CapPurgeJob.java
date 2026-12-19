@@ -25,10 +25,11 @@ public class CapPurgeJob {
         this.caps = caps;
     }
 
-    @Scheduled(cron = "${earning.cap-purge.cron}")
+    @Scheduled(cron = "${earning.cap-purge.cron}", zone = "${bank.zone:UTC}")
     @SchedulerLock(name = "capCounterPurge")
     @Transactional
     public void purge() {
+        caps.lockForPurge();
         int removed = caps.purgeExpired(Instant.now());
         log.info("cap_counter purge removed {} expired window(s)", removed);
     }

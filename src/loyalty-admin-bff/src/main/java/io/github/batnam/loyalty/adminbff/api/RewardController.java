@@ -1,10 +1,13 @@
 package io.github.batnam.loyalty.adminbff.api;
 
 import io.github.batnam.loyalty.adminbff.api.dto.AdminDtos.AdminReward;
+import io.github.batnam.loyalty.adminbff.api.dto.AdminDtos.ApprovalCreateRequest;
 import io.github.batnam.loyalty.adminbff.api.dto.AdminDtos.RewardCreateRequest;
 import io.github.batnam.loyalty.adminbff.api.dto.AdminDtos.RewardStatusRequest;
 import io.github.batnam.loyalty.adminbff.api.dto.AdminDtos.RewardType;
+import io.github.batnam.loyalty.adminbff.client.ApprovalClient;
 import io.github.batnam.loyalty.adminbff.client.RewardClient;
+import io.github.batnam.loyalty.adminbff.error.BffException;
 import io.github.batnam.loyalty.adminbff.security.EmployeeIdentity;
 import io.github.batnam.loyalty.adminbff.security.Roles;
 import org.springframework.http.HttpStatus;
@@ -17,6 +20,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * Rewards (loyalty-admin-bff.yaml). Reward Type catalogue + per-Program Reward authoring, aggregated from
@@ -28,7 +32,10 @@ public class RewardController {
 
     private final RewardClient rewards;
 
-    public RewardController(RewardClient rewards) {
+    private final ApprovalClient approvals;
+
+    public RewardController(RewardClient rewards, ApprovalClient approvals) {
+        this.approvals = approvals;
         this.rewards = rewards;
     }
 
@@ -52,9 +59,15 @@ public class RewardController {
     }
 
     @PatchMapping("/rewards/{rewardId}")
-    public AdminReward updateRewardStatus(EmployeeIdentity caller, @PathVariable long rewardId,
+    public ResponseEntity<?> updateRewardStatus(EmployeeIdentity caller, @PathVariable long rewardId,
                                           @RequestBody RewardStatusRequest req) {
         caller.requireAnyRole(Roles.CAMPAIGN_MANAGER);
-        return rewards.updateRewardStatus(caller.userId(), rewardId, req);
+        if (!"DRAFT".equals(req.status()) && (req.pointCost() != null || req.expectedVersion() != null))
+            throw new BffException(HttpStatus.BAD_REQUEST, "INVALID_REVISION", "change price only when pausing");
+        if ("ACTIVE".equals(req.status())) {
+            var request = new ApprovalCreateRequest("REWARD_CHANGE", Map.of("rewardId", rewardId));
+            return ResponseEntity.accepted().body(approvals.create(caller.userId(), request));
+        }
+        return ResponseEntity.ok(rewards.updateRewardStatus(caller.userId(), rewardId, req));
     }
 }

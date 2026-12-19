@@ -77,6 +77,30 @@ public class EarningRule {
         return r;
     }
 
+    @Column(name = "activation_request_id")
+    private Long activationRequestId;
+
+    @Column(name = "policy_epoch")
+    private Long policyEpoch;
+
+    public Long getPolicyEpoch() { return policyEpoch; }
+
+    public void release(long epoch, Instant start) {
+        this.policyEpoch = epoch;
+        this.effectiveFrom = start;
+    }
+
+    public Long getActivationRequestId() { return activationRequestId; }
+
+    public void recordActivation(Long requestId) { this.activationRequestId = requestId; }
+
+    public void reviseDraft(String policy) {
+        if (status != RuleStatus.DRAFT) throw new IllegalStateException("immutable policy");
+        this.dslJson = policy;
+        this.version++;
+        this.updatedAt = Instant.now();
+    }
+
     public void activate() {
         this.status = RuleStatus.ACTIVE;
         this.updatedAt = Instant.now();

@@ -28,9 +28,9 @@ public class JpaRewards implements Rewards {
 
     @Override
     public Optional<RewardView> find(long rewardId) {
-        return rewards.findById(rewardId).map(r -> new RewardView(
+        return rewards.findByRewardId(rewardId).map(r -> new RewardView(
                 r.getRewardId(), r.getProgramId(), r.getRewardTypeCode(),
-                r.getPointCost(), r.getFulfillmentParams(), r.isActive()));
+                r.getPointCost(), r.getFulfillmentParams(), r.getRewardRevision(), r.isActive()));
     }
 
     @Override

@@ -22,7 +22,7 @@ class SagaDeciderTest {
     @Test
     void successFallsBackToCorrelationRefWhenAdapterRefIsNull() {
         // resume of a parked saga whose adapter outcome carries no fresh ref → use the parked externalRef.
-        SagaAction action = SagaDecider.onFulfilment(new FulfilmentResult(FulfilmentResult.Kind.SUCCESS, null, null),
+        SagaAction action = SagaDecider.onFulfilment(FulfilmentResult.success(null),
                 "VOUCHER-REF-1");
         assertThat(action).isEqualTo(new SagaAction.Commit("VOUCHER-REF-1"));
     }
@@ -41,7 +41,7 @@ class SagaDeciderTest {
 
     @Test
     void pendingFallsBackToCorrelationRef() {
-        SagaAction action = SagaDecider.onFulfilment(new FulfilmentResult(FulfilmentResult.Kind.PENDING, null, null),
+        SagaAction action = SagaDecider.onFulfilment(FulfilmentResult.pending(null),
                 "CORR-9");
         assertThat(action).isEqualTo(new SagaAction.Park("CORR-9"));
     }

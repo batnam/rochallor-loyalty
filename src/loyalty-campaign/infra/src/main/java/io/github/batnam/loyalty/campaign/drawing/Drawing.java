@@ -53,6 +53,12 @@ public class Drawing {
     @Column(name = "selection_strategy", nullable = false, updatable = false)
     private SelectionStrategy selectionStrategy = SelectionStrategy.SEEDED_RNG;
 
+    @Column(name = "entry_budget", updatable = false)
+    private Integer entryBudget;
+
+    @Column(name = "entries_per_member", updatable = false)
+    private Integer entriesPerMember;
+
     @Column(name = "winners_count", nullable = false)
     private int winnersCount = 1;
 
@@ -71,7 +77,7 @@ public class Drawing {
 
     public static Drawing open(Long campaignId, Long programId, String prize, Instant entryWindowStart,
                                Instant entryWindowEnd, Instant drawAt, SelectionStrategy selectionStrategy,
-                               int winnersCount) {
+                               int winnersCount, Integer entryBudget, Integer entriesPerMember) {
         Drawing d = new Drawing();
         d.campaignId = campaignId;
         d.programId = programId;
@@ -80,6 +86,8 @@ public class Drawing {
         d.entryWindowEnd = entryWindowEnd;
         d.drawAt = drawAt;
         d.selectionStrategy = selectionStrategy == null ? SelectionStrategy.SEEDED_RNG : selectionStrategy;
+        d.entryBudget = entryBudget;
+        d.entriesPerMember = entriesPerMember;
         d.winnersCount = Math.max(1, winnersCount);
         d.status = DrawingStatus.OPEN;
         return d;
@@ -107,6 +115,8 @@ public class Drawing {
     public Instant getEntryWindowEnd() { return entryWindowEnd; }
     public Instant getDrawAt() { return drawAt; }
     public SelectionStrategy getSelectionStrategy() { return selectionStrategy; }
+    public Integer getEntryBudget() { return entryBudget; }
+    public Integer getEntriesPerMember() { return entriesPerMember; }
     public int getWinnersCount() { return winnersCount; }
     public DrawingStatus getStatus() { return status; }
     public Instant getCreatedAt() { return createdAt; }

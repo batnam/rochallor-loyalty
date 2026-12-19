@@ -6,12 +6,24 @@ on:
     paths:
       - "src/**"
       - "e2e/**"
+      - "deployment/**"
+      - "sdk/**"
+      - "adapters/**"
+      - "simulators/**"
+      - "docs/deployments/**"
+      - "docs/dsl/**"
       - ".github/workflows/e2e.yml"
   pull_request:
     branches: [main]
     paths:
       - "src/**"
       - "e2e/**"
+      - "deployment/**"
+      - "sdk/**"
+      - "adapters/**"
+      - "simulators/**"
+      - "docs/deployments/**"
+      - "docs/dsl/**"
       - ".github/workflows/e2e.yml"
 
 jobs:
@@ -29,18 +41,62 @@ jobs:
           python-version: "3.12"
 
       - name: Install E2E dependencies
-        run: python3 -m pip install -r e2e/requirements.txt
+        run: python3 -m pip install -r e2e/requirements.txt -r deployment/requirements.txt -r simulators/requirements.txt
 
       - name: Run E2E tests
+        env:
+          E2E_KEEP_STACK: "1"
+          E2E_IMAGE_REPORT: "../reports/images.json"
         working-directory: e2e
-        run: python3 -m pytest -v --tb=short
+        run: python3 -m pytest -v --tb=short --junitxml=../reports/e2e.xml
+
+      - name: Reconcile Payment Hub, ledger, inventory and outbox
+        working-directory: e2e
+        run: |
+          python3 reconcile.py > ../reports/reconciliation.json || { cat ../reports/reconciliation.json; exit 1; }
+          python3 reconcile.py > ../reports/repeated.json
+          diff -u ../reports/reconciliation.json ../reports/repeated.json
+          cat ../reports/reconciliation.json
+          python3 lab_signals.py > ../reports/signals.json
+          python3 restore_drill.py > ../reports/restore.json
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: "25"
+          distribution: temurin
+
+      - name: Check three lab profiles and the reference payout adapter
+        run: |
+          python3 sdk/package.py
+          python3 e2e/run_profiles.py --with-sdk --image-lock reports/images.json --reports reports/profiles
+
+      - name: Exercise Kafka, HTTP callback and SFTP simulators
+        run: |
+          python3 -m pytest simulators -q --junitxml=reports/transport.xml
+          python3 e2e/run_profiles.py --multiprogram --image-lock reports/images.json --reports reports/banks
+
+      - name: Verify bank IAM, approvals and settlement evidence
+        run: python3 e2e/run_profiles.py --controls --image-lock reports/images.json --reports reports/controls
+
+      - name: Check evidence and assemble the lab manifest
+        run: |
+          python3 -m unittest discover -s deployment
+          python3 deployment/release.py --reports reports/banks --controls reports/controls "$RUNNER_TEMP/lab"
+          cp "$RUNNER_TEMP/lab/manifest.json" reports/
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: integration-reports
+          path: reports/
+          retention-days: 14
 
       - name: Collect service logs on failure
         if: failure()
         env:
           E2E_WIREMOCK_MAPPINGS: ${{ github.workspace }}/e2e/wiremock/mappings
         run: |
-          docker compose \
+          docker compose -p rochallor-loyalty-e2e \
             --project-directory src \
             -f src/docker-compose.yml \
             -f e2e/docker-compose.e2e.yml \
@@ -53,3 +109,14 @@ jobs:
           name: stack-logs
           path: stack-logs.txt
           retention-days: 7
+
+      - name: Remove the E2E stack
+        if: always()
+        env:
+          E2E_WIREMOCK_MAPPINGS: ${{ github.workspace }}/e2e/wiremock/mappings
+        run: |
+          docker compose -p rochallor-loyalty-e2e \
+            --project-directory src \
+            -f src/docker-compose.yml \
+            -f e2e/docker-compose.e2e.yml \
+            down -v --remove-orphans

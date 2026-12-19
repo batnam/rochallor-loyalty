@@ -24,6 +24,7 @@ repositories {
 dependencies {
     implementation("org.springframework.boot:spring-boot-starter")
     implementation("org.springframework.boot:spring-boot-starter-json")
+    implementation("org.springframework.boot:spring-boot-starter-actuator")
     implementation("org.springframework.boot:spring-boot-starter-web")  // HTTPS ingress for the voucher webhook
     implementation("org.springframework.kafka:spring-kafka")
     implementation("com.networknt:json-schema-validator:1.5.6")

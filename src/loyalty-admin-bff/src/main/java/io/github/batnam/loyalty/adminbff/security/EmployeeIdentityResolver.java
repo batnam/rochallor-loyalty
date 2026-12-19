@@ -37,6 +37,8 @@ public class EmployeeIdentityResolver implements HandlerMethodArgumentResolver {
     @Override
     public Object resolveArgument(MethodParameter parameter, ModelAndViewContainer mavContainer,
                                   NativeWebRequest webRequest, WebDataBinderFactory binderFactory) {
+        Object verified = webRequest.getAttribute("employee", NativeWebRequest.SCOPE_REQUEST);
+        if (verified instanceof EmployeeIdentity identity) return identity;
         String userId = webRequest.getParameter(USER_ID_PARAM);
         if (userId == null || userId.isBlank()) {
             throw BffException.unauthorized("missing " + USER_ID_PARAM + " request parameter");

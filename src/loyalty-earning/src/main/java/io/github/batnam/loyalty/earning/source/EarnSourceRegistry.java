@@ -1,6 +1,9 @@
 package io.github.batnam.loyalty.earning.source;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.github.batnam.loyalty.earning.policy.PolicySettings;
+import io.github.batnam.loyalty.earning.policy.PolicyPreview;
+import io.github.batnam.loyalty.earning.policy.BankModules;
 import io.github.batnam.loyalty.earning.audit.AuditLogWriter;
 import io.github.batnam.loyalty.earning.dsl.DslValidator;
 import io.github.batnam.loyalty.earning.error.EarningException;
@@ -24,13 +27,91 @@ public class EarnSourceRegistry {
     private final RuleRepository rules;
     private final DslValidator validator;
     private final AuditLogWriter audit;
+    private final PolicySettings settings;
+    private final PolicyPreview preview;
+    private final BankModules modules;
 
     public EarnSourceRegistry(EarnSourceRepository sources, RuleRepository rules,
-                              DslValidator validator, AuditLogWriter audit) {
+                              DslValidator validator, AuditLogWriter audit, PolicySettings settings,
+                              PolicyPreview preview, BankModules modules) {
+        this.modules = modules;
+        this.settings = settings;
+        this.preview = preview;
         this.sources = sources;
         this.rules = rules;
         this.validator = validator;
         this.audit = audit;
+    }
+
+
+    private void release(EarningRule rule, Long requestId) {
+        var policy = PolicyCodec.read(rule.getDslJson());
+        if (requestId == null || policy.requiredApprovals() != 1)
+            throw EarningException.conflict("APPROVAL_REQUIRED", "verified approval level unavailable");
+        try {
+            policy.checkExclusiveGroups();
+        } catch (IllegalArgumentException conflict) {
+            throw EarningException.conflict("EXCLUSIVE_CONFLICT", conflict.getMessage());
+        }
+        var program = rule.getProgramId();
+        var source = rule.getEarnSourceId();
+        try {
+            modules.check(program, policy);
+        } catch (EarningException revoked) {
+            throw EarningException.conflict("STALE_MODULE", "module grant changed since drafting");
+        }
+        try {
+            var checked = settings.resolve(program, rule.getCampaignId(), PolicyCodec.tree(rule.getDslJson()));
+            if (!policy.equals(PolicyCodec.read(checked.toString()))) throw new IllegalArgumentException();
+        } catch (IllegalArgumentException invalid) {
+            throw EarningException.conflict("STALE_LIMITS", "resubmit under current deployment limits");
+        }
+        var limits = settings.limits(program, rule.getCampaignId());
+        if (limits.stream().anyMatch(b -> b.singleApprovalMembers() != null || b.singleApprovalPoints() != null
+                || b.singleApprovalAmount() != null)) {
+            Instant end = Instant.now();
+            var impact = preview.history(program, policy, end.minus(java.time.Duration.ofDays(30)), end);
+            if (impact.missing() > 0 || impact.evaluated() == 0 || limits.stream().anyMatch(b ->
+                    b.singleApprovalMembers() != null && impact.affectedMembers() > b.singleApprovalMembers()
+                    || b.singleApprovalPoints() != null && impact.affectedPoints() > b.singleApprovalPoints()
+                    || b.singleApprovalAmount() != null && (impact.affectedAmount() == null
+                        || impact.affectedAmount().compareTo(b.singleApprovalAmount()) > 0)))
+                throw EarningException.conflict("APPROVAL_REQUIRED", "insufficient impact evidence for one approval");
+        }
+        rules.lockPolicy(program + ":" + source);
+        var previous = rules.findFirstByProgramIdAndEarnSourceIdAndPolicyEpochIsNotNullOrderByEffectiveFromDesc(
+                program, source);
+        if (!java.util.Objects.equals(previous.map(EarningRule::getRuleId).orElse(null), policy.previousRuleId()))
+            throw EarningException.conflict("STALE_VERSION", "publish against the latest revision");
+        Instant start = rule.getEffectiveFrom() == null ? Instant.now() : rule.getEffectiveFrom();
+        if (rule.getEffectiveTo() != null && !start.isBefore(rule.getEffectiveTo()))
+            throw EarningException.conflict("ILLEGAL_INTERVAL", "effective period has elapsed");
+        if (previous.isPresent() && !java.util.Objects.equals(previous.get().getCampaignId(), rule.getCampaignId()))
+            throw EarningException.conflict("CAMPAIGN_SCOPE", "successor must preserve campaign scope");
+        if (previous.isPresent() && !start.isAfter(previous.get().getEffectiveFrom()))
+            throw EarningException.conflict("ILLEGAL_INTERVAL", "start must follow the last release");
+        if (!policy.reset() && previous.isPresent()
+                && PolicyCodec.read(previous.get().getDslJson()).window() != policy.window())
+            throw EarningException.conflict("WINDOW_CHANGE", "a different cap window requires an approved reset");
+        long epoch = policy.reset() ? rule.getRuleId() : previous.map(EarningRule::getPolicyEpoch).orElse(rule.getRuleId());
+        rule.release(epoch, start);
+    }
+
+    public record LimitChange(long ruleId, Long campaignId, RuleStatus status, Long currentLimit,
+                              long newLimit, Instant mandatoryFrom) {}
+
+    public List<LimitChange> limitChanges(long program) {
+        var changes = new java.util.ArrayList<LimitChange>();
+        for (var rule : rules.findByProgramId(program)) {
+            if (rule.getStatus() == RuleStatus.ARCHIVED || !PolicyCodec.isPolicy(rule.getDslJson())) continue;
+            var limit = PolicyCodec.read(rule.getDslJson()).limit();
+            for (var bound : settings.limits(program,rule.getCampaignId())) {
+                if (bound.maxPoints() != null && (limit == null || limit > bound.maxPoints()))
+                    changes.add(new LimitChange(rule.getRuleId(), rule.getCampaignId(), rule.getStatus(),
+                            limit, bound.maxPoints(), bound.mandatoryFrom()));
+            }
+        }
+        return changes;
     }
 
     public List<EarnSource> listSources() {
@@ -55,11 +136,25 @@ public class EarnSourceRegistry {
     @Transactional
     public EarningRule createRule(String actor, long programId, Long earnSourceId, JsonNode dslJson,
                                   Instant effectiveFrom, Instant effectiveTo, Long campaignId) {
-        sources.findById(earnSourceId)
+        var source = sources.findById(earnSourceId)
                 .orElseThrow(() -> EarningException.badRequest("EARN_SOURCE_UNKNOWN",
                         "earnSourceId " + earnSourceId + " is not in the catalogue"));
 
-        List<String> errors = validator.validate(dslJson);
+        boolean policy = dslJson.path("dslVersion").asInt() == 2;
+        if (policy) {
+            try {
+                dslJson = settings.resolve(programId, campaignId, dslJson);
+                var spec = PolicyCodec.read(dslJson.toString());
+                modules.check(programId, spec);
+                if (!spec.earnSource().equals(source.getEarnSourceCode()))
+                    throw new IllegalArgumentException("source does not match the selected catalogue entry");
+                if (effectiveTo != null && !effectiveTo.isAfter(effectiveFrom == null ? Instant.now() : effectiveFrom))
+                    throw new IllegalArgumentException("empty effective interval");
+            } catch (IllegalArgumentException ex) {
+                throw EarningException.badRequest("DSL_INVALID", ex.getMessage());
+            }
+        }
+        List<String> errors = policy ? List.of() : validator.validate(dslJson);
         if (!errors.isEmpty()) {
             throw EarningException.badRequest("DSL_INVALID", "DSL failed schema validation: " + errors);
         }
@@ -73,7 +168,14 @@ public class EarnSourceRegistry {
 
     @Transactional
     public EarningRule transitionStatus(String actor, long ruleId, RuleStatus target, String bepApprovalRef) {
-        EarningRule rule = getRule(ruleId);
+        return transitionStatus(actor, ruleId, target, bepApprovalRef, null, null);
+    }
+
+    @Transactional
+    public EarningRule transitionStatus(String actor, long ruleId, RuleStatus target, String bepApprovalRef,
+                                         Long requestId, Integer version) {
+        EarningRule rule = rules.findByRuleId(ruleId)
+                .orElseThrow(() -> EarningException.notFound("RULE_NOT_FOUND", "rule " + ruleId + " not found"));
         String before = rule.getStatus().name();
         switch (target) {
             case ACTIVE -> {
@@ -81,9 +183,27 @@ public class EarnSourceRegistry {
                     throw EarningException.conflict("APPROVAL_REQUIRED",
                             "activation requires a bepApprovalRef (approval-gated economic change)");
                 }
+                if (rule.getStatus() == RuleStatus.ARCHIVED) {
+                    throw EarningException.conflict("ILLEGAL_TRANSITION", "cannot activate an archived rule");
+                }
+                if (requestId != null) {
+                    if (version == null || rule.getVersion() != version) {
+                        throw EarningException.conflict("STALE_VERSION", "rule version changed");
+                    }
+                    if (rule.getStatus() == RuleStatus.ACTIVE) {
+                        if (requestId.equals(rule.getActivationRequestId())) return rule;
+                        throw EarningException.conflict("OTHER_ACTIVATION", "rule already activated");
+                    }
+                    rule.recordActivation(requestId);
+                }
+                if (PolicyCodec.isPolicy(rule.getDslJson())) release(rule, requestId);
                 rule.activate();
             }
-            case ARCHIVED -> rule.archive();
+            case ARCHIVED -> {
+                if (rule.getPolicyEpoch() != null)
+                    throw EarningException.conflict("IMMUTABLE_RELEASE", "publish an approved successor instead");
+                rule.archive();
+            }
             case DRAFT -> throw EarningException.conflict("ILLEGAL_TRANSITION", "cannot transition back to DRAFT");
         }
         rules.save(rule);

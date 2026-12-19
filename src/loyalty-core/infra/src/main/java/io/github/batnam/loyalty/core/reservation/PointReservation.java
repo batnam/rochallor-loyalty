@@ -73,6 +73,11 @@ public class PointReservation {
         return r;
     }
 
+    public void protectCashback() {
+        this.status = ReservationStatus.RECONCILING;
+        this.updatedAt = Instant.now();
+    }
+
     public void commit(String externalRef) {
         this.status = ReservationStatus.COMMITTED;
         this.externalRef = externalRef;

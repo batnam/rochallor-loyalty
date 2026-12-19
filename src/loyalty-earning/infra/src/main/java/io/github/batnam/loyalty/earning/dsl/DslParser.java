@@ -2,6 +2,7 @@ package io.github.batnam.loyalty.earning.dsl;
 
 import com.fasterxml.jackson.databind.JsonNode;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.Iterator;
@@ -54,11 +55,11 @@ public final class DslParser {
                 case "ne" -> new Condition.Ne(value(v));
                 case "in" -> new Condition.In(valueList(v));
                 case "nin" -> new Condition.Nin(valueList(v));
-                case "gt" -> new Condition.Gt(v.asDouble());
-                case "gte" -> new Condition.Gte(v.asDouble());
-                case "lt" -> new Condition.Lt(v.asDouble());
-                case "lte" -> new Condition.Lte(v.asDouble());
-                case "between" -> new Condition.Between(v.get(0).asDouble(), v.get(1).asDouble());
+                case "gt" -> new Condition.Gt(v.decimalValue());
+                case "gte" -> new Condition.Gte(v.decimalValue());
+                case "lt" -> new Condition.Lt(v.decimalValue());
+                case "lte" -> new Condition.Lte(v.decimalValue());
+                case "between" -> new Condition.Between(v.get(0).decimalValue(), v.get(1).decimalValue());
                 default -> throw new IllegalArgumentException("unknown DSL operator: " + op);
             };
         }
@@ -71,8 +72,8 @@ public final class DslParser {
 
     private static RuleDsl.Earn parseEarn(JsonNode earnNode) {
         RuleDsl.EarnType type = RuleDsl.EarnType.valueOf(earnNode.path("type").asText());
-        Double perAmount = earnNode.has("perAmount") ? earnNode.get("perAmount").asDouble() : null;
-        double points = earnNode.path("points").asDouble();
+        BigDecimal perAmount = earnNode.has("perAmount") ? earnNode.get("perAmount").decimalValue() : null;
+        BigDecimal points = earnNode.path("points").decimalValue();
         Set<RuleDsl.Balance> balances = EnumSet.noneOf(RuleDsl.Balance.class);
         if (earnNode.has("balances")) {
             for (JsonNode b : earnNode.get("balances")) {
@@ -103,7 +104,7 @@ public final class DslParser {
     private static Object value(JsonNode node) {
         if (node.isTextual()) return node.asText();
         if (node.isBoolean()) return node.asBoolean();
-        if (node.isNumber()) return node.asDouble();
+        if (node.isNumber()) return node.decimalValue();
         return node.asText();
     }
 

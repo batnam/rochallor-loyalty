@@ -6,46 +6,39 @@ fraud-ops, and admins who **configure and run** a loyalty Program day-to-day.
 **Scope:** how to *set up and operate* the platform — Programs, tiers, earning rules, rewards,
 redemption, campaigns, members, approvals. **Out of scope:** deployment, infrastructure, CI/CD, and
 service internals (those live in [`enterprise-architect.md`](enterprise-architect.md), the
-[C4 views](../public/docs/c4/), and each service's `DETAILED-DESIGN.md`).
+[C4 views](https://github.com/batnam/rochallor-loyalty/tree/main/docs/c4), and each service's `DETAILED-DESIGN.md`).
 
-> Everything an operator does goes through **one API**: the Admin BFF, behind AWS API Gateway at
-> `https://<host>/api/loyalty/admin/*`. The customer-facing actions (opt-in, redeem) go through the
-> Mobile BFF at `/api/loyalty/mobile/*`. This guide uses `curl` against those edges; a BEP UI screen maps
-> 1:1 onto each call.
->
-> **About the screens.** Each step includes a **low-fidelity wireframe** (layout/interaction, not visual
-> design) showing what the operator sees. They are PlantUML `salt` mockups rendered to SVG; the fuller
-> screen-by-screen artifact is [`supporting-artifacts/bep-wireframes.md`](supporting-artifacts/bep-wireframes.md).
+Use the Admin BFF for staff operations and the Mobile BFF for customer actions. The gateway prefixes below are examples. Set the service base URLs for your environment. All BEP and mobile screens in this guide are proposed wireframes. Use the [API catalogue](supporting-artifacts/api-catalogue.md) for available routes and the [deployment guide](deployments/README.md) for bank profiles. The lab uses synthetic credentials and accounts.
 
 ---
 
 ## Table of contents
 
 1. [Core concepts (read this first)](#1-core-concepts-read-this-first)
-2. [Access, roles & authentication](#2-access-roles--authentication)
+2. [Access, roles & authentication](#2-access-roles-authentication)
 3. [The approval workflow (how economic changes get applied)](#3-the-approval-workflow-how-economic-changes-get-applied)
 4. [Standing up a new Program (end-to-end)](#4-standing-up-a-new-program-end-to-end)
 5. [Configuring the Tier ladder](#5-configuring-the-tier-ladder)
-6. [Configuring Earning — Earn Sources & Rules (the DSL)](#6-configuring-earning--earn-sources--rules-the-dsl)
+6. [Configuring Earning — Earn Sources & Rules (the DSL)](#6-configuring-earning-earn-sources-rules-the-dsl)
 7. [Configuring Rewards](#7-configuring-rewards)
-8. [Redemption — how members spend points](#8-redemption--how-members-spend-points)
-9. [Configuring Campaigns & Drawings](#9-configuring-campaigns--drawings)
-10. [Member servicing — lookup, ledger, manual adjustments](#10-member-servicing--lookup-ledger-manual-adjustments)
-11. [Terms & Conditions versioning](#11-terms--conditions-versioning)
+8. [Redemption — how members spend points](#8-redemption-how-members-spend-points)
+9. [Configuring Campaigns & Drawings](#9-configuring-campaigns-drawings)
+10. [Member servicing — lookup, ledger, manual adjustments](#10-member-servicing-lookup-ledger-manual-adjustments)
+11. [Terms & Conditions versioning](#11-terms-conditions-versioning)
 12. [Point expiry](#12-point-expiry)
 13. [Fraud alerts (Fraud Ops)](#13-fraud-alerts-fraud-ops)
-14. [Audit & governance](#14-audit--governance)
+14. [Audit & governance](#14-audit-governance)
 15. [Quick reference](#15-quick-reference)
 
 ---
 
 ## 1. Core concepts (read this first)
 
-Five nouns explain the whole platform. (Full definitions live in [`CONTEXT.md`](../CONTEXT.md).)
+Five nouns explain the whole platform. (Full definitions live in [`CONTEXT.md`](domain-context.md).)
 
 | Concept | One-line meaning | You configure it in |
 |---|---|---|
-| **Program** | A self-contained loyalty scheme — its own earning rules, tier ladder, reward catalogue, member roster. v1 ships **one** seeded Program. | Migration (§4) |
+| **Program** | Each scheme has independent consent, earning rules, tier ladder, rewards and balances. Bank deployments can enable several programs. | Profile and migration (§4) |
 | **Member** | A Customer who opted into a Program. One Member per `{customerId, programId}`. | Mobile app / opt-in (§4.4) |
 | **Point** | The integer unit of value. Two balances per member: **Redeemable** (spendable) and **Qualifying** (drives tier). | Earned/spent automatically |
 | **Tier** | A ranked level (Bronze/Silver/Gold) reached when Qualifying Balance crosses a threshold. | Tier ladder (§5) |
@@ -62,10 +55,9 @@ And one time-bounded overlay:
 - **Campaign** — a date-bounded promotion *within* a Program (e.g. "Dining Double Points May"), optionally
   with a **Drawing** (sweepstakes) (§9).
 
-**The golden rule of money-equivalent changes:** anything that affects points value or who can earn/spend
-— activating a rule or reward, changing a point cost, a manual adjustment, a tier threshold change — is
-**approval-gated**. You *raise* it; the bank's approval workflow *approves* it; the platform then *applies*
-it. See §3 — it underpins every later section.
+**Economic changes.** Manual adjustments, rule activation and reward activation need an
+independent checker. Tier changes require a migration. To offer a new price through Admin,
+create a new reward draft and follow §3.
 
 **How the concepts fit together:**
 
@@ -133,15 +125,13 @@ camp --> redeem : sweepstakes entry
 
 ## 2. Access, roles & authentication
 
-Every request carries an **employee JWT** issued by the bank's Authentication Service
-(`business-employee-portal` realm). AWS API Gateway validates it; the Admin BFF reads your user id and
-your **Loyalty roles** from the token and gates each operation.
+In a deployment with bank IAM enabled, Admin verifies the employee bearer through the bank context service. It derives the operator, roles and permitted programs from the result. Never send `userId` or `roles` query parameters with a bearer. In the isolated local fixture without IAM those parameters supply the test identity. The fixture must stay private.
 
 | Role | Can do |
 |---|---|
-| `loyalty-readonly` | Read everything (members, ledger, rules, rewards, campaigns) — no writes. |
+| `loyalty-readonly` | Permitted reads within the assigned scope. |
 | `loyalty-cs-maker` | Member lookup/ledger; **raise** adjustments and other approval requests. |
-| `loyalty-cs-checker` | Member lookup/ledger; (the *approving* side is owned by the bank's workflow — see §3). |
+| `loyalty-cs-checker` | Read permitted records and confirm or reject another operator’s request. |
 | `loyalty-campaign-manager` | Author earning rules, rewards, campaigns, drawings (create/dry-run/transition). |
 | `loyalty-fraud-ops` | View fraud alerts. |
 | `loyalty-admin` | **Wildcard** — passes every role gate. Use sparingly (break-glass / platform admin). |
@@ -150,39 +140,35 @@ A missing/invalid token → `401`. Authenticated but lacking the role → `403`.
 
 ### Conventions used in every example
 
-The examples in this guide are plain HTTP calls made with **`curl`**. Set these environment variables once
-per shell session so the example commands work as-is:
+The examples assume IAM is enabled unless marked as compatibility examples. Use IDs returned in your session in place of the sample IDs. Export the tokens for each actor from the bank session. Keep them out of logs and shell history. For a repeatable synthetic session see [the control cases](https://github.com/batnam/rochallor-loyalty/blob/main/e2e/control_cases.py).
 
 ```bash
 # Run once per shell session.
 export ADMIN="https://api.rdb.example/api/loyalty/admin"    # Admin BFF base URL (BEP operators)
 export MOBILE="https://api.rdb.example/api/loyalty/mobile"  # Mobile BFF base URL (customer actions)
-export TOKEN="eyJhbGciOi..."                                # your employee JWT (from the bank's SSO)
+# TOKEN, CHECKER_TOKEN and CUSTOMER_TOKEN belong to different sessions.
 ```
 
-Every call carries your JWT in the `Authorization` header (and `Content-Type: application/json` on writes):
+Send the employee bearer in the `Authorization` header. Set the content type to JSON when writing.
 
 ```bash
 # Read (GET):
-curl -s -H "Authorization: Bearer $TOKEN" "$ADMIN/members?customerId=1001"
+curl -s -H "Authorization: Bearer $TOKEN" "$ADMIN/programs/1/rules"
 
-# Write (POST/PATCH) — note the JSON content-type and the -d body:
-curl -s -X POST "$ADMIN/programs/1/campaigns" \
-     -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-     -d '{ "name": "Dining Double Points May" }'
-# → 201 { "campaignId": 10, "status": "DRAFT", ... }
+# Request activation of an existing draft as the campaign manager.
+curl -s -X PATCH "$ADMIN/rules/31" -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"status":"ACTIVE"}'
+# → 202 with requestId and status PENDING
 ```
 
 | Token | Meaning |
 |---|---|
 | `$ADMIN` / `$MOBILE` | Admin BFF (`/api/loyalty/admin`) / Mobile BFF (`/api/loyalty/mobile`) base URL |
-| `$TOKEN` | your employee JWT |
+| `$TOKEN` | Employee bearer for the intended role |
 | `-X POST` / `-d '{...}'` | HTTP method / JSON request body |
 | `# → ...` | a **comment** showing the expected response — not part of the command |
 
-> Not a shell user? Every `curl` line maps 1:1 onto the equivalent request in Postman/Insomnia: same
-> method, same URL, the headers above, and the `-d` body as the raw JSON payload. And every call maps to a
-> BEP UI screen (the wireframes shown at each step) — you rarely run these by hand in production.
+The bank’s credential format is provider-specific. The lab uses opaque tokens. Set `IDENTITY_SOURCE` and `EXTERNAL_ID` to the customer identity in the verified context before using a mobile example.
 
 **BEP screen — Loyalty Admin shell** (role-gated left nav; the Program selector sits in the top bar of
 every screen; greyed items need a role you don't hold):
@@ -221,33 +207,21 @@ every screen; greyed items need a role you don't hold):
 @endsalt
 ```
 
-> **Per-Program scope.** In a multi-Program future, your access is also scoped per Program (a maker in
-> Program A cannot affect Program B). v1 has one Program, so scope is implicit.
+> **Program scope.** Access to program A grants no rights to program B. This applies even to a user with `loyalty-admin`. When a resource has no program in its route, Admin resolves its owner or denies access. Global member lookup, member detail and reward-type listing return 403 in protected mode.
 
 ---
 
 ## 3. The approval workflow (how economic changes get applied)
 
-**Loyalty does not implement maker-checker itself.** The bank's **BEP Approval Workflow** owns routing,
-job roles, 4-eyes, and amount caps. Loyalty's job is to *propose* a change, *store* it as `PENDING`, and
-*apply* it once the bank approves — recording only a `bepApprovalRef` as proof.
+The bank routes work to the checker. Core records the maker and checks that the checker is a different authorized person. With IAM enabled, a proof must match the actors, decision, request, program, payload and target revision where applicable.
 
-```
-                 ┌─────────────┐   raise    ┌──────────────────┐
-   You (maker) ─▶│ POST         │──────────▶│ Approval request │  status = PENDING
-                 │ /approval-   │           │  (stored in core)│
-                 │  requests    │           └────────┬─────────┘
-                 └─────────────┘                     │
-                                       bank's BEP Approval Workflow
-                                       decides (4-eyes, caps) — out of band
-                                                     │
-                 ┌──────────────────────┐  confirm   ▼
-   BEP workflow ▶│ POST /approval-       │──────────▶ APPLIED  (change takes effect:
-                 │  requests/{id}/confirm│            ledger entry written / rule
-                 │  {decision,           │            activated / reward activated …)
-                 │   bepApprovalRef}     │   or       REJECTED (nothing changes)
-                 └──────────────────────┘
-```
+| State | Operator action |
+|---|---|
+| `PENDING` | A different employee checks the request and submits a decision. |
+| `APPLYING` | Check the queue after a lost response. Retry with the same request ID, checker and proof. Core checks the owner’s activation receipt. |
+| `APPLIED` | Verify the adjustment or activation once. Replaying the same decision must leave it unchanged. |
+| `REJECTED` | No change was applied. |
+| `REVIEW` | Investigate the target version and the owner’s receipt before issuing another request. |
 
 **What requires approval** (the `type` you raise):
 
@@ -255,18 +229,16 @@ job roles, 4-eyes, and amount caps. Loyalty's job is to *propose* a change, *sto
 |---|---|---|
 | `ADJUSTMENT` | Manual goodwill / correction credit or debit | Writes an `Adjusted` ledger entry (§10.3) |
 | `RULE_ACTIVATION` | Turning an Earning Rule **ACTIVE** | Activates the rule (§6.5) |
-| `REWARD_CHANGE` | Activating a Reward or changing its **point cost** | Activates / re-prices the reward (§7.4) |
-| `TIER_CHANGE` | Changing a tier threshold/benefit | Updates the tier ladder (§5) |
-| `TCS_VERSION` | Publishing a new T&Cs version | Advances `current_tcs_version` (§11) |
+| `REWARD_CHANGE` | Activating a draft reward | Activates the approved revision (§7.4) |
 
-**Raise a request:**
+**Raise an adjustment.** With IAM enabled this is the only type accepted by direct `POST /approval-requests`. For a draft rule or reward use the PATCH routes in §§6–7. Other direct request types return 403 under IAM. The compatibility fixture also accepts direct activation requests.
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -X POST "$ADMIN/approval-requests" -d '{
   "type": "ADJUSTMENT",
   "payload": { "memberId": 42, "programId": 1,
                "qualifyingDelta": 0, "redeemableDelta": 1000,
-               "reason": "Goodwill — dropped call", "caseReference": "CS-2026-8841" }
+"reason": "Goodwill — case CS-2026-8841" }
 }'
 # → 201 { "requestId": 900, "status": "PENDING", ... }
 ```
@@ -278,15 +250,13 @@ curl -s -H "Authorization: Bearer $TOKEN" "$ADMIN/approval-requests?status=PENDI
 curl -s -H "Authorization: Bearer $TOKEN" "$ADMIN/approval-requests?status=PENDING&type=REWARD_CHANGE"
 ```
 
-**Confirm** (normally called by the bank's workflow, authenticated by mTLS + a BEP assertion — shown here
-for completeness). It is **idempotent on `requestId`**:
+**Confirm as a separate checker.** Use the bank-issued decision proof. The example uses `jq` to encode it as JSON. The reference in the response is safe to display and cannot be used to confirm a request.
 
 ```bash
-curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -X POST "$ADMIN/approval-requests/900/confirm" -d '{
-  "decision": "APPROVED",
-  "bepApprovalRef": "BEP-APV-7731"
-}'
-# → 200 { "status": "APPLIED", "appliedRef": 5567, "bepApprovalRef": "BEP-APV-7731", ... }
+jq -n '{decision:"APPROVED", bepApprovalRef:env.APPROVAL_PROOF}' | \
+  curl -s -H "Authorization: Bearer $CHECKER_TOKEN" -H "Content-Type: application/json" \
+  -X POST "$ADMIN/approval-requests/900/confirm" --data-binary @-
+# → 200 with status APPLIED and public bepApprovalRef "approval-900" on success
 ```
 
 **BEP screen — Approvals** (raise on the left; the list shows requests Loyalty has raised — the bank's
@@ -331,21 +301,15 @@ workflow is the authoritative inbox):
 @endsalt
 ```
 
-> **Why activation can "fail" without approval.** The owning service enforces the gate too: e.g.
-> `PATCH /rewards/{id}` to `ACTIVE` **without** a `bepApprovalRef` returns `409 MISSING_APPROVAL`. The
-> correct path is always: raise a `REWARD_CHANGE` → get it approved → the confirm applies it. `ARCHIVED`
-> and draft edits are **not** gated and apply directly.
+> **Activation.** An Admin PATCH to `ACTIVE` opens an approval and returns HTTP 202. The resource stays in draft until the checker approves it and the owner applies the expected version. An archive request applies directly. Never put a decision credential in a draft.
 
 ---
 
 ## 4. Standing up a new Program (end-to-end)
 
-> **Important:** creating / activating / sunsetting a **Program** is a **migration**, *not* a BEP runtime
-> operation (it provisions a member roster, ledger partition, tier ladder, and T&Cs baseline). Everything
-> *inside* a Program — rules, rewards, campaigns — is then configured via BEP. v1 ships one seeded Program;
-> this section is the checklist for adding another (co-brand card, payroll, partner promo).
+Program IDs, codes, activation dates, currency, time zone and the identity mapping belong to the deployment. Review changes with the owner of Core migrations. Provision the program and tier ladder before opening enrollment. Use the lab runner to exercise A with one program, B with three and C with two.
 
-**The end-to-end setup sequence** (one migration step, then everything else via BEP):
+**Setup sequence**
 
 <p align="center">
   <img src="images/user-guide-setup-flow.svg" alt="New-Program setup sequence">
@@ -379,20 +343,9 @@ stop
 
 ### 4.1 Create the Program + tier ladder (migration)
 
-A Program is one row in `program` plus its tier ladder. This is the v1 seed, shown as the template:
-
-```sql
--- program: code, how qualifying balance is measured, default point expiry, starting T&Cs version
-INSERT INTO program (program_id, program_code, qualifying_metric, expiry_months, current_tcs_version)
-VALUES (2, 'PAYROLL_PLUS', 'ROLLING_12_MONTHS', 24, 1);
-
--- tier ladder: ordinal 1 = lowest; member enters a tier when qualifying_balance >= threshold.
--- expiry_months_override: NULL inherits program.expiry_months (Tier Expiry Override).
-INSERT INTO tier (program_id, tier_code, ordinal, qualifying_threshold, expiry_months_override) VALUES
-    (2, 'BRONZE', 1,      0, NULL),
-    (2, 'SILVER', 2,  50000, 36),
-    (2, 'GOLD',   3, 200000, 60);
-```
+1. Validate the [deployment profile](deployments/README.md) and its bank ID, identity source, calendar and currency. A profile change alone cannot move member balances.
+2. Apply the reviewed Core migrations. Check the `program` and `tier` rows, the effective date, consent version, thresholds and expiry terms. Each program needs its own member record per customer.
+3. Run the profile checks including a purchase before enrollment, duplicate delivery and refund. Confirm program separation before opening access.
 
 **Qualifying Metric** decides how the tier counter is computed over time — pick one:
 
@@ -421,15 +374,17 @@ See §6. At minimum a Program needs one base earn rule (e.g. "1 point per 10,000
 
 ### 4.4 Open the Program for opt-in
 
-A Customer becomes a Member by opting in (from the mobile app), which requires accepting the current
-T&Cs version. In v1 **any** bank Customer may opt in (no eligibility gate):
+Use the current consent version for the selected program and exactly one of each identity header. The values must match the bearer. Substitute the program and version from the deployment.
 
 ```bash
-# Mobile BFF (customer JWT). Member identity comes from the token; clients never pass memberId.
-export MOBILE=https://api.rdb.example/api/loyalty/mobile
 curl -s -H "Authorization: Bearer $CUSTOMER_TOKEN" -H "Content-Type: application/json" \
-  -X POST "$MOBILE/me/programs/2/opt-in" -d '{ "tcsVersion": 1 }'
+  -H "X-Identity-Source: $IDENTITY_SOURCE" -H "X-External-Customer-Id: $EXTERNAL_ID" \
+  -X POST "$MOBILE/v2/me/programs/1/opt-in" -d '{"tcsVersion":1}'
 ```
+
+**Leaving and returning.** Send `POST /v2/me/programs/1/opt-out` with the same customer headers. An existing membership is required. On return, submit current consent again. The member keeps the same identity, any unexpired points and lifetime usage. A closed customer needs reverification before opting in.
+
+**Late bank delivery.** If the customer bought yesterday and joined today, yesterday’s purchase earns zero in that program even if the bank first sends it today. Check the original `occurredAt` and membership interval. Replays preserve the original targets. A refund of a purchase with no awards creates no point debit.
 
 **Mobile screen — Join the Program** (customer-facing; T&Cs acceptance is mandatory to opt in):
 
@@ -485,16 +440,9 @@ A Program's tier ladder is an ordered, **configurable** list (not a hardcoded en
 A member's tier is recomputed as their **Qualifying Balance** crosses a threshold; redemptions never lower
 it (only expiry and earn reversals reduce qualifying balance).
 
-**Changing thresholds or benefits** is an economic change → raise a `TIER_CHANGE` approval (§3):
+**Changing thresholds or benefits.** Use a reviewed Core migration and verify the affected program’s balances and thresholds. `TIER_CHANGE` is reserved. A direct request returns 403 under IAM or 400 in the compatibility fixture with a suitable role.
 
-```bash
-curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -X POST "$ADMIN/approval-requests" -d '{
-  "type": "TIER_CHANGE",
-  "payload": { "programId": 1, "tierCode": "SILVER", "qualifyingThreshold": 40000 }
-}'
-```
-
-**BEP screen — Tier ladder** (read the ladder; a threshold/benefit edit submits a `TIER_CHANGE` approval):
+**Proposed tier screen.** The edit controls below describe a future workflow.
 
 <p align="center">
   <img src="images/user-guide-ui-tier.svg" alt="BEP Tier ladder screen mockup">
@@ -532,6 +480,16 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -X
 
 ## 6. Configuring Earning — Earn Sources & Rules (the DSL)
 
+### Choosing an authoring mode
+
+For module submissions, independent grants, workflow routing and rollback, see the [extension lab](supporting-artifacts/extension-lab.md). These options require explicit lab configuration.
+
+Use [Policy Studio and the DSL v2 runbook](dsl/business-policies.md) for expressions, typed facts, competing benefits, point-value estimates, timed limits and shadow releases. Open `/policy-studio/index.html` on Admin BFF through the employee gateway. A campaign manager can prepare a proposal. An independent checker reviews the pinned revision and its evidence. A fact upgrade updates drafts only. Each release still needs a separate decision.
+
+The examples in sections 6.1 onward cover the v1 table grammar. Archiving applies to v1. A released v2 policy changes through a successor with `previousRuleId`. With bank profiles a purchase before enrollment earns zero by default even if delivered later. A time-limited exception requires both a bank allowance and a previously approved policy. After account closure, a trusted identity service must supply fresh evidence before a new opt-in.
+
+Use the program's `GET /programs/{programId}/policies/decisions?eventId=…` to inspect awards, and `GET /programs/{programId}/policies/pending` to check backlog. Wait for the final receipt before counting a multi-stage award as complete. Refunds already apply to the confirmed portion. Keep the original grant keys. Check recovery shortfalls separately from ledger replay.
+
 This is where most operator effort goes. An **Earning Rule** says: *"for events from this Earn Source
 matching these conditions, award points by this formula, capped by these limits."* Rules are written in a
 small, safe **JSON DSL** (not a programming language) and authored per Program.
@@ -552,7 +510,7 @@ small, safe **JSON DSL** (not a programming language) and authored per Program.
                 "balances": ["qualifying", "redeemable"] } }
   ],
   "caps": { "perEventMax": 500, "perMemberPerDay": 1000,
-            "perMemberPerMonth": null, "perMemberPerRule": null }
+            "perMemberPerRule": null }
 }
 ```
 
@@ -577,16 +535,15 @@ small, safe **JSON DSL** (not a programming language) and authored per Program.
 `balances` routes the award to `["qualifying"]`, `["redeemable"]`, or both (default both). Qualifying drives
 tier; redeemable is spendable.
 
-**Caps** (any may be `null` = no cap):
+**Caps.** Omit unused limits. Each rule window counts points.
 
 | Cap | Limits |
 |---|---|
 | `perEventMax` | Max points from a single event |
-| `perMemberPerDay` / `perMemberPerMonth` | Per-member rolling windows |
-| `perMemberPerRule` | Lifetime per member for this rule (use `1` for one-time bonuses) |
+| `perMemberPerDay` / `perMemberPerMonth` | Per-member calendar windows in the bank business zone |
+| `perMemberPerRule` | Lifetime points per member for this rule. Set 1000 for a fixed 1000-point welcome bonus. |
 
-> A **Source-Aggregate Cap** can also be set at the Earn Source level (across *all* rules for that source);
-> when both a rule cap and a source cap apply, the more restrictive wins.
+> The rule award must fit all applicable daily, monthly and lifetime limits or the entire award is skipped. An aggregate source cap can reduce an award that passed those limits. The unused portion is returned to the rule counters. A fixed welcome amount enforces a single full grant when there is no tighter source limit.
 
 ### 6.2 Worked examples
 
@@ -621,7 +578,7 @@ tier; redeemable is spendable.
 { "dslVersion": 1, "earnSource": "CARD_SPEND", "hitPolicy": "FIRST", "rounding": "FLOOR",
   "rows": [ { "when": { "amount": { "gte": 10 } },
              "earn": { "type": "FIXED", "points": 1000, "balances": ["redeemable"] } } ],
-  "caps": { "perMemberPerRule": 1 } }
+  "caps": { "perMemberPerRule": 1000 } }
 ```
 
 **Banded term-deposit bonus (different flat points per deposit size):**
@@ -715,16 +672,13 @@ history with no side effects):
 
 ### 6.5 Activate (approval-gated) or archive
 
-Activation is an economic change. Raise a `RULE_ACTIVATION` approval (§3); the confirm flips it to ACTIVE.
-Archiving applies directly:
+Submit the activation request and follow §3. Archive only when retiring the rule.
 
 ```bash
-# Archive directly (not gated):
-curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -X PATCH "$ADMIN/rules/31" -d '{ "status": "ARCHIVED" }'
-
-# Activate → goes through approval (a direct PATCH to ACTIVE without an approved request is rejected):
-curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -X POST "$ADMIN/approval-requests" -d '{
-  "type": "RULE_ACTIVATION", "payload": { "ruleId": 31 } }'
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -X PATCH "$ADMIN/rules/31" -d '{"status":"ACTIVE"}'
+# → 202 with a pending RULE_ACTIVATION request
+# To retire a rule, use the same route with {"status":"ARCHIVED"}.
 ```
 
 **Rule lifecycle:** `DRAFT → ACTIVE → ARCHIVED`. You cannot go back to `DRAFT`.
@@ -738,21 +692,17 @@ A **Reward** is a catalogue item a member exchanges points for. Each Reward is a
 
 ### 7.1 The Reward Type catalogue (platform-seeded)
 
-```bash
-curl -s -H "Authorization: Bearer $TOKEN" "$ADMIN/reward-types"
-```
-
-v1 seeded types and their `fulfillmentParams` shape:
+The global `GET /reward-types` catalogue is available in the compatibility fixture. In protected mode use the program catalogue in §7.3. Confirm the bank’s enabled capabilities before authoring rewards. Use integer minor units in bank profiles. For USD, `amountMinor: 500` means USD 5.00.
 
 | `rewardTypeCode` | Delivers | Fulfillment | `fulfillmentParams` example |
 |---|---|---|---|
-| `CASHBACK` | Credit to the customer's CASA | Synchronous (Payment Hub) | `{ "amount": 50000, "currency": "VND" }` |
+| `CASHBACK` | Credit to a verified account | Synchronous or pending settlement | `{ "amountMinor": 50000, "currency": "VND" }` |
 | `BILL_PAYMENT_VOUCHER` | Bill-payment voucher artifact | Synchronous | `{ "billerCode": "...", "faceValue": 50000 }` |
 | `THIRD_PARTY_VOUCHER` | Partner voucher code (e.g. coffee) | **Async** (partner — returns later) | `{ "sku": "COFFEE-REGULAR" }` |
 | `SWEEPSTAKES` | A sweepstakes entry into a Drawing | Synchronous (writes a Drawing Entry) | `{ "drawingId": 7 }` |
 
 > The broader catalogue (`MATERIAL_GOODS`, `CHARITY_DONATION`, `TIER_BOOST`, …) is defined in
-> [`CONTEXT.md`](../CONTEXT.md) and enabled per deployment; the four above are wired in v1.
+> [`CONTEXT.md`](domain-context.md) and enabled per deployment; the four above are wired in v1.
 
 ### 7.2 Create a Reward (starts as DRAFT)
 
@@ -761,14 +711,14 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -X
   "rewardTypeCode": "CASHBACK",
   "name": "USD 5 Cashback",
   "pointCost": 5000,
-  "fulfillmentParams": { "amount": 5, "currency": "USD" },
-  "eligibility": { "minTier": "SILVER", "perMemberCap": 2 },
+"fulfillmentParams": { "amountMinor": 500, "currency": "USD" },
+  "eligibility": { "minTierOrdinal": 2, "perMemberCap": 2 },
   "inventoryTotal": 1000
 }'
 # → 201 { "rewardId": 88, "status": "DRAFT", "rewardRevision": 1, ... }
 ```
 
-- **`eligibility`** (optional) gates who can redeem — tier, segment, tenure, currency, per-member cap.
+- **`eligibility`** accepts `minTierOrdinal`, `segment`, `minTenureDays`, `currency` and `perMemberCap`. Silver has ordinal 2 in the sample ladder. A text `minTier` field has no effect.
 - **`inventoryTotal`** (optional) caps total redemptions; the platform decrements atomically and restores
   on a failed/expired reservation, so inventory is never leaked.
 
@@ -829,56 +779,46 @@ Type's parameter schema; Eligibility maps 1:1 to the reward's gates; Limited sto
 curl -s -H "Authorization: Bearer $TOKEN" "$ADMIN/programs/1/rewards"
 ```
 
-### 7.4 Activate / re-price (approval-gated) or archive
+### 7.4 Activate, pause or archive a reward
 
-Activating a Reward **or changing its `pointCost`** is economic → raise a `REWARD_CHANGE` (§3). A point-cost
-change bumps `rewardRevision` so historical redemptions stay attributable to the price they were made at.
-`ARCHIVED` applies directly:
+To pause an active offer, send `PATCH /rewards/88` to Admin with `{"status":"DRAFT","expectedVersion":1,"pointCost":7000}`. Use the current `rewardRevision` for `expectedVersion`. Omit `pointCost` to keep the price. The example creates revision 2. An outdated revision returns HTTP 409. Orders already accepted retain their original price. Request activation and obtain a fresh checker decision to resume.
 
 ```bash
-# Archive directly:
-curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -X PATCH "$ADMIN/rewards/88" -d '{ "status": "ARCHIVED" }'
-
-# Activate via approval:
-curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -X POST "$ADMIN/approval-requests" -d '{
-  "type": "REWARD_CHANGE", "payload": { "rewardId": 88, "status": "ACTIVE" } }'
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -X PATCH "$ADMIN/rewards/88" -d '{"status":"ACTIVE"}'
+# → 202 with a pending REWARD_CHANGE request
+# After approval, archive only when retiring the offer, using {"status":"ARCHIVED"}.
 ```
 
-**Reward lifecycle:** `DRAFT → ACTIVE → ARCHIVED`.
+**Reward lifecycle** starts with `DRAFT → ACTIVE`. A pause returns the offer to `DRAFT` at the next revision. Archiving retires the offer permanently.
 
 ---
 
 ## 8. Redemption — how members spend points
 
-Redemption is **customer-initiated** (mobile app), but operators must understand it to support members.
-It is always **two-phase** so points and fulfillment stay consistent:
-
-```
-reserve()  → hold points (+ inventory)   ──▶  commit()  → write the Redeemed ledger entry   (success)
-                                          └─▶  release() → restore points + inventory          (failure / TTL)
-```
-
-A reservation is a short-lived hold (default TTL 15 min; longer for slow partners). The **Effective
-Redeemable Balance** a member sees = ledger balance − active reservations.
-
-**Synchronous vs asynchronous:**
-
-- **Sync** (Cashback, Bill-Payment Voucher, Sweepstakes) → completes in the request: `200` with
-  `status=COMPLETED`.
-- **Async** (Third-Party Voucher) → hands off to a partner: `202` with `status=FULFILLING`. The app polls
-  `GET /redemptions/{id}` until it becomes `COMPLETED` (or `FAILED`, which auto-releases the hold).
+**Cashback.** Verify the customer, account and terms before submission. Set `ACCOUNT_NUMBER` to a verified account and `STEP_UP_TOKEN` to the bank proof. Generate one key for a new order and retain it for any retry. The current example assumes reward 88 belongs to program 1. Read `GET /v2/me/programs/1/rewards` with the same identity headers before requesting proof. Show the customer the current `pointCost` and set `CONFIRMED_REVISION` to the corresponding `rewardRevision` after confirmation. A new order with no revision accepts only revision 1. For `409 QUOTE_CHANGED`, refresh the offer, collect a new confirmation and obtain matching proof. A retry of an accepted order uses the original key and details.
 
 ```bash
-# Customer redeems (Mobile BFF). Idempotency-Key prevents duplicate reservations on retry.
-curl -s -H "Authorization: Bearer $CUSTOMER_TOKEN" -H "Content-Type: application/json" \
-  -H "Idempotency-Key: $(uuidgen)" \
-  -X POST "$MOBILE/redemptions" -d '{ "programId": 1, "rewardId": 88 }'
-# sync → 200 { "status": "COMPLETED", "externalRef": "PH-TXN-..." }
-# async → 202 { "status": "FULFILLING" }   then poll GET /redemptions/{id}
+export ORDER_KEY="$(uuidgen)"  # once per new order
+jq -n --argjson rev "$CONFIRMED_REVISION" '{programId:1, rewardId:88, rewardRevision:$rev, accountNumber:env.ACCOUNT_NUMBER}' | \
+  curl -s -H "Authorization: Bearer $CUSTOMER_TOKEN" -H "Content-Type: application/json" \
+  -H "X-Identity-Source: $IDENTITY_SOURCE" -H "X-External-Customer-Id: $EXTERNAL_ID" \
+  -H "Idempotency-Key: $ORDER_KEY" -H "X-Step-Up-Token: $STEP_UP_TOKEN" \
+  -X POST "$MOBILE/v2/redemptions" --data-binary @-
+
+# Set REDEMPTION_ID to the redemptionId in the response.
+curl -s -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -H "X-Identity-Source: $IDENTITY_SOURCE" -H "X-External-Customer-Id: $EXTERNAL_ID" \
+  "$MOBILE/v2/me/programs/1/redemptions/$REDEMPTION_ID"
 ```
 
-**Mobile screen — Redeem a reward** (customer-facing; high-value redemptions prompt for a transaction-PIN
-step-up; async rewards show a "provisioning…" state until the poll returns `COMPLETED`):
+- For the submission POST, HTTP 200 carries the terminal status. Only `COMPLETED` means success.
+- A status GET returns HTTP 200 even while pending. Read `status` before showing a result.
+- The submission POST can return HTTP 202 with `PENDING` for cashback or `FULFILLING` for a voucher. Poll the same program and order. Reuse the original key and facts after a lost response.
+- While bank payment is uncertain, Core retains the protected hold beyond its ordinary TTL. Record the order for reconciliation. Never pay again or release points based on elapsed time.
+- A verified payment commits the hold. A confirmed decline or cancellation before dispatch allows release. A voucher arriving after timeout goes to separate review.
+
+**Mobile screen — Redeem a reward**
 
 <p align="center">
   <img src="images/user-guide-ui-redeem.svg" alt="Mobile redeem screen mockup">
@@ -906,9 +846,7 @@ step-up; async rewards show a "provisioning…" state until the poll returns `CO
 @endsalt
 ```
 
-**Step-up (high-value).** Redemptions above a configured threshold (e.g. cashback > USD 50) require a
-transaction-PIN **step-up token** in the `X-Step-Up-Token` header; absent/invalid → `403 STEP_UP_REQUIRED`.
-The app obtains the token from the bank's auth service and forwards it.
+**Step-up.** All IAM-protected cashback requires account ownership and proof for the exact customer, account, program, reward, revision, points, currency and amount. A proof cannot authorize a second order. Changing the quote requires fresh authorization.
 
 **Common rejections** (surfaced with an RFC-7807 `code`): `INSUFFICIENT_BALANCE`, `INVENTORY_EXHAUSTED`,
 `STEP_UP_REQUIRED`, `BALANCE_NEGATIVE`, `TCS_NOT_ACCEPTED`.
@@ -1042,15 +980,18 @@ replayable:
 
 ### 10.1 Find a member
 
+In protected mode use the member and program from the authorized case to read the ledger in §10.3. Unscoped search and detail calls are denied. For isolated compatibility testing, use a numeric CIF with `GET /members?customerId=1001` or a string identity with the following request. Pass the configured fixture identity only in the local stack.
+
 ```bash
-curl -s -H "Authorization: Bearer $TOKEN" "$ADMIN/members?customerId=1001"
-# → [ { "memberId": 42, "customerId": 1001, "createdAt": "…" } ]
+curl -s -H "Content-Type: application/json" -X POST \
+  "$ADMIN/v2/members/lookup?userId=fixture&roles=loyalty-readonly" \
+  -d '{"source":"BANK_A","externalId":"00123"}'
 ```
 
 ### 10.2 Member detail (enrolled programs, balances, tier)
 
 ```bash
-curl -s -H "Authorization: Bearer $TOKEN" "$ADMIN/members/42"
+curl -s "$ADMIN/members/42?userId=fixture&roles=loyalty-readonly"  # compatibility only
 # → { "memberId": 42, "customerId": 1001,
 #     "programs": [ { "programId": 1, "programCode": "RDB_REWARDS", "status": "ACTIVE",
 #                     "redeemableBalance": 12000, "qualifyingBalance": 80000,
@@ -1108,19 +1049,9 @@ raises an `ADJUSTMENT` approval):
 
 ### 10.4 Manual adjustment (goodwill / correction)
 
-A manual point change is **never** a direct write — it goes through the approval workflow as an
-`ADJUSTMENT` (this is the platform's maker-checker seam; see §3). The maker raises it with a business
-reason and a case reference; on approval an `Adjusted` ledger entry is written with both maker and checker
-recorded:
-
-```bash
-curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -X POST "$ADMIN/approval-requests" -d '{
-  "type": "ADJUSTMENT",
-  "payload": { "memberId": 42, "programId": 1,
-               "qualifyingDelta": 0, "redeemableDelta": 1000,
-               "reason": "Goodwill credit — service issue", "caseReference": "CS-2026-8841" }
-}'
-```
+Follow the [adjustment example in §3](#3-the-approval-workflow-how-economic-changes-get-applied).
+Include the service case in the reason. The request does not persist a separate case reference.
+After approval verify the linked ledger entry and the maker and checker in the approval audit.
 
 Use adjustments for: goodwill credits, clearing small negative balances, regulatory corrections, dispute
 resolution. Per-maker amount caps are enforced by the bank's approval workflow.
@@ -1129,24 +1060,11 @@ resolution. Per-maker amount caps are enforced by the bank's approval workflow.
 
 ## 11. Terms & Conditions versioning
 
-Each Program has a monotonically increasing `current_tcs_version`. Each member stores the version they
-accepted. When you publish a new version (a `TCS_VERSION` approval), members are flagged for re-acceptance:
+Core tracks the program terms version and the version each member accepted. Publish terms through a reviewed deployment change. Admin reserves `TCS_VERSION`. A direct request returns 403 under IAM or 400 in the compatibility fixture with a suitable role. Confirm the bank’s consent process and any grace period before a version change.
 
-- A **30-day grace window**: members can still **earn** but **cannot redeem**.
-- After grace: all features restricted until they re-accept.
+The protected v2 surface accepts consent on opt-in. It has no separate re-acceptance route. The legacy acceptance route is restricted to the compatibility fixture. Treat a bank’s required re-acceptance journey as a rollout dependency.
 
-Members re-accept from the app:
-
-```bash
-# Mobile BFF — accept the current T&Cs for a program (unlocks redemption again)
-curl -s -H "Authorization: Bearer $CUSTOMER_TOKEN" -H "Content-Type: application/json" \
-  -X POST "$MOBILE/me/programs/1/tcs-acceptance" -d '{ "tcsVersion": 2 }'
-```
-
-Auto-enrolled members created with no accepted version are earning-gated until they first accept.
-
-**BEP screen — Publish a T&Cs version** (operator side; publishing is economic-config → `TCS_VERSION`
-approval):
+**Proposed terms screen.** Publication and approval controls below are design examples.
 
 <p align="center">
   <img src="images/user-guide-ui-tcs.svg" alt="BEP T&Cs version publish mockup">
@@ -1307,8 +1225,7 @@ lag during a restart; the earning/ledger hot path is unaffected.
   write so the audit attributes the change to you.
 - **The Point Ledger is the customer-facing source of truth** and is append-only; the audit log is the
   *operational* record of admin actions — they are distinct.
-- **Approvals leave a trail**: each applied change records the `bepApprovalRef`, and (for adjustments) the
-  maker and checker user ids.
+- **Approval audit.** Retain the maker, checker, request ID, decision and public reference. Keep bank proof material out of operator logs. A new decision stores a fingerprint.
 - **Drawings are replayable**: the seed and winner indices are stored, so any winner selection can be
   independently re-verified.
 
@@ -1328,9 +1245,9 @@ and the approval reference — the operational trail, distinct from the customer
   ==
   {#
    When             | Actor      | Action            | Entity        | Approval ref | Before -> After
-   2026-05-31 09:14 | mgr-1      | RuleStatus:ACTIVE | rule 31       | BEP-APV-7731 | DRAFT -> ACTIVE
+   2026-05-31 09:14 | mgr-1      | RuleStatus:ACTIVE | rule 31       | approval-898 | DRAFT -> ACTIVE
    2026-05-30 16:02 | mgr-1      | RewardCreated     | reward 88     | —            | (null) -> DRAFT
-   2026-05-26 11:48 | cs-1/cs-3  | Adjusted          | member 42     | BEP-APV-6650 | +1000 redeemable
+   2026-05-26 11:48 | cs-1/cs-3  | Adjusted          | member 42     | approval-899 | +1000 redeemable
   }
   ~~
   "Hash-chained + DB-immutable · retained >= 7 years · maker/checker recorded for adjustments."
@@ -1342,37 +1259,42 @@ and the approval reference — the operational trail, distinct from the customer
 
 ---
 
+### Settlement and exceptions
+
+At day close compare the bank statement with orders, holds and ledger entries using the [deployment reconciliation procedure](deployments/README.md). Check the cutoff in the bank calendar, original order IDs, currency and integer minor units. Route missing evidence, conflicts and unresolved transfers to operations. Repeat the comparison after new evidence arrives. A report alone cannot authorize a payout, release or adjustment.
+
 ## 15. Quick reference
 
 ### Admin BFF endpoints (`/api/loyalty/admin`)
 
 | Area | Method & path | Role | Notes |
 |---|---|---|---|
-| Members | `GET /members?customerId=` | cs / readonly | Lookup |
-| | `GET /members/{memberId}` | cs / readonly | Detail + programs |
+| Members | `GET /members?customerId=` | cs / readonly | Compatibility lookup |
+| | `POST /v2/members/lookup` | cs / readonly | Compatibility lookup by external identity |
+| | `GET /members/{memberId}` | cs / readonly | Compatibility detail |
 | | `GET /members/{memberId}/programs/{programId}/ledger` | cs / readonly | Audit view (paged) |
-| Approvals | `POST /approval-requests` | cs-maker / campaign-manager | Raise (§3) |
+| Approvals | `POST /approval-requests` | cs-maker | Adjustment under IAM (§3) |
 | | `GET /approval-requests?status=&type=` | cs / campaign-manager / readonly | List |
-| | `POST /approval-requests/{id}/confirm` | BEP workflow (mTLS) | Apply/reject |
+| | `POST /approval-requests/{id}/confirm` | cs-checker | Apply or reject with decision proof |
 | Earning | `GET /programs/{id}/earn-sources` | campaign-manager / readonly | |
 | | `GET /programs/{id}/rules` | campaign-manager / readonly | |
 | | `POST /programs/{id}/rules` | campaign-manager | Create DRAFT |
 | | `POST /programs/{id}/rules/{ruleId}/dry-run` | campaign-manager / readonly | Side-effect-free |
 | | `PATCH /rules/{ruleId}` | campaign-manager | ACTIVE = approval-gated; ARCHIVED direct |
-| Rewards | `GET /reward-types` | campaign-manager / readonly | Platform catalogue |
+| Rewards | `GET /reward-types` | campaign-manager / readonly | Compatibility catalogue |
 | | `GET /programs/{id}/rewards` | campaign-manager / readonly | All statuses |
 | | `POST /programs/{id}/rewards` | campaign-manager | Create DRAFT |
-| | `PATCH /rewards/{rewardId}` | campaign-manager | ACTIVE / point-cost = approval-gated |
+| | `PATCH /rewards/{rewardId}` | campaign-manager | ACTIVE opens approval, ARCHIVED retires |
 | Campaigns | `GET /programs/{id}/campaigns` | campaign-manager / readonly | |
 | | `POST /programs/{id}/campaigns` | campaign-manager | Create DRAFT |
 | | `PATCH /campaigns/{campaignId}` | campaign-manager | Transition |
 | | `POST /campaigns/{campaignId}/drawings` | campaign-manager | |
 | | `GET /drawings/{drawingId}/winners` | campaign-manager / readonly | |
-| Fraud | `GET /fraud/alerts` | fraud-ops | |
+| Fraud | `GET /fraud/alerts?programId=1` | fraud-ops | Program required with IAM |
 
 ### Approval types
 
-`ADJUSTMENT` · `RULE_ACTIVATION` · `REWARD_CHANGE` · `TIER_CHANGE` · `TCS_VERSION`
+`ADJUSTMENT` · `RULE_ACTIVATION` · `REWARD_CHANGE`
 
 ### Earn Sources (v1)
 
@@ -1384,10 +1306,11 @@ and the approval reference — the operational trail, distinct from the customer
 
 ### Lifecycles
 
-- **Earning Rule / Reward:** `DRAFT → ACTIVE → ARCHIVED`
+- **Earning Rule** follows `DRAFT → ACTIVE → ARCHIVED`
+- **Reward** follows `DRAFT → ACTIVE → ARCHIVED` with an optional pause to a new draft and reapproval before retirement
 - **Campaign:** `DRAFT → SCHEDULED → LIVE → ENDED → ARCHIVED`
-- **Redemption (Saga):** `RESERVED → FULFILLING → COMMITTED | RELEASED | FAILED`
-- **Reservation:** `HELD → COMMITTED | RELEASED`
+- **Redemption** — `RESERVED` enters `FULFILLING` or `RECONCILING`. Terminal states are `COMMITTED`, `RELEASED` and `FAILED`.
+- **Reservation** — `HELD` or `RECONCILING` settles as `COMMITTED` or `RELEASED`.
 
 ### Common error codes
 
@@ -1398,13 +1321,12 @@ and the approval reference — the operational trail, distinct from the customer
 
 ### Related documentation
 
-- Domain vocabulary — [`CONTEXT.md`](../CONTEXT.md)
+- Domain vocabulary — [`CONTEXT.md`](domain-context.md)
 - Architecture — [`enterprise-architect.md`](enterprise-architect.md)
 - Edge API contracts — [`openapi/loyalty-admin-bff.yaml`](openapi/loyalty-admin-bff.yaml),
   [`openapi/loyalty-mobile-bff.yaml`](openapi/loyalty-mobile-bff.yaml)
-- Component views — [`c4/`](../public/docs/c4/) (incl. the BFF L3s and per-service designs)
+- Component views — [`c4/`](https://github.com/batnam/rochallor-loyalty/tree/main/docs/c4) (incl. the BFF L3s and per-service designs)
 - Earning DSL schema — [`dsl/schema/earning-rule.schema.json`](dsl/schema/earning-rule.schema.json) and
-  [`dsl/examples/`](../public/docs/dsl/examples/)
+  [`dsl/examples/`](https://github.com/batnam/rochallor-loyalty/tree/main/docs/dsl/examples)
 
-*This guide describes the v1 platform behaviour. Deployment-specific values (Program name, currencies,
-enabled reward types) live in the deployment's `DEPLOYMENT.md`.*
+*For profile-specific values, see [bank deployment profiles](deployments/README.md).*

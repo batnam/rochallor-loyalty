@@ -19,6 +19,7 @@ import java.util.Set;
 public enum SagaStatus {
     RESERVED,
     FULFILLING,
+    RECONCILING,
     COMMITTED,
     RELEASED,
     FAILED;
@@ -32,7 +33,8 @@ public enum SagaStatus {
     /** @return true iff this -> {@code target} is a legal Saga transition (never reflexive). */
     public boolean canTransitionTo(SagaStatus target) {
         return switch (this) {
-            case RESERVED -> target == FULFILLING || target == RELEASED || target == FAILED;
+            case RESERVED -> target == RECONCILING || target == FULFILLING || target == RELEASED || target == FAILED;
+            case RECONCILING -> target == COMMITTED || target == FAILED;
             case FULFILLING -> target == COMMITTED || target == RELEASED || target == FAILED;
             case COMMITTED, RELEASED, FAILED -> false;
         };

@@ -35,21 +35,18 @@ public final class MemberDtos {
      * before calling the Ledger API. PII-free.
      */
     public record MemberLookupResponse(Long memberId, Long programId, MemberStatus status,
-                                       BigDecimal earnMultiplier) {
+                                       BigDecimal earnMultiplier, String tierCode, Instant activeSince) {
         public static MemberLookupResponse from(Member m, BigDecimal earnMultiplier) {
-            return new MemberLookupResponse(m.getMemberId(), m.getProgramId(), m.getStatus(), earnMultiplier);
+            return new MemberLookupResponse(m.getMemberId(), m.getProgramId(), m.getStatus(), earnMultiplier, m.getCurrentTierCode(), m.getEnrolledAt());
         }
     }
 
-    /** {@code MemberProjection} response (loyalty-core.yaml) for the Eligibility read path. */
+    public record TierRef(long tierId, String name) {}
+
     public record MemberProjectionResponse(
-            Long memberId, Long programId, long redeemableBalance, long qualifyingBalance,
-            String tierCode, MemberStatus status, Instant asOf) {
+            Long memberId, Long programId, String programCode, long redeemableBalance,
+            long effectiveRedeemableBalance, long qualifyingBalance, String tierCode, Integer tierOrdinal, MemberStatus status,
+            Integer tcsVersionAccepted, String eligibilityStatus, TierRef tier, TierRef nextTier,
+            Long pointsToNextTier, float progressPercent, Instant asOf, int tenureDays) {}
 
-        public static MemberProjectionResponse from(Member m) {
-            return new MemberProjectionResponse(m.getMemberId(), m.getProgramId(),
-                    m.getRedeemableBalance(), m.getQualifyingBalance(), m.getCurrentTierCode(),
-                    m.getStatus(), Instant.now());
-        }
-    }
 }

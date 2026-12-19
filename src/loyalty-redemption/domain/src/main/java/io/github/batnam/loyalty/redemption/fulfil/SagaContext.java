@@ -15,6 +15,7 @@ import java.util.Map;
  */
 public record SagaContext(
         Long sagaId,
+        String orderId,
         long programId,
         long memberId,
         long customerId,

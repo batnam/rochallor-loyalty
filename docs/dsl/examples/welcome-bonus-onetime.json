@@ -11,5 +11,5 @@
       "earn": { "type": "FIXED", "points": 1000, "balances": ["redeemable"] }
     }
   ],
-  "caps": { "perMemberPerRule": 1 }
+  "caps": { "perMemberPerRule": 1000 }
 }

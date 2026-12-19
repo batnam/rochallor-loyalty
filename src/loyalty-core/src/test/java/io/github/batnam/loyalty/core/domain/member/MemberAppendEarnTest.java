@@ -8,6 +8,7 @@ import io.github.batnam.loyalty.core.domain.tier.TierLadder;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
 
@@ -73,5 +74,13 @@ class MemberAppendEarnTest {
         assertThat(m.qualifyingBalance()).isEqualTo(6_000);
         assertThat(m.currentTierCode()).isEqualTo("GOLD");        // unchanged
         assertThat(m.pendingCohorts()).hasSize(1);                // r>0 still opens a cohort
+    }
+
+    @Test
+    void expiryUsesTheLocalCalendarMonth() {
+        Member m = Member.rehydrate(1L, 10L, 99L, MemberStatus.ACTIVE, 0, 0, null, 1);
+        m.appendEarn(1, 1, "leap", "CARD_SPEND", "VND", Instant.parse("2024-01-31T17:00:00Z"),
+                ladder(), 1, ZoneId.of("Asia/Ho_Chi_Minh"));
+        assertThat(m.pendingCohorts().getFirst().expiresAt()).isEqualTo(Instant.parse("2024-02-29T17:00:00Z"));
     }
 }

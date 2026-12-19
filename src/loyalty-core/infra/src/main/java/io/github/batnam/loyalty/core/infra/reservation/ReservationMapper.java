@@ -20,6 +20,6 @@ final class ReservationMapper {
                 e.getIdempotencyKey(),
                 ReservationStatus.valueOf(e.getStatus().name()),
                 e.getExternalRef(),
-                e.getHeldUntil());
+                e.getHeldUntil(), e.getCreatedAt());
     }
 }

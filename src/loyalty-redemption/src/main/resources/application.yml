@@ -34,11 +34,13 @@ spring:
 # Canonical channel names + outbound endpoints. A deployment may override via env/config.
 redemption:
   topics:
+    ledger-events: loyalty.ledger.v1
     fulfillment-resume: loyalty.fulfillment.resume.v1  # consumed (3rd-party voucher webhook, via bridge)
     redemption-completed: loyalty.redemption.completed.v1  # produced
     redemption-failed: loyalty.redemption.failed.v1        # produced
   # v1 single Program, 1:1 customer<->member. programId carried on every request.
   default-program-id: 1
+  default-program-code: RDB_REWARDS
   # Outbound dependencies (mTLS in-cluster; plain http for local/test). Adapters + Ledger Client.
   core:
     base-url: ${CORE_BASE_URL:http://localhost:8081}
@@ -49,7 +51,7 @@ redemption:
   campaign:
     base-url: ${CAMPAIGN_BASE_URL:http://localhost:8084}
   # default reservation TTL handed to core; per-Reward override deferred.
-  reservation-ttl-seconds: 900
+  reservation-ttl-seconds: ${REDEMPTION_RESERVATION_TTL_SECONDS:900}
   outbox:
     relay-batch-size: 100
 

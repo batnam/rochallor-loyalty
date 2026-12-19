@@ -28,7 +28,7 @@ class MemberExpireAdjustTest {
     void appendExpiredDropsBothBalancesAndRecomputesTierDown() {
         Member m = Member.rehydrate(1L, 10L, 99L, MemberStatus.ACTIVE, 1_200, 1_200, "SILVER", 1);
 
-        m.appendExpired(300, "expiry:1", T0, ladder());
+        m.appendExpired(300, 300, "expiry:1", T0, ladder());
 
         assertThat(m.redeemableBalance()).isEqualTo(900);
         assertThat(m.qualifyingBalance()).isEqualTo(900);

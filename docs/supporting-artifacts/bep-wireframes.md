@@ -1,14 +1,17 @@
 # Rochallor Loyalty Platform — BEP UX Wireframes
 
-> **Artifact §11.4** of [`enterprise-architect.md`](../enterprise-architect.md#114-supporting-artifacts-to-build).
-> Low-fidelity wireframes for the Bank Employee Portal (BEP) admin screens, as PlantUML `salt` diagrams-as-code (Earning-Rule decision-table editor, Reward catalogue editor, Campaign editor, and Raise-adjustment). They render the contracts already defined: the **Earning-Rule decision-table editor** maps to the DSL grammar in [`sample-dsl-library.md`](sample-dsl-library.md); all are backed by [`loyalty-admin-bff`](api-catalogue.md). **Maker-checker is delegated to BEP's existing Approval Workflow**, so there is no Loyalty-built approval queue. These are layout/interaction proposals, not visual design.
+The drawings below illustrate the bank portal. The working [Policy Studio](../dsl/business-policies.md) is served at `/policy-studio/index.html` by Admin BFF. It supports same-origin embedding, a decision table, expressions, simulation, shared fact proposals, approval review and decision lookup. The [operator guide](../USER-GUIDE.md) describes the other administrative actions.
+
+
+> **Artifact §10.4** of [`enterprise-architect.md`](../enterprise-architect.md#104-supporting-artifacts-to-build).
+> Low-fidelity wireframes for the Bank Employee Portal (BEP) admin screens, as PlantUML `salt` diagrams-as-code (Earning-Rule decision-table editor, Reward catalogue editor, Campaign editor, and Raise-adjustment). They render the contracts already defined: the **Earning-Rule decision-table editor** maps to the DSL grammar in [`sample-dsl-library.md`](sample-dsl-library.md); all are backed by [`loyalty-admin-bff`](api-catalogue.md). **Maker-checker is delegated to BEP's existing Approval Workflow**, while Core records proposals, decisions and their application status. These are layout/interaction proposals, not visual design.
 
 ---
 
 ## 0. BEP shell conventions (apply to every screen)
 
-- **Auth/SSO:** employee JWT from the Authentication Service `business-employee-portal` realm; screens are **role-gated** (`loyalty-cs-maker`, `loyalty-cs-checker`, `loyalty-campaign-manager`, `loyalty-fraud-ops`, `loyalty-admin`, `loyalty-readonly`) — §7.1.
-- **Program selector** in the top bar on every member-/config-scoped screen; defaults to the deployment's seed Program code (e.g. `RDB_REWARDS` for the HBP deployment) for v1 backward-compatibility. Actions are `program_id`-scoped — a write in Program A can never touch Program B.
+- **Employee access.** Admin verifies bearer context when bank IAM is enabled. Derive permissions from the returned roles and program grants.
+- **Program selector.** Offer only granted programs. Keep the selected program visible through submission, approval and ledger review. Global member lookup and reward-type listing are unavailable in protected mode.
 - **Every write is audit-logged** (`<svc>_audit_log`: actor, action, before/after JSON, ≥7yr) — §7.4.
 - **Program lifecycle (create/activate/sunset/close) is *not* in BEP** — it is a migration. These screens *configure* an existing Program.
 
@@ -243,9 +246,9 @@
 
 ## 4. Raise adjustment → BEP approval inbox
 
-**Roles:** any `loyalty-cs` / `admin` role may *raise* a request; **routing, 4-eyes, and caps are BEP's**. **Backs:** `POST /approval-requests`, `POST /approval-requests/{id}/confirm` (BEP→Loyalty on decision), `GET /members/{id}/programs/{pid}/ledger`.
+A CS maker can raise an adjustment. A campaign manager requests rule or reward activation. An independent CS checker confirms or rejects it. The operator must have access to the target program.
 
-Loyalty does **not** build a maker-checker queue. The only Loyalty-owned affordance is *raising* a manual adjustment as an approval request; it then appears in **BEP's native approval inbox**, which routes it per its Job Roles + 4-eyes and calls Loyalty's `confirm` on approval.
+List requests through `GET /approval-requests?status=PENDING`. Display `APPLYING` while the owner’s response is uncertain. Show `REVIEW` separately. BEP routes decisions and Core independently enforces the maker and checker distinction.
 
 <p align="center">
   <img src="../images/bep-wireframes_004.svg" alt="">
@@ -279,7 +282,7 @@ Loyalty does **not** build a maker-checker queue. The only Loyalty-owned afforda
 @endsalt
 ```
 
-**Notes.** Maker-checker is delegated to BEP's existing Approval Workflow — so there is **no Loyalty-built queue, no maker/checker columns, and no `ck_ledger_adjusted_4eyes`**. On BEP approval, `confirm` writes the `Adjusted` ledger entry (referencing `approval_request_id` + `bep_approval_ref`) and emits `loyalty.ledger.manual_adjustment_applied.v1`. Negative resulting balance is permitted (redemption then blocked) — member copy is in the Mobile journey ([customer-journey-maps §4](customer-journey-maps.md)). The `confirm` seam is mTLS + BEP-assertion authenticated (threat-model DD-9).
+**Decision evidence.** Send the bank proof only to the confirmation endpoint. Display the public `approval-<id>` reference. For interrupted activation, let the original checker retry with the same evidence. Hide credentials from the audit screen.
 
 ---
 
@@ -290,12 +293,16 @@ Loyalty does **not** build a maker-checker queue. The only Loyalty-owned afforda
 | Earning-Rule editor | campaign-manager / admin | `GET·POST /programs/{id}/rules`, `POST …/dry-run`, `PATCH /rules/{id}` |
 | Reward catalogue | admin | `GET /reward-types`, `GET·POST /programs/{id}/rewards`, `PATCH /rewards/{id}` |
 | Campaign editor | campaign-manager | `GET·POST /programs/{id}/campaigns`, `PATCH /campaigns/{id}`, `POST /campaigns/{id}/drawings`, `GET /drawings/{id}/winners` |
-| Raise adjustment → BEP | cs / admin (raise); BEP workflow (approve→confirm) | `POST /approval-requests`, `POST /approval-requests/{id}/confirm` |
+| Adjustment | CS maker and separate CS checker | `POST /approval-requests`, `GET /approval-requests`, `POST /approval-requests/{id}/confirm` |
 
 ---
 
 ## 6. Open design items
 
-- **OI-1 — Config maker-checker: RESOLVED.** Maker-checker (for adjustments *and* economic config activation) is delegated to BEP's existing Approval Workflow; the Rule/Reward editors' **Submit for approval** raises an approval-request. Remaining detail: the exact set of approval-gated transitions (v1 default = economic items) and the confirm-seam hardening (threat-model DD-9).
+- **Config activation.** An Admin PATCH to `ACTIVE` opens a request and returns 202. Keep the resource in draft until application succeeds. A reward price change needs a new draft.
 - **OI-2 — Decision-table UX affordances.** Inline per-cell operator pickers (`in / between / >= / *`), drag-reorder for `FIRST` priority, and live dry-run on edit are assumed; detailed interaction spec is for the build phase.
 - **OI-3 — Fidelity.** These are layout/interaction wireframes. Visual design (Host Bank design system, i18n for the deployment's languages — Khmer/English for the HBP deployment, accessibility) is out of scope here.
+
+## Policy Studio extensions
+
+[Policy Studio](../dsl/business-policies.md) exposes scoped package review, version comparison, an approval status filter and a workflow trace. Changing the Program or token clears the draft, module choices, review and saved decision results.

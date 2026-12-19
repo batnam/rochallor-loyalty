@@ -28,19 +28,19 @@ public final class EarningDtos {
         }
     }
 
-    public record EarningRuleResponse(Long ruleId, Long programId, Long earnSourceId, Object dslJson,
+    public record EarningRuleResponse(Long ruleId, Long programId, String programCode, Long earnSourceId, Object dslJson,
                                       int version, String status, Instant effectiveFrom, Instant effectiveTo,
-                                      Long campaignId, Instant createdAt, Instant updatedAt) {
-        public static EarningRuleResponse from(EarningRule r, ObjectMapper mapper) {
+                                      Long campaignId, Instant createdAt, Instant updatedAt, Long activationRequestId) {
+        public static EarningRuleResponse from(EarningRule r, ObjectMapper mapper, String programCode) {
             Object dsl;
             try {
                 dsl = mapper.readValue(r.getDslJson(), Object.class);   // plain Map/List tree
             } catch (Exception e) {
                 throw new IllegalStateException("corrupt dsl_json for rule " + r.getRuleId(), e);
             }
-            return new EarningRuleResponse(r.getRuleId(), r.getProgramId(), r.getEarnSourceId(), dsl,
+            return new EarningRuleResponse(r.getRuleId(), r.getProgramId(), programCode, r.getEarnSourceId(), dsl,
                     r.getVersion(), r.getStatus().name(), r.getEffectiveFrom(), r.getEffectiveTo(),
-                    r.getCampaignId(), r.getCreatedAt(), r.getUpdatedAt());
+                    r.getCampaignId(), r.getCreatedAt(), r.getUpdatedAt(), r.getActivationRequestId());
         }
     }
 
@@ -48,7 +48,7 @@ public final class EarningDtos {
                                     Instant effectiveTo, Long campaignId) {
     }
 
-    public record RuleStatusRequest(String status, String bepApprovalRef) {
+    public record RuleStatusRequest(String status, String bepApprovalRef, Long approvalRequestId, Integer expectedVersion) {
     }
 
     /** Dry-run window — explicit [from, to] range over the replay store (side-effect-free). */

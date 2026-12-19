@@ -1,0 +1,8 @@
+{
+  "orderId": "order-001",
+  "source": "CIF",
+  "externalId": "00123",
+  "accountNumber": "000042",
+  "currency": "VND",
+  "amountMinor": 5000
+}

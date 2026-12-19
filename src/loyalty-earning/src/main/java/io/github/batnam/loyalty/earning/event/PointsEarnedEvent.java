@@ -23,9 +23,10 @@ public record PointsEarnedEvent(
 ) {
     public static PointsEarnedEvent of(String sourceEventId, long programId, long memberId,
                                        long totalQualifyingDelta, long totalRedeemableDelta,
-                                       List<Long> entryIds, Instant occurredAt) {
+                                       List<Long> entryIds, Instant occurredAt, boolean scoped) {
         return new PointsEarnedEvent(
-                "earning-" + sourceEventId, "PointsEarned", occurredAt, programId, 1, memberId,
+                (scoped ? "earning/" + programId + "/" + memberId + "/" : "earning-") + sourceEventId,
+                "PointsEarned", occurredAt, programId, 1, memberId,
                 totalQualifyingDelta, totalRedeemableDelta, entryIds, sourceEventId);
     }
 }

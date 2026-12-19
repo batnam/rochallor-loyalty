@@ -4,27 +4,24 @@ import io.github.batnam.loyalty.redemption.fulfil.FulfilmentResult;
 import io.github.batnam.loyalty.redemption.fulfil.FulfillmentAdapter;
 import io.github.batnam.loyalty.redemption.fulfil.RewardType;
 import io.github.batnam.loyalty.redemption.fulfil.SagaContext;
-import io.github.batnam.loyalty.redemption.fulfil.client.PaymentHubClient;
+import io.github.batnam.loyalty.redemption.fulfil.PayoutProvider;
+import io.github.batnam.loyalty.redemption.fulfil.PayoutProvider.DisburseResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestClientException;
 
-/**
- * Synchronous Cashback adapter (L3 §3.2 happy path): disburses {@code amount}/{@code currency} from the
- * Reward's fulfillment params to the customer's chosen CASA via the Payment Hub, in-process. The Hub is a
- * Host Bank capability, so it is addressed by {@code customerId} (CIF) and {@code accountNumber} (the
- * target CASA the customer picked on the Mobile App) — never Loyalty's internal {@code memberId}. Returns
- * SUCCESS with the Hub disbursement ref, or FAILURE if the Hub call fails (the Saga then releases the
- * reservation).
- */
+import java.util.function.Supplier;
+
+/** Only a definitive bank decision allows a protected reservation to be settled. */
 @Component
 public class CashbackAdapter implements FulfillmentAdapter {
 
     private static final Logger log = LoggerFactory.getLogger(CashbackAdapter.class);
 
-    private final PaymentHubClient paymentHub;
+    private final PayoutProvider paymentHub;
 
-    public CashbackAdapter(PaymentHubClient paymentHub) {
+    public CashbackAdapter(PayoutProvider paymentHub) {
         this.paymentHub = paymentHub;
     }
 
@@ -35,25 +32,45 @@ public class CashbackAdapter implements FulfillmentAdapter {
 
     @Override
     public FulfilmentResult fulfil(SagaContext ctx) {
-        String accountNumber = ctx.accountNumber();
-        if (accountNumber == null || accountNumber.isBlank()) {
-            return FulfilmentResult.failure("cashback requires a target accountNumber (CASA) — none supplied");
-        }
-        long amount = asLong(ctx.param("amount"));
-        String currency = ctx.param("currency") == null ? "VND" : ctx.param("currency").toString();
-        try {
-            String ref = paymentHub.disburse(ctx.customerId(), accountNumber, amount, currency);
-            return FulfilmentResult.success(ref);
-        } catch (RuntimeException e) {
-            log.warn("cashback disbursement failed for saga {}: {}", ctx.sagaId(), e.toString());
-            return FulfilmentResult.failure("payment hub error: " + e.getMessage());
-        }
+        return prepare(ctx).get();
     }
 
-    private static long asLong(Object value) {
-        if (value instanceof Number n) {
-            return n.longValue();
+    /** Resolve the beneficiary before the saga claims the one and only bank submission. */
+    public Supplier<FulfilmentResult> prepare(SagaContext ctx) {
+        String orderId = ctx.orderId();
+        if (ctx.param("amountMinor") instanceof Long minor) {
+            var customer = paymentHub.resolve(ctx.customerId());
+            return () -> outcome(orderId, false, () -> paymentHub.disburseMinor(orderId, customer,
+                    ctx.accountNumber(), minor, (String) ctx.param("currency")));
         }
-        throw new IllegalArgumentException("cashback reward requires a numeric 'amount' fulfillment param");
+        return () -> outcome(orderId, true, () -> paymentHub.disburse(orderId, ctx.customerId(), ctx.accountNumber(),
+                (Long) ctx.param("amount"), (String) ctx.param("currency")));
+    }
+
+    public FulfilmentResult lookup(String orderId) {
+        return outcome(orderId, false, () -> paymentHub.lookup(orderId));
+    }
+
+    private FulfilmentResult outcome(String orderId, boolean allowLegacyReceipt, Supplier<DisburseResponse> request) {
+        try {
+            DisburseResponse result = request.get();
+            if (result != null) {
+                boolean matched = orderId.equals(result.orderId());
+                boolean legacy = allowLegacyReceipt && result.orderId() == null && result.status() == null;
+                String ref = result.externalRef();
+                if ("DECLINED".equals(result.status()) && ref == null && matched) {
+                    return FulfilmentResult.failure("CASHBACK_DECLINED");
+                }
+                // The legacy synchronous contract only returned an externalRef.
+                if (ref != null && !ref.isBlank() && ref.length() <= 255
+                        && (legacy || matched && "PAID".equals(result.status()))) {
+                    return FulfilmentResult.success(ref);
+                }
+            }
+        } catch (RestClientException e) {
+            // Response bodies can contain account data.
+            log.warn("Unconfirmed payout order={} cause={}", orderId, e.getClass().getSimpleName());
+        }
+        return FulfilmentResult.pending(orderId);
     }
 }

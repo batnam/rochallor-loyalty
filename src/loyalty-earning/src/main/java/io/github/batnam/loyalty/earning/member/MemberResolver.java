@@ -7,6 +7,8 @@ import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 
 import java.util.Optional;
+import java.time.Instant;
+import java.util.List;
 
 /**
  * Resolves a customer-scoped EarnEvent to a loyalty-core Member (L3 §3.2: "resolution and per-Program
@@ -23,6 +25,25 @@ public class MemberResolver {
 
     public MemberResolver(RestClient coreRestClient) {
         this.core = coreRestClient;
+    }
+
+    public List<MemberRef> activeAt(long customerId, Instant occurredAt) {
+        MemberRef[] result = core.get().uri(uri -> uri.path("/members/earn-targets").queryParam("includeGaps", true)
+                        .queryParam("customerId", customerId).queryParam("occurredAt", occurredAt).build())
+                .retrieve().body(MemberRef[].class);
+        if (result == null) throw new IllegalStateException("membership lookup returned no body");
+        return List.of(result);
+    }
+
+    public record EnrollmentWindow(String prior, MemberRef member) {}
+
+    public EnrollmentWindow enrollment(long customerId, long programId, Instant occurredAt) {
+        var window = core.get().uri(uri -> uri.path("/members/enrollment")
+                        .queryParam("customerId", customerId).queryParam("programId", programId)
+                        .queryParam("occurredAt", occurredAt).build())
+                .retrieve().body(EnrollmentWindow.class);
+        if (window == null || window.prior() == null) throw new IllegalStateException("missing enrollment history");
+        return window;
     }
 
     public Optional<MemberRef> resolve(long programId, long customerId) {

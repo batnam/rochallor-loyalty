@@ -5,11 +5,13 @@ need to read the code to understand how earning evaluates rules and awards point
 
 ---
 
+> **[Policy controls](../../docs/dsl/business-policies.md).** Bank profiles select the published v2 policy at the transaction timestamp. The policy evaluator handles typed expressions, grouped awards, shared limits and missing facts. Pending decisions, archived counters and delivery state survive a restart. The decision tables and dry runs below describe v1 unless stated otherwise.
+
 ## 0. What this service is
 
 `loyalty-earning` is the **Rule Engine**. One job: given a translated, customer-scoped `EarnEvent`,
 decide how many points to award and write the resulting `Earned` entries to the Ledger. It is
-event-driven and stateless on the hot path — it owns rule configuration and counters, but the points
+event-driven. It persists replay, target and delivery state, rules and counters. The points
 themselves live in `loyalty-core`. It is the only component permitted to interpret the rule DSL.
 
 Two execution modes:
@@ -24,7 +26,7 @@ Two execution modes:
 | Edge | Counterparty | Mechanism |
 |---|---|---|
 | Async in | `loyalty-integration-bridge` | Kafka `loyalty.earn.translated.v1` |
-| Sync out | `loyalty-core` | REST `POST /ledger/earn` (award) + `GET /members/lookup` (resolve) |
+| Sync out | `loyalty-core` | REST `POST /ledger/earn-events`, no-target acknowledgment and `GET /members/earn-targets` for profiles |
 | Async out | downstream (notification, …) | Kafka `loyalty.earning.points_earned.v1` (via outbox) |
 | Sync in | `loyalty-admin-bff` | REST rule CRUD / dry-run / status |
 | JDBC | `loyalty-earning RDS` | the 6 owned tables + replay store |
@@ -43,14 +45,14 @@ of caps. Validated at save (`DslValidator`, networknt) and evaluated by a **pure
   "dslVersion": 1,
   "earnSource": "CARD_SPEND",
   "hitPolicy": "FIRST",          // FIRST = first matching row wins; COLLECT = sum every match
-  "tierMultiplier": false,        // × member tier multiplier before rounding (deferred in v1)
+  "tierMultiplier": false,        // × member tier multiplier before rounding (resolved via Core in v1)
   "rounding": "FLOOR",            // FLOOR | ROUND | CEIL, applied per row
   "rows": [
     { "when": { "amount": { "gte": 1 } },
       "earn": { "type": "RATE", "perAmount": 10000, "points": 1,
                 "balances": ["qualifying", "redeemable"] } }
   ],
-  "caps": { "perEventMax": 500, "perMemberPerDay": 1000, "perMemberPerMonth": null, "perMemberPerRule": null }
+  "caps": { "perEventMax": 500, "perMemberPerDay": 1000, "perMemberPerRule": null }
 }
 ```
 
@@ -83,52 +85,62 @@ field); `FIXED` = flat `points`. `balances` routes the delta to `qualifying` / `
 
 ```plantuml
 @startuml loyalty-earn-seq
-participant "MSK\nloyalty.earn.translated.v1" as in
-participant "EarnEventConsumer" as consumer
-participant "MemberResolver" as resolver
-participant "loyalty-core\n/members/lookup" as coreM
-participant "RuleEngine" as engine
-database "earning RDS\n(rules, caps, idempotency, replay)" as db
-participant "DslInterpreter" as dsl
-participant "CapService" as caps
-participant "LedgerClient" as ledger
-participant "loyalty-core\n/ledger/earn" as coreL
-participant "OutboxRelay" as relay
-participant "MSK\npoints_earned.v1" as out
-
-in -> consumer : EarnEvent {eventId, customerId, source, payload}
-consumer -> db : INSERT earn_event_log (replay store, ON CONFLICT DO NOTHING)
-consumer -> resolver : resolve(programId, customerId)
-resolver -> coreM : GET /members/lookup
-coreM --> resolver : {memberId, programId, status}\n(404 -> skip)
-consumer -> engine : process(event, memberRef)
-activate engine
-engine -> db : exists idempotency_key(eventId)?  (replay -> short-circuit)
-engine -> db : SELECT active rules (programId, earnSourceId, now)
-loop each matching rule
-  engine -> dsl : evaluate(rule, payload, ctx)
-  dsl --> engine : {qualifyingDelta, redeemableDelta}
-  engine -> caps : tryConsume(scope, points)  (conditional UPDATE)
-  caps --> engine : applied | dropped
-  alt applied
-    engine -> ledger : appendEarned(sourceRef = eventId:ruleId)
-    ledger -> coreL : POST /ledger/earn (Idempotency-Key)
-    coreL --> ledger : entryId
+hide footbox
+skinparam backgroundColor white
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam defaultFontSize 13
+skinparam titleFontSize 19
+skinparam titleFontColor #102F47
+skinparam sequence {
+  ArrowColor #156A78
+  LifeLineBorderColor #92A8B0
+  ParticipantBackgroundColor #EDF7F6
+  ParticipantBorderColor #337B7B
+  ParticipantFontColor #15394C
+  ParticipantFontStyle bold
+  GroupHeaderFontColor #173450
+  GroupBackgroundColor #F3F6FA
+}
+title Accrual by program at transaction time
+participant Bridge
+participant Earning
+database "Earning DB" as db
+participant Core
+queue Kafka
+Bridge -> Kafka : Canonical event and original time
+Kafka -> Earning : Deliver event
+Earning -> db : Record and compare source ID and payload
+alt No saved snapshot
+  Earning -> Core : Resolve memberships at occurredAt
+  Core --> Earning : Eligible targets and tier multipliers
+  Earning -> db : Freeze targets, rules and source caps
+else Snapshot exists
+  Earning -> db : Read original target set
+end
+alt No eligible program
+  Earning -> Core : Record no-target receipt
+else Eligible programs
+  loop Each incomplete program
+    Earning -> db : Commit cap use and pending grant set
+    Earning -> Core : POST /ledger/earn-events
+    Core -> Core : Post grants, persist receipt and check refunds
+    Core --> Earning : Entry IDs or empty receipt
+    Earning -> db : Acknowledge and stage event for posted grants
   end
 end
-engine -> relay : enqueue PointsEarned (in txn)
-engine -> db : INSERT idempotency_key
-deactivate engine
-relay -> out : loyalty.earning.points_earned.v1
+Earning -> Kafka : Publish outbox and await broker acknowledgment
 @enduml
 ```
 
-**Transaction boundary.** The idempotency check, cap decrements, outbox enqueue, and idempotency-key
-write all commit in **one** transaction. The Ledger REST call is the only step outside it; it is
-idempotent on core's side, so a rollback-then-redeliver never double-awards. Caps decremented in a
-fire that is then abandoned are re-credited (compensation) within the same transaction.
-
----
+**Transaction boundaries.** Write the canonical source before requesting membership
+history. On a bank profile evaluate each program at the transaction instant. A conflict
+from missing historical evidence needs review. A valid empty set produces a no-target
+receipt. Select rules still active when the target is first evaluated and valid at `occurredAt`.
+Store the target list, member multipliers, rule definitions and source caps.
+For each target commit cap use and pending grants together, call Core outside the local
+transaction, then acknowledge and stage `PointsEarned` for a nonempty receipt. Resume
+incomplete targets independently. A refund can arrive before the last target is posted.
 
 ## 4. Authoring & dry-run
 
@@ -182,31 +194,31 @@ dryrun --> api : DryRunReport {matched, totalEvents,\n ΣqualifyingDelta, Σrede
 deactivate dryrun
 api --> abff : 200 OK DryRunReport
 
-== Activate (approval-gated) ==
-abff -> api : PATCH /rules/{ruleId}\n{status=ACTIVE, bepApprovalRef}
-api -> registry : transitionStatus(actor, ruleId, ACTIVE, bepApprovalRef)
-activate registry
-note right of registry
-  ACTIVE && blank bepApprovalRef -> 409 APPROVAL_REQUIRED
-  ARCHIVED applies directly
-  -> DRAFT -> 409 ILLEGAL_TRANSITION
-end note
-registry -> db : UPDATE earning_rule SET status=ACTIVE
-registry -> audit : record(actor, "RuleStatus:ACTIVE", rule, before, after)
-audit -> db : append hash-chained row
-deactivate registry
-api --> abff : 200 OK {status=ACTIVE}
+== Draft activation ==
+participant "Core approvals" as approvals
+abff -> approvals : Request activation of draft
+approvals -> api : Read draft program and revision
+approvals --> abff : Pending request for independent checker
+abff -> approvals : Confirm with checker and bank evidence
+approvals -> approvals : Validate decision and persist APPLYING
+approvals -> api : GET /rules/{ruleId} and check activation receipt
+opt No receipt, expected version unchanged
+  approvals -> api : PATCH /rules/{ruleId} with approved reference, request ID and version
+  api -> db : Persist ACTIVE and activation request ID
+  api -> audit : Record activation
+  api --> approvals : Activated revision
+end
+approvals --> abff : APPLIED or REVIEW
 @enduml
 ```
 
 - **Create** (`POST /programs/{id}/rules`): `dslJson` is schema-validated; a valid rule is stored
   `DRAFT`. Every write is hash-chain audited (`earning_audit_log`, insert-only + DB trigger).
-- **Activate** (`PATCH /rules/{id}` `status=ACTIVE`): approval-gated — requires a `bepApprovalRef`
-  (proof BEP approved the economic change). `ARCHIVED` applies directly. `→ DRAFT` is illegal.
+- **Activation.** An Admin PATCH to `ACTIVE` opens a pending approval. After independent confirmation Core supplies the public reference, `approvalRequestId` and `expectedVersion`. The owner returns `activationRequestId` on reads so Core can distinguish a lost response from a conflicting change. Archiving applies directly.
 - **Dry-run** (`POST /programs/{id}/rules/{ruleId}/dry-run`): replays a `[from,to]` window of events
   from the **replay store** (`earn_event_log`, populated by the consumer) through the same
   `DslInterpreter` — **no** cap decrement, **no** Ledger write, **no** idempotency write. The operator
-  sees exactly what the live engine would do.
+  sees a simulation. Live membership intervals and cap capacity still determine the final grant.
 
 ---
 
@@ -224,11 +236,10 @@ api --> abff : 200 OK {status=ACTIVE}
 | `shedlock` | ShedLock distributed-lock table. |
 
 **Cap windows** (`CapWindow`): `perMemberPerDay → DAY:yyyy-MM-dd`, `perMemberPerMonth → MONTH:yyyy-MM`,
-`perMemberPerRule → LIFE`, all UTC; `perEventMax` is stateless (interpreter). DAY/MONTH counters carry
+`perMemberPerRule → LIFE`, in the configured bank business zone; `perEventMax` is stateless (interpreter). DAY/MONTH counters carry
 an `expires_at` and are purged nightly (`CapPurgeJob`, ShedLock); LIFE counters are kept.
 
-**Config** (`earning.*`): `topics.earn-translated` / `topics.points-earned`, `default-program-id` (v1
-1:1), `core.base-url`, `outbox.relay-batch-size`, `cap-purge.cron`.
+**Config** (`earning.*`): `topics.earn-translated` / `topics.points-earned`, `default-program-id` (compatibility fallback), `core.base-url`, `outbox.relay-batch-size`, `cap-purge.cron`.
 
 ---
 
@@ -238,11 +249,12 @@ an `expires_at` and are purged nightly (`CapPurgeJob`, ShedLock); LIFE counters 
   Jackson 2 (`com.fasterxml`, used by networknt + the outbox, byte-compatible with bridge/core events).
   API DTOs carry `dslJson` as a plain `Object` (Map tree) to bridge the split; the service converts to
   a Jackson-2 node for validation/storage. The Ledger/lookup `RestClient` is pinned to **HTTP/1.1**.
-- **Member resolution.** Customer→member is resolved synchronously via core's `GET /members/lookup`
-  (chosen over a local projection); a 404 means "not enrolled" → the event is skipped.
-- **`MemberContext` is neutral in v1** (multiplier 1.0) — see README "Deferred".
-
----
+- **Member resolution.** Profile mode uses `GET /members/earn-targets` and the historical
+  multiplier. The default compatibility path uses `GET /members/lookup`. The dry-run
+  interpreter consumes the same rule grammar. Simulations do not post grants.
+- **Recovery.** V4–V7 record pending deliveries, program keys, target snapshots, resolution
+  retries and activation receipts. Bank profiles set `earning.event-time-targets` and
+  `earning.session-timeout-ms`. A retry of activation matches the captured request and revision.
 
 ## 7. Run & operate
 

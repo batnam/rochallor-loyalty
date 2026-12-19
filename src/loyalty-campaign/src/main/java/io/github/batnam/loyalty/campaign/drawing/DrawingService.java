@@ -52,10 +52,16 @@ public class DrawingService {
 
     @Transactional
     public Drawing create(String actor, long campaignId, Object prize, Instant entryWindowStart,
-                          Instant entryWindowEnd, Instant drawAt, SelectionStrategy strategy, int winnersCount) {
+                          Instant entryWindowEnd, Instant drawAt, SelectionStrategy strategy, int winnersCount,
+                          Integer entryBudget, Integer entriesPerMember) {
         Campaign campaign = campaigns.get(campaignId);   // 404 if the campaign doesn't exist
+        if (entryWindowStart == null || entryWindowEnd == null || drawAt == null
+                || !entryWindowStart.isBefore(entryWindowEnd) || winnersCount < 1
+                || entryBudget != null && entryBudget < winnersCount || entriesPerMember != null && entriesPerMember < 1) {
+            throw CampaignException.badRequest("BAD_DRAWING", "provide a valid entry window, draw time and winner count");
+        }
         Drawing saved = drawings.save(Drawing.open(campaignId, campaign.getProgramId(), toJson(prize),
-                entryWindowStart, entryWindowEnd, drawAt, strategy, winnersCount));
+                entryWindowStart, entryWindowEnd, drawAt, strategy, winnersCount, entryBudget, entriesPerMember));
         audit.record(actor, "CREATE", "Drawing", String.valueOf(saved.getDrawingId()), null,
                 "{\"campaignId\":" + campaignId + ",\"drawAt\":\"" + drawAt + "\"}");
         return saved;

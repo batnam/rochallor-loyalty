@@ -14,15 +14,25 @@ Co-locates two bounded contexts:
   Selection**, which picks K winners without replacement, records immutable winner rows, and emits
   `loyalty.campaign.*`. Prize fulfilment is delegated back to `loyalty-redemption`.
 
+## Bank profiles
+
+The profile supplies the default program ID and code. The extra profile migration archives
+unchanged sample campaigns and voids the empty sample draw on a fresh deployment. Check
+existing entries before switching profiles. Drawing queries are scoped through the Admin
+BFF, including winner lookup by drawing ID. The lab checks denied cross-program access
+and scheduled winner selection. Rule and reward activation receipts do not extend to a
+separate campaign approval workflow.
+
 ## Invariants
 
 - **Auditable winner selection** — `SEEDED_RNG`/`WEIGHTED` derive the seed from `HMAC-SHA256(secret,
   drawingId|drawAt)`; the seed hex + the immutable `entry_id` order + frozen weights reproduce any draw.
   `FIRST_N` is arrival-deterministic (no seed). `winner_record` is insert-only; `UNIQUE(drawing_id,
   winner_index)` blocks duplicate slots.
-- **Window-gated, idempotent entries** — one conditional INSERT (`WHERE status=OPEN AND now() BETWEEN
-  window`) with `ON CONFLICT (idempotency_key) DO NOTHING`; no SELECT-then-INSERT race, a Saga replay is a
-  no-op.
+- **Window-gated, idempotent entries** — lock the drawing before checking `entryBudget`
+  and `entriesPerMember`. Set `allowMultipleEntries=false` to limit each member to one entry.
+  The conditional insert enforces the open window. Matching replays use the original entry
+  even at capacity. Reusing the key with a different payload returns a conflict.
 - **Single-writer Drawing state** — `OPEN → CLOSED | VOID`; terminal states reject re-selection (a
   duplicated scheduler fire is a no-op), backed by a pessimistic `SELECT … FOR UPDATE`.
 - **Tamper-evident audit** — every BEP write is SHA-256 hash-chained + DB-immutable.
@@ -53,5 +63,5 @@ WireMock: campaign has no synchronous downstream dependency.
 
 Requires a **JDK 25** toolchain. Flyway owns the schema (`ddl-auto: validate`). The Outbox Relay and the
 Drawing Scheduler run in-pod under ShedLock (one pod per tick). See
-[`DETAILED-DESIGN.md`](DETAILED-DESIGN.md) for the state machines, the selection algorithm, the T-13
+[`DETAILED-DESIGN.md`](https://github.com/batnam/rochallor-loyalty/blob/main/src/loyalty-campaign/DETAILED-DESIGN.md) for the state machines, the selection algorithm, the T-13
 surface, and documented divergences.

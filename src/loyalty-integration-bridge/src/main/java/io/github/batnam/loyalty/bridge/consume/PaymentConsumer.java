@@ -8,7 +8,6 @@ import io.github.batnam.loyalty.bridge.config.PaymentMapping;
 import io.github.batnam.loyalty.bridge.ingress.PaymentIngress;
 import io.github.batnam.loyalty.bridge.translate.PaymentTranslator;
 import io.github.batnam.loyalty.bridge.validate.IngressSchemaValidator;
-import com.networknt.schema.ValidationMessage;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.header.Header;
@@ -58,11 +57,11 @@ public class PaymentConsumer {
         try {
             node = mapper.readTree(record.value());
         } catch (Exception parseError) {
-            toDlq(record, "unparseable JSON: " + parseError.getMessage());
+            toDlq(record, "INVALID_JSON");
             return;
         }
 
-        Set<ValidationMessage> errors = validator.validatePayment(node);
+        Set<String> errors = validator.validatePayment(node);
         if (!errors.isEmpty()) {
             toDlq(record, "schema validation failed: " + errors);
             return;
@@ -82,7 +81,7 @@ public class PaymentConsumer {
                 String.valueOf(earn.customerId()),
                 mapper.writeValueAsString(earn));
         propagateHeaders(record, out);
-        kafka.send(out);
+        kafka.send(out).join();
         log.debug("translated payment eventId={} paymentType={} → source={}",
                 earn.eventId(), ingress.paymentType(), earn.source());
     }
@@ -97,10 +96,10 @@ public class PaymentConsumer {
     }
 
     private void toDlq(ConsumerRecord<String, String> record, String reason) {
-        log.warn("routing payment to DLQ: {} (key={})", reason, record.key());
+        log.warn("routing payment to DLQ: {}", reason);
         ProducerRecord<String, String> dlq =
                 new ProducerRecord<>(topics.paymentDlq(), record.key(), record.value());
         dlq.headers().add("dlq-reason", reason.getBytes(StandardCharsets.UTF_8));
-        kafka.send(dlq);
+        kafka.send(dlq).join();
     }
 }

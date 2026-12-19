@@ -15,23 +15,20 @@ import org.springframework.web.client.RestClient;
 
 import java.util.Map;
 
-import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.equalTo;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
 import static com.github.tomakehurst.wiremock.client.WireMock.okJson;
-import static com.github.tomakehurst.wiremock.client.WireMock.patch;
 import static com.github.tomakehurst.wiremock.client.WireMock.post;
 import static com.github.tomakehurst.wiremock.client.WireMock.postRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo;
-import static com.github.tomakehurst.wiremock.client.WireMock.urlPathMatching;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.options;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * End-to-end loyalty-admin-bff test: the BFF owns no datastore, so the only integration surface is the
  * outbound REST it aggregates. One WireMock server stands in for loyalty-core + loyalty-earning +
- * loyalty-redemption + loyalty-campaign + loyalty-integration-bridge (distinct paths, no conflict).
+ * loyalty-redemption + loyalty-campaign (distinct paths, no conflict).
  * Exercises role-gating off the gateway-injected identity headers (403 without the role, 200/201 with
  * it), aggregation pass-through, X-Actor forwarding for the audit trail, upstream-error translation
  * (409 MISSING_APPROVAL), and the 401 when the identity header is absent. No Docker needed.
@@ -51,7 +48,6 @@ class AdminBffIntegrationTest {
         registry.add("admin-bff.earning.base-url", STUBS::baseUrl);
         registry.add("admin-bff.redemption.base-url", STUBS::baseUrl);
         registry.add("admin-bff.campaign.base-url", STUBS::baseUrl);
-        registry.add("admin-bff.bridge.base-url", STUBS::baseUrl);
     }
 
     @Autowired ObjectMapper mapper;
@@ -134,6 +130,19 @@ class AdminBffIntegrationTest {
     }
 
     @Test
+    void policyStudioHasPublicAssetsButPreviewChecksEmployeeRole() {
+        var page = new StringBuilder();
+        assertThat(httpGet("/policy-studio/index.html", null, page)).isEqualTo(200);
+        assertThat(page.toString()).contains("Policy Studio");
+        String path = "/programs/1/policies/simulate";
+        assertThat(postJson(path, Map.of(), actor("ops", "loyalty-fraud-ops"), new StringBuilder())).isEqualTo(403);
+        STUBS.stubFor(post(urlEqualTo(path)).willReturn(okJson("{\"totalRedeemable\":55}")));
+        var output = new StringBuilder();
+        assertThat(postJson(path, Map.of(), actor("read", "loyalty-readonly"), output)).isEqualTo(200);
+        assertThat(json(output).path("totalRedeemable").asInt()).isEqualTo(55);
+    }
+
+    @Test
     void createRuleRequiresCampaignManagerRole() {
         StringBuilder denied = new StringBuilder();
         int deniedStatus = postJson("/programs/1/rules", Map.of("earnSourceId", 5, "dslJson", Map.of()),
@@ -151,8 +160,8 @@ class AdminBffIntegrationTest {
 
         assertThat(createdStatus).isEqualTo(201);
         assertThat(json(created).path("status").asText()).isEqualTo("DRAFT");
-        // X-Actor (the employee user id) is forwarded to earning for the audit trail.
-        STUBS.verify(postRequestedFor(urlEqualTo("/programs/1/rules")).withHeader("X-Actor", equalTo("mgr-1")));
+        // X-Actor-Id (the employee user id) is forwarded to earning for the audit trail.
+        STUBS.verify(postRequestedFor(urlEqualTo("/programs/1/rules")).withHeader("X-Actor-Id", equalTo("mgr-1")));
     }
 
     @Test
@@ -168,21 +177,18 @@ class AdminBffIntegrationTest {
 
         assertThat(status).isEqualTo(201);
         assertThat(json(body).path("status").asText()).isEqualTo("PENDING");
-        STUBS.verify(postRequestedFor(urlEqualTo("/approval-requests")).withHeader("X-Actor", equalTo("cs-1")));
+        STUBS.verify(postRequestedFor(urlEqualTo("/approval-requests")).withHeader("X-Actor-Id", equalTo("cs-1")));
     }
 
     @Test
-    void rewardActivationWithoutApprovalIsTranslated409() {
-        STUBS.stubFor(patch(urlPathMatching("/rewards/\\d+")).willReturn(aResponse().withStatus(409)
-                .withHeader("Content-Type", "application/json")
-                .withBody("{\"code\":\"MISSING_APPROVAL\",\"detail\":\"activation requires a BEP approval ref\"}")));
-
+    void rewardActivationRequestsApprovalBeforeItCanBeApplied() {
+        STUBS.stubFor(post(urlEqualTo("/approval-requests")).willReturn(okJson("""
+                {"requestId":91,"type":"REWARD_CHANGE","status":"PENDING"}""").withStatus(201)));
         StringBuilder body = new StringBuilder();
         int status = patchJson("/rewards/5", Map.of("status", "ACTIVE"),
                 actor("mgr-1", "loyalty-campaign-manager"), body);
-
-        assertThat(status).isEqualTo(409);
-        assertThat(json(body).path("code").asText()).isEqualTo("MISSING_APPROVAL");
+        assertThat(status).isEqualTo(202);
+        assertThat(json(body).path("status").asText()).isEqualTo("PENDING");
     }
 
     @Test

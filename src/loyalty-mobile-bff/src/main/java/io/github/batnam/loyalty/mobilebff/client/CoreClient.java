@@ -12,17 +12,12 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.util.UriBuilder;
 
-import java.time.Instant;
 import java.util.List;
 
 /**
  * Anti-Corruption boundary to loyalty-core for the customer membership read/write surface: enrolled
  * programs, opt-in/out + T&Cs, balance, transaction history, tier progress, and expiring cohorts.
- *
- * <p>The endpoints below are the member-scoped projections the BFF needs; they extend core's v1 internal
- * API (which today publishes the Reservation API + a slim projection). The {@code memberId} is supplied
- * by the request — the gateway Authentication Service verifies the token and injects the CIF — and is
- * forwarded here; the BFF itself does no token handling.
+ * Resolve the bank customer within the selected Program before addressing a Member.
  */
 @Component
 public class CoreClient {
@@ -33,74 +28,76 @@ public class CoreClient {
         this.core = coreRestClient;
     }
 
-    public List<EnrolledProgram> listEnrolledPrograms(long memberId) {
+    public long resolve(String source, String externalId, boolean create) {
+        return core.post().uri(create ? "/v2/customer-identities" : "/v2/customer-identities/lookup")
+                .body(java.util.Map.of("source", source, "externalId", externalId))
+                .retrieve().body(Customer.class).customerId();
+    }
+
+    private record Customer(long customerId) {}
+
+    public long memberId(long customerId, long programId) {
+        return core.get().uri("/members/lookup?programId={program}&customerId={customer}", programId, customerId)
+                .retrieve().body(CoreMember.class).memberId();
+    }
+
+    public List<EnrolledProgram> listEnrolledPrograms(long customerId) {
         return core.get()
-                .uri("/members/{memberId}/programs", memberId)
+                .uri("/members/programs?customerId={customerId}", customerId)
                 .retrieve()
                 .body(new ParameterizedTypeReference<>() {});
     }
 
     public EnrolledProgram optIn(long customerId, long programId, int tcsVersion) {
-        // Core's opt-in is POST /members with the customer-scoped body (it mints the memberId).
-        CoreMember m = core.post()
-                .uri("/members")
+        CoreMember m = core.post().uri("/members")
                 .body(new OptInRequest(programId, customerId, tcsVersion))
-                .retrieve()
-                .body(CoreMember.class);
-        return new EnrolledProgram(m.programId(), null, m.status(), tcsVersion, null,
-                m.redeemableBalance(), m.qualifyingBalance(), new TierRef(null, m.tierCode()));
+                .retrieve().body(CoreMember.class);
+        return projection(m.memberId(), programId).enrollment();
     }
 
-    public void optOut(long memberId, long programId) {
-        core.post()
-                .uri("/members/{memberId}/programs/{programId}/opt-out", memberId, programId)
-                .retrieve()
-                .toBodilessEntity();
+    public void optOut(long customerId, long programId) {
+        core.post().uri("/members/{memberId}/opt-out", memberId(customerId, programId))
+                .retrieve().toBodilessEntity();
     }
 
-    public EnrolledProgram acceptTcs(long memberId, long programId, int tcsVersion) {
-        return core.post()
-                .uri("/members/{memberId}/programs/{programId}/tcs-acceptance", memberId, programId)
-                .body(new TcsBody(tcsVersion))
-                .retrieve()
-                .body(EnrolledProgram.class);
+    public EnrolledProgram acceptTcs(long customerId, long programId, int tcsVersion) {
+        long id = memberId(customerId, programId);
+        core.post().uri("/members/{memberId}/tcs-acceptance", id)
+                .body(new TcsBody(tcsVersion)).retrieve().toBodilessEntity();
+        return projection(id, programId).enrollment();
     }
 
-    public Balance getBalance(long memberId, long programId) {
-        // Core exposes the read-side as /projection; the BFF shapes it into the customer Balance.
-        // Held-reservation netting isn't in the core projection, so effective == redeemable here.
-        CoreProjection p = projection(memberId, programId);
-        return new Balance(p.programId(), null, p.redeemableBalance(),
-                p.redeemableBalance(), p.qualifyingBalance());
+    public Balance getBalance(long customerId, long programId) {
+        CoreProjection p = projection(memberId(customerId, programId), programId);
+        return new Balance(programId, p.programCode(), p.redeemableBalance(),
+                p.effectiveRedeemableBalance(), p.qualifyingBalance());
     }
 
-    public TransactionPage listTransactions(long memberId, long programId, String cursor, Integer limit) {
+    public TransactionPage listTransactions(long customerId, long programId, String cursor, Integer limit) {
+        long id = memberId(customerId, programId);
         return core.get()
-                .uri(uri -> pageUri(uri, "/members/{memberId}/programs/{programId}/transactions",
-                        cursor, limit, memberId, programId))
-                .retrieve()
-                .body(TransactionPage.class);
+                .uri(uri -> pageUri(uri, "/members/{memberId}/programs/{programId}/ledger",
+                        cursor, limit, id, programId))
+                .retrieve().body(TransactionPage.class);
     }
 
-    public TierState getTier(long memberId, long programId) {
-        // Derived from the same core projection (core has no dedicated /tier read).
-        CoreProjection p = projection(memberId, programId);
-        return new TierState(p.programId(), null, new TierRef(null, p.tierCode()), null,
-                p.qualifyingBalance(), null, null);
+    public TierState getTier(long customerId, long programId) {
+        CoreProjection p = projection(memberId(customerId, programId), programId);
+        return new TierState(programId, p.programCode(), p.tier(), p.nextTier(),
+                p.qualifyingBalance(), p.pointsToNextTier(), p.progressPercent());
     }
 
     private CoreProjection projection(long memberId, long programId) {
         return core.get()
                 .uri("/members/{memberId}/programs/{programId}/projection", memberId, programId)
-                .retrieve()
-                .body(CoreProjection.class);
+                .retrieve().body(CoreProjection.class);
     }
 
-    public List<ExpiringCohort> listExpiringPoints(long memberId, long programId) {
+    public List<ExpiringCohort> listExpiringPoints(long customerId, long programId) {
         return core.get()
-                .uri("/members/{memberId}/programs/{programId}/expiring-points", memberId, programId)
-                .retrieve()
-                .body(new ParameterizedTypeReference<>() {});
+                .uri("/members/{memberId}/programs/{programId}/expiring-points",
+                        memberId(customerId, programId), programId)
+                .retrieve().body(new ParameterizedTypeReference<>() {});
     }
 
     static java.net.URI pageUri(UriBuilder uri, String path, String cursor, Integer limit, Object... vars) {
@@ -114,20 +111,17 @@ public class CoreClient {
         return uri.build(vars);
     }
 
-    private record TcsBody(int tcsVersion) {
-    }
+    private record TcsBody(int acceptedVersion) {}
+    private record OptInRequest(long programId, long customerId, int tcsVersionAccepted) {}
+    private record CoreMember(long memberId) {}
 
-    // --- core wire shapes (loyalty-core MemberResponse / MemberProjectionResponse) ---------------
-    // Field-complete so deserialization never trips on an unexpected property.
-
-    private record OptInRequest(long programId, long customerId, int tcsVersionAccepted) {
-    }
-
-    private record CoreMember(Long memberId, Long programId, Long customerId, String status,
-                              long redeemableBalance, long qualifyingBalance, String tierCode) {
-    }
-
-    private record CoreProjection(Long memberId, Long programId, long redeemableBalance,
-                                  long qualifyingBalance, String tierCode, String status, Instant asOf) {
+    private record CoreProjection(Long programId, String programCode, String status, Integer tcsVersionAccepted,
+                                  long redeemableBalance, long effectiveRedeemableBalance,
+                                  long qualifyingBalance, TierRef tier, TierRef nextTier,
+                                  Long pointsToNextTier, Float progressPercent, String eligibilityStatus) {
+        EnrolledProgram enrollment() {
+            return new EnrolledProgram(programId, programCode, status, tcsVersionAccepted,
+                    eligibilityStatus, redeemableBalance, qualifyingBalance, tier);
+        }
     }
 }

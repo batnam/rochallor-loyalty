@@ -22,9 +22,10 @@ public final class Reservation {
     private ReservationStatus status;
     private String externalRef;
     private final Instant heldUntil;
+    private final Instant createdAt;
 
     private Reservation(Long reservationId, long memberId, long programId, long points, Long rewardId,
-                        String idempotencyKey, ReservationStatus status, String externalRef, Instant heldUntil) {
+                        String idempotencyKey, ReservationStatus status, String externalRef, Instant heldUntil, Instant createdAt) {
         this.reservationId = reservationId;
         this.memberId = memberId;
         this.programId = programId;
@@ -34,22 +35,30 @@ public final class Reservation {
         this.status = status;
         this.externalRef = externalRef;
         this.heldUntil = heldUntil;
+        this.createdAt = createdAt;
     }
 
     /** Create a new HELD reservation (not yet persisted, so {@link #reservationId()} is null). */
     public static Reservation hold(long memberId, long programId, long points, Long rewardId,
                                    String idempotencyKey, Instant heldUntil) {
         return new Reservation(null, memberId, programId, points, rewardId, idempotencyKey,
-                ReservationStatus.HELD, null, heldUntil);
+                ReservationStatus.HELD, null, heldUntil, null);
     }
 
     /** Reconstruct an existing reservation from its (locked) persistence row. */
     public static Reservation rehydrate(long reservationId, long memberId, long programId, long points,
                                         Long rewardId, String idempotencyKey, ReservationStatus status,
-                                        String externalRef, Instant heldUntil) {
+                                        String externalRef, Instant heldUntil, Instant createdAt) {
         return new Reservation(reservationId, memberId, programId, points, rewardId, idempotencyKey,
-                status, externalRef, heldUntil);
+                status, externalRef, heldUntil, createdAt);
     }
+
+    public void protectCashback() {
+        if (!isHeld()) throw new IllegalStateException("only a fresh hold can be protected");
+        status = ReservationStatus.RECONCILING;
+    }
+
+    public boolean isReconciling() { return status == ReservationStatus.RECONCILING; }
 
     /** Phase 2a — commit the hold (its {@code Redeemed} Ledger entry is written by the caller). */
     public void commit(String externalRef) {
@@ -79,5 +88,6 @@ public final class Reservation {
     public String idempotencyKey() { return idempotencyKey; }
     public ReservationStatus status() { return status; }
     public String externalRef() { return externalRef; }
+    public Instant createdAt() { return createdAt; }
     public Instant heldUntil() { return heldUntil; }
 }

@@ -1,5 +1,6 @@
 package io.github.batnam.loyalty.earning.dsl;
 
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -38,7 +39,7 @@ public record RuleDsl(
     }
 
     /** RATE: {@code points} per {@code perAmount} of the event amount. FIXED: flat {@code points}. */
-    public record Earn(EarnType type, Double perAmount, double points, Set<Balance> balances) {
+    public record Earn(EarnType type, BigDecimal perAmount, BigDecimal points, Set<Balance> balances) {
     }
 
     /** Closed set of caps. {@code perEventMax} is stateless; the per-member caps live in cap_counter. */

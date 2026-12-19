@@ -1,27 +1,21 @@
-openapi: 3.0.3
+openapi: 3.1.0
 info:
   title: loyalty-core — Internal API
   version: '0.1.0'
   x-api-tier: internal
   description: |
-    **Internal service-to-service API.** Not exposed at the AWS API Gateway edge. Reached only
-    from inside the Loyalty EKS cluster over **mTLS** between sibling services. There is no
-    end-user JWT on these calls; caller identity is the service mTLS certificate, and per-call
-    AuthZ is enforced by Kubernetes NetworkPolicy + service-account scoping (Arch §7.1).
+    Service API for membership, identity, immutable ledger postings, reservations and approvals.
+    The isolated lab uses HTTP. Partner deployments must protect these internal routes and authenticate
+    service callers. Do not publish them at the customer edge.
 
-    This spec documents the surface that `loyalty-core` exposes to its sibling services per
-    [L3 §6 of `loyalty-core`](../../c4/level-3-loyalty-core.md#6-external-edges-re-exposed-from-l2):
-    the **Ledger API** (called by `loyalty-earning` on every matching rule fire), the
-    **Reservation API** (called by `loyalty-redemption`'s Saga), and the read-side
-    **Member projection** the Eligibility Engine consults before a `reserve()`.
+    Earning resolves historical targets and submits one receipt per event and program, optionally in additive stages.
+    Zero grants and a customer with no eligible program have separate acknowledgements.
+    The legacy single-entry API cannot reconstruct a multi-rule grant. Protected cashback holds
+    stay reserved during reconciliation. A conflicting reuse of an idempotency key can return 409.
 
-    **Read-side endpoints used by BFFs** (Membership detail, Ledger pagination, balances) are
-    intentionally **out of scope here** — they are part of each BFF's aggregation surface and
-    are described in the BFF OpenAPI specs / [`api-catalogue.md`](../../supporting-artifacts/api-catalogue.md).
-
-    **Idempotency:** every write below requires an idempotency key. Replays
-    of an `EarnEvent`, a `commit()`, or a `release()` are silent no-ops returning the original
-    result. The Ledger enforces `(sourceRef, entryType)` uniqueness as a second line of defence.
+    Approval creation accepts a typed payload. Legacy adjustment callers can send its fields at
+    the top level. A different checker submits the bank proof. Read APPLYING before retrying a
+    lost activation response and investigate REVIEW before opening another request.
   contact:
     name: Loyalty Platform — 
 
@@ -34,13 +28,503 @@ security:
 
 tags:
   - name: Ledger
-    description: 'Internal-only. Append-only Point Ledger writes (Earn). Single writer: `loyalty-core`. Called by `loyalty-earning` on every matching rule fire.'
+    description: 'Internal-only. Append-only Point Ledger writes (Earn). Single writer: `loyalty-core`. Called by `loyalty-earning` once per completed earn event.'
   - name: Reservations
     description: 'Internal-only. Two-phase redemption: reserve → commit / release. Called by `loyalty-redemption`''s Saga.'
   - name: Projections
     description: 'Internal-only. Read-side member balance / tier projection for Eligibility checks before a reserve.'
 
 paths:
+  /programs/{programId}/workflows:
+    put:
+      operationId: configureRuleWorkflowCore
+      summary: Set the route for new rule activation proposals.
+      parameters:
+        - { $ref: '#/components/parameters/ProgramId' }
+        - { name: X-Service-Key, in: header, required: true, schema: { type: string } }
+        - { name: X-Actor-Id, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mode, owner, version]
+              properties:
+                mode: { type: string, enum: ['OFF', OBSERVE, COORDINATE, PAUSED] }
+                owner: { type: string, enum: [ROCHALLOR, BPM] }
+                version: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Route audited for this Program. Existing cases keep their owner.
+          content:
+            application/json:
+              schema: { type: object }
+        '403': { description: Missing grant or wrong scope. }
+        '409': { description: Conflicting revision or state. }
+  /programs/{programId}/workflows/{requestId}:
+    get:
+      operationId: inspectRuleWorkflowCore
+      summary: Inspect a scoped rule approval and its pinned workflow.
+      parameters:
+        - { $ref: '#/components/parameters/ProgramId' }
+        - { name: X-Service-Key, in: header, required: true, schema: { type: string } }
+        - { name: requestId, in: path, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        '200':
+          description: Owner, version, request, step, decision, instance, reconciliation error and overdue flag.
+          content:
+            application/json:
+              schema: { type: object }
+        '403': { description: Missing grant or wrong scope. }
+        '409': { description: Conflicting revision or state. }
+  /programs/{programId}/expiry-conversions:
+    parameters:
+      - { $ref: '#/components/parameters/ProgramId' }
+    post:
+      parameters:
+        - { name: X-Actor-Id, in: header, required: true, schema: { type: string } }
+      operationId: proposeExpiryConversion
+      summary: Calculate remaining points and earlier expiry for one cohort, then request separate EXPIRY_CHANGE approval.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cohortId, months, graceDays]
+              properties:
+                cohortId: { type: integer, format: int64 }
+                months: { type: integer, minimum: 1, maximum: 1200 }
+                graceDays: { type: integer, minimum: 1, maximum: 36500 }
+      responses:
+        '201': { description: 'requestId, cohortId, remaining, original, proposed, graceDays, approved, effectiveAt and applied.' }
+        '409': { description: Empty cohort or no earlier expiry possible. }
+  /programs/{programId}/expiry-conversions/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/ProgramId' }
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    get:
+      operationId: getExpiryConversion
+      summary: Inspect simulated impact and delivery, grace and application status by approval request id.
+      responses:
+        '200': { description: Original proposal with current status. }
+        '404': { description: Unknown request in this program. }
+  /programs/{programId}/expiry-conversions/{id}/notice:
+    parameters:
+      - { $ref: '#/components/parameters/ProgramId' }
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    post:
+      operationId: confirmExpiryNotice
+      summary: Trusted notifier acknowledges delivery after approval and starts calendar grace.
+      parameters:
+        - { name: X-Service-Key, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [receipt]
+              properties:
+                receipt: { type: string, maxLength: 128 }
+      responses:
+        '200': { description: Schedule with the original grace deadline even on retry. }
+        '403': { description: Not a configured notifier. }
+        '409': { description: Missing approval or conflicting receipt. }
+  /members/reverification:
+    post:
+      operationId: reverifyClosedCustomer
+      summary: Register fresh verification by the trusted identity service. The customer must still opt in.
+      parameters:
+        - { name: X-Service-Key, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [customerId, receipt, verifiedAt]
+              properties:
+                customerId: { type: integer, format: int64 }
+                verifiedAt: { type: string, format: date-time }
+                receipt: { type: string, maxLength: 128 }
+      responses:
+        '200': { description: Evidence recorded. A receipt dated before closure cannot reopen membership. }
+        '403': { description: Dedicated verification service credential required. }
+        '409': { description: Receipt conflict. }
+  /members:
+    get:
+      operationId: findMembers
+      summary: List memberships for a resolved customer key.
+      parameters:
+      - $ref: '#/components/parameters/CustomerKey'
+      responses:
+        '200':
+          description: List memberships for a resolved customer key.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/MemberSummary'
+    post:
+      operationId: enrolMember
+      summary: Enrol or reactivate a member with accepted terms.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OptIn'
+      responses:
+        '201':
+          description: Enrol or reactivate a member with accepted terms.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Member'
+        '409':
+          description: Incompatible customer or membership state including REVERIFICATION_REQUIRED after closure.
+  /members/programs:
+    get:
+      operationId: getCustomerPrograms
+      summary: Read the customer’s program projections.
+      parameters:
+      - $ref: '#/components/parameters/CustomerKey'
+      responses:
+        '200':
+          description: Read the customer’s program projections.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Enrolment'
+  /members/{memberId}:
+    get:
+      operationId: getMemberDetail
+      summary: Read the specified membership and its projection.
+      parameters:
+      - $ref: '#/components/parameters/MemberId'
+      responses:
+        '200':
+          description: Read the specified membership and its projection.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberDetail'
+        '404':
+          description: Unknown member.
+  /members/{memberId}/opt-out:
+    post:
+      operationId: optOutMember
+      summary: Opt a member out of the program.
+      parameters:
+      - $ref: '#/components/parameters/MemberId'
+      responses:
+        '200':
+          description: Opt a member out of the program.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Member'
+  /members/{memberId}/tcs-acceptance:
+    post:
+      operationId: acceptMemberTerms
+      summary: Record acceptance of the current terms.
+      parameters:
+      - $ref: '#/components/parameters/MemberId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TermsAcceptance'
+      responses:
+        '200':
+          description: Record acceptance of the current terms.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Member'
+  /approval-requests:
+    get:
+      operationId: findCoreApprovals
+      summary: List requests by state and optional type.
+      parameters:
+      - name: status
+        in: query
+        schema:
+          type: string
+          enum:
+          - PENDING
+          - APPLYING
+          - REVIEW
+          - APPLIED
+          - REJECTED
+          default: PENDING
+      - name: type
+        in: query
+        schema:
+          $ref: '#/components/schemas/ApprovalType'
+      responses:
+        '200':
+          description: List requests by state and optional type.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Approval'
+    post:
+      operationId: requestCoreApproval
+      summary: Record an adjustment or capture the current draft revision.
+      parameters:
+      - { name: Idempotency-Key, in: header, schema: { type: string, maxLength: 128 } }
+      - { name: X-Expected-Version, in: header, schema: { type: integer } }
+      - $ref: '#/components/parameters/Actor'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApprovalCreate'
+      responses:
+        '201':
+          description: Record an adjustment or capture the current draft revision.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Approval'
+        '400':
+          description: Missing target or adjustment details.
+        '409':
+          description: Target is no longer a draft.
+  /approval-requests/{id}:
+    get:
+      operationId: getCoreApproval
+      summary: Read the stored approval and its public reference.
+      parameters:
+      - $ref: '#/components/parameters/ApprovalId'
+      responses:
+        '200':
+          description: Read the stored approval and its public reference.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Approval'
+        '404':
+          description: Unknown request.
+  /approval-requests/{id}/confirm:
+    post:
+      operationId: confirmCoreApproval
+      summary: Record a decision or resume a previously verified activation.
+      parameters:
+      - $ref: '#/components/parameters/ApprovalId'
+      - $ref: '#/components/parameters/Actor'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApprovalDecision'
+      responses:
+        '200':
+          description: Record a decision or resume a previously verified activation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Approval'
+        '400':
+          description: Invalid decision or missing proof.
+        '403':
+          description: Proof failed verification.
+        '409':
+          description: Maker conflict, changed decision or stale target.
+        '503':
+          description: Bank verification unavailable.
+  /approval-requests/{id}/reject:
+    post:
+      operationId: rejectCoreApproval
+      summary: Reject a pending request without applying a change.
+      parameters:
+      - $ref: '#/components/parameters/ApprovalId'
+      - $ref: '#/components/parameters/Actor'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApprovalDecision'
+      responses:
+        '200':
+          description: Reject a pending request without applying a change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Approval'
+        '400':
+          description: Invalid decision or missing proof.
+        '403':
+          description: Proof failed verification.
+        '409':
+          description: Maker conflict, changed decision or stale target.
+        '503':
+          description: Bank verification unavailable.
+
+  /v2/customer-identities:
+    post:
+      operationId: registerCustomerIdentity
+      x-internal: true
+      summary: Resolve or register the exact source and external ID pair.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExternalCustomer' }
+      responses:
+        '200': { $ref: '#/components/responses/Identity' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { description: Source or customer key conflict. }
+  /v2/customer-identities/lookup:
+    post:
+      operationId: lookupCustomerIdentity
+      x-internal: true
+      summary: Resolve an existing customer without creating a mapping.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExternalCustomer' }
+      responses:
+        '200': { $ref: '#/components/responses/Identity' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { description: Unknown source and external ID pair. }
+        '409': { description: Profile source mismatch. }
+  /v2/customer-identities/{customerId}:
+    get:
+      operationId: reverseCustomerIdentity
+      x-internal: true
+      summary: Resolve the original identity for a trusted internal connector.
+      parameters:
+        - { name: customerId, in: path, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        '200': { $ref: '#/components/responses/Identity' }
+        '404': { description: Unknown internal customer key. }
+  /ledger/earn-events/no-targets:
+    post:
+      tags: [Ledger]
+      operationId: postNoEarnTargets
+      x-internal: true
+      summary: Record a confirmed empty target set and resolve waiting refunds without ledger entries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [eventId, customerId, earnSourceCode, occurredAt]
+              properties:
+                eventId: { type: string, minLength: 1 }
+                customerId: { type: integer, format: int64 }
+                earnSourceCode: { type: string }
+                amount: { type: [number, 'null'] }
+                currency: { type: [string, 'null'] }
+                occurredAt: { type: string, format: date-time }
+      responses:
+        '200': { description: Confirmed or already resolved. }
+        '400': { description: Invalid event or money. }
+        '409': { description: Conflicting evaluation. }
+
+  /ledger/earn-events:
+    post:
+      tags: [Ledger]
+      operationId: postEarnEvent
+      x-internal: true
+      summary: Post a capped receipt or finalize an earlier partial receipt.
+      description: |
+        Each new receipt retains every earlier grant unchanged. Final receipts are immutable.
+        Refunds cover posted grants immediately and apply cumulatively to later grants. Replays return the original entries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [eventId, customerId, memberId, programId, earnSourceCode, occurredAt, grants]
+              properties:
+                eventId: { type: string, minLength: 1 }
+                customerId: { type: integer, format: int64 }
+                memberId: { type: integer, format: int64 }
+                programId: { type: integer, format: int64 }
+                earnSourceCode: { type: string }
+                occurredAt: { type: string, format: date-time }
+                amount: { type: [number, 'null'], description: Original amount in v1 currency units. }
+                currency: { type: [string, 'null'] }
+                partial: { type: boolean, default: false, description: A later receipt may append grants until final. Refunds wait for finalization. }
+                targetPrograms:
+                  type: array
+                  description: Frozen list of eligible programs in ascending order. Omit for legacy singleton events.
+                  minItems: 1
+                  uniqueItems: true
+                  items: { type: integer, format: int64, minimum: 1 }
+                grants:
+                  type: array
+                  items:
+                    type: object
+                    required: [sourceRef, qualifyingDelta, redeemableDelta, proportional]
+                    properties:
+                      sourceRef: { type: string, maxLength: 320, description: 'eventId:programId.memberId.ruleId or legacy eventId:ruleId, with an optional .index for multiple benefits' }
+                      qualifyingDelta: { type: integer, format: int64, minimum: 0 }
+                      redeemableDelta: { type: integer, format: int64, minimum: 0 }
+                      proportional: { type: boolean, description: Allow proportional partial refunds for this rule. }
+                      expiryMonths: { type: integer, minimum: 1, maximum: 1200 }
+                      recovery:
+                        type: object
+                        properties:
+                          floorRedeemable: { type: boolean, default: false }
+                          floorQualifying: { type: boolean, default: false }
+                          restoreCap: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Committed entries or replay.
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/LedgerEntry' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { description: Unknown member. }
+        '409': { description: Conflicting membership or changed event. }
+
+  /reconciliation/refunds:
+    get:
+      tags: [Ledger]
+      operationId: refundCases
+      x-internal: true
+      summary: List waiting, rejected and disputed refunds, including conflicting replays.
+      parameters:
+        - { name: after, in: query, schema: { type: integer, format: int64, default: 0 } }
+      responses:
+        '200':
+          description: Up to 100 cases in ascending ID order. Use the last ID for the next page.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id: { type: integer, format: int64 }
+                    reversalId: { type: string }
+                    originalId: { type: string }
+                    customerId: { type: integer, format: int64 }
+                    amount: { type: [number, 'null'] }
+                    currency: { type: [string, 'null'] }
+                    status: { type: string, enum: [WAITING, REVIEW, REJECTED, APPLIED] }
+                    reason: { type: [string, 'null'] }
+                    createdAt: { type: string, format: date-time }
+                    conflictingReplay: { type: boolean }
+
   /ledger/earn:
     post:
       tags: [Ledger]
@@ -48,7 +532,7 @@ paths:
       x-internal: true
       summary: Append an `Earned` Ledger entry for a matched rule.
       description: |
-        Called by `loyalty-earning` once per matching rule fire (multi-rule sum — each rule writes
+        Legacy single-grant endpoint (multi-rule sum — each rule writes
         its own entry with `sourceRef = eventId + ruleId`). Single Postgres transaction: insert
         `point_ledger` + update Member balance projection + consume cohort if applicable + enqueue
         outbox row for `loyalty.ledger.PointsEarned`. Idempotent on `(sourceRef, entryType=Earned)`
@@ -78,7 +562,7 @@ paths:
       summary: Reserve points for a redemption (Phase 1).
       description: |
         Called by `loyalty-redemption`'s Saga after Eligibility passes. Inserts a `point_reservation`
-        row with `status=HELD`, decrements the redeemable balance projection by `points`, sets a
+        row with `status=HELD`, reduces the effective balance by `points`, sets a
         TTL (default per-Reward, swept by `Reservation TTL Sweeper` inside `loyalty-core`).
         Idempotent on `Idempotency-Key` — a replay returns the existing reservation.
       parameters:
@@ -101,6 +585,45 @@ paths:
           description: Insufficient balance.
           content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
+  /reservations/cashback/{orderId}:
+    get:
+      tags: [Reservations]
+      operationId: getCashbackHold
+      x-internal: true
+      summary: Look up a protected reservation by order ID without placing a new hold.
+      parameters:
+        - { name: orderId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Existing reservation.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Reservation' } } }
+        '404': { description: No reservation for this order. }
+
+  /reservations/cashback:
+    post:
+      tags: [Reservations]
+      operationId: reserveCashback
+      x-internal: true
+      summary: Reserve points until a definitive payout decision.
+      description: |
+        The customer must own the membership. Retries for the same order return the original
+        reservation. RECONCILING holds reduce available points even after expiresAt. A payout
+        may start only after Core confirms this state.
+      parameters:
+        - { in: header, name: X-Cashback-Order, required: true, schema: { type: string, maxLength: 119 } }
+        - { in: header, name: X-Customer-Id, required: true, schema: { type: integer, format: int64 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReservationRequest' }
+      responses:
+        '201':
+          description: Protected reservation or replay.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Reservation' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { description: Insufficient balance or conflicting request. }
+
   /reservations/{reservationId}/commit:
     post:
       tags: [Reservations]
@@ -111,9 +634,14 @@ paths:
         Called by the Saga after the Fulfillment Adapter returns `SUCCESS`. Single transaction:
         transition reservation to `COMMITTED`, insert immutable `Redeemed` Ledger entry, finalise
         balance projection, enqueue outbox for `loyalty.ledger.PointsRedeemed`. Idempotent on
-        `reservationId` — a second commit returns the original entry.
+        `reservationId`. A repeat returns the same ledgerEntryId. A tier boost includes a
+        qualifying-only grant in this transaction. Expired holds cannot be committed.
       parameters:
         - $ref: '#/components/parameters/ReservationId'
+        - in: header
+          name: X-Cashback-Order
+          description: Required for RECONCILING holds. Must match the original order.
+          schema: { type: string }
       requestBody:
         required: true
         content:
@@ -122,17 +650,18 @@ paths:
               type: object
               required: [externalRef]
               properties:
+                qualifyingDelta: { type: [integer, 'null'], format: int64, minimum: 1, description: 'Tier boost only.' }
                 externalRef: { type: string, description: 'Adapter outcome reference (e.g. PaymentHub disbursement ID, voucher SKU).' }
       responses:
         '200':
           description: Committed.
-          content: { application/json: { schema: { $ref: '#/components/schemas/LedgerEntry' } } }
+          content: { application/json: { schema: { $ref: '#/components/schemas/Reservation' } } }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404':
           description: Reservation not found.
           content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
         '409':
-          description: Not in HELD state (already committed / released / expired).
+          description: Released or expired reservation.
           content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
   /reservations/{reservationId}/release:
@@ -146,6 +675,10 @@ paths:
         reservation aged past its TTL. Idempotent on `reservationId`. Never writes a Ledger entry.
       parameters:
         - $ref: '#/components/parameters/ReservationId'
+        - in: header
+          name: X-Cashback-Order
+          description: Required for RECONCILING holds. Must match the original order.
+          schema: { type: string }
       requestBody:
         required: false
         content:
@@ -153,7 +686,7 @@ paths:
             schema:
               type: object
               properties:
-                reason: { type: string, nullable: true }
+                reason: { type: [string, 'null'] }
       responses:
         '200':
           description: Released.
@@ -165,6 +698,202 @@ paths:
         '409':
           description: Not in HELD state.
           content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
+
+  /members/enrollment:
+    get:
+      operationId: enrollmentWindow
+      summary: State at purchase and first later enrollment of a customer in a particular program.
+      parameters:
+        - { name: programId, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: customerId, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: occurredAt, in: query, required: true, schema: { type: string, format: date-time } }
+      responses:
+        '200':
+          description: Prior status and optional historical member. FIRST denotes no prior enrollment.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [prior]
+                properties:
+                  prior: { type: string }
+                  member: { type: [object, 'null'] }
+  /ledger/earn-events/close-enrollment:
+    post:
+      operationId: closeEnrollment
+      summary: Finish a split event after all outstanding candidates fail the enrollment window.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [eventId, excluded]
+              properties:
+                eventId: { type: string }
+                excluded: { type: array, items: { type: integer, format: int64 }, minItems: 1, uniqueItems: true }
+      responses:
+        '200': { description: Remaining targets closed and pending refunds checked. }
+        '409': { description: Supplied programs differ from outstanding targets. }
+  /reconciliation/recovery-shortfalls:
+    get:
+      operationId: listRecoveryShortfalls
+      summary: Outstanding qualifying and redeemable points by original grant.
+      parameters:
+        - { name: programId, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: after, in: query, schema: { type: integer, format: int64, default: 0 } }
+      responses:
+        '200':
+          description: Up to 100 records in increasing ID order.
+          content:
+            application/json:
+              schema: { type: array, items: { type: object, required: [id, eventId, reversalId, entryId, qualifying, redeemable] } }
+
+  /members/earn-targets:
+    get:
+      tags: [Projections]
+      operationId: activeEarnTargets
+      summary: Memberships active at the event timestamp for effective deployment programs.
+      parameters:
+        - { name: includeGaps, in: query, schema: { type: boolean, default: false }, description: Emit HISTORY_UNKNOWN for an unresolved program instead of rejecting the whole list. }
+        - { name: customerId, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: occurredAt, in: query, required: true, schema: { type: string, format: date-time } }
+      responses:
+        '200':
+          description: Ordered by program. An empty list means there are no known eligible memberships.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [programId, status]
+                  properties:
+                    memberId: { type: [integer, 'null'], format: int64 }
+                    programId: { type: integer, format: int64 }
+                    status: { type: string, enum: [ACTIVE, HISTORY_UNKNOWN] }
+                    earnMultiplier: { type: [number, 'null'] }
+                    tierCode: { type: [string, 'null'] }
+                    activeSince: { type: [string, 'null'], format: date-time }
+        '409':
+          description: Membership existed before history capture. Route to review.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
+
+  /members/lookup:
+    get:
+      tags: [Projections]
+      operationId: lookupMember
+      summary: Resolve a bank customer to a membership within the requested program.
+      parameters:
+        - { name: programId, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: customerId, in: query, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        '200':
+          description: Resolved membership.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  memberId: { type: integer, format: int64 }
+                  programId: { type: integer, format: int64 }
+                  status: { type: string }
+                  earnMultiplier: { type: number }
+                  tierCode: { type: [string, 'null'] }
+                  activeSince: { type: [string, 'null'], format: date-time }
+        '404': { description: No matching membership. }
+
+  /members/{memberId}/programs/{programId}/ledger:
+    get:
+      tags: [Projections]
+      operationId: listMemberLedger
+      summary: Newest entries first. Mobile removes operator and internal reference fields.
+      parameters:
+        - $ref: '#/components/parameters/MemberId'
+        - $ref: '#/components/parameters/ProgramId'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Ledger page.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nextCursor: { type: [string, 'null'] }
+                  items:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: '#/components/schemas/ProgramRef'
+                        - type: object
+                          properties:
+                            entryId: { type: integer, format: int64 }
+                            entryType: { type: string }
+                            qualifyingDelta: { type: integer, format: int64 }
+                            redeemableDelta: { type: integer, format: int64 }
+                            sourceRef: { type: string }
+                            reason: { type: [string, 'null'] }
+                            createdAt: { type: string, format: date-time }
+                            expiresAt: { type: [string, 'null'], format: date-time }
+                            makerUserId: { type: [string, 'null'] }
+                            checkerUserId: { type: [string, 'null'] }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /members/{memberId}/programs/{programId}/expiring-points:
+    get:
+      tags: [Projections]
+      operationId: listExpiringCohorts
+      summary: Unspent points ordered by upcoming expiry.
+      parameters:
+        - $ref: '#/components/parameters/MemberId'
+        - $ref: '#/components/parameters/ProgramId'
+      responses:
+        '200':
+          description: Upcoming expiries.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    amount: { type: integer, format: int64 }
+                    expiresAt: { type: string, format: date-time }
+
+  /fraud/alerts:
+    get:
+      tags: [Projections]
+      operationId: listFraudAlerts
+      summary: Read the Bridge velocity alerts matched to members at ingestion.
+      parameters:
+        - { name: programId, in: query, schema: { type: integer, format: int64 } }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Alert page ordered by descending alert ID.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nextCursor: { type: [string, 'null'] }
+                  items:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: '#/components/schemas/ProgramRef'
+                        - type: object
+                          properties:
+                            alertId: { type: integer, format: int64 }
+                            memberId: { type: integer, format: int64 }
+                            anomalyType: { type: string }
+                            observedRate: { type: number }
+                            threshold: { type: number }
+                            detectedAt: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/BadRequest' }
 
   /members/{memberId}/programs/{programId}/projection:
     get:
@@ -197,6 +926,38 @@ components:
         internal hops — the caller acts as itself, not on behalf of any user.
 
   parameters:
+    CustomerKey:
+      name: customerId
+      in: query
+      required: true
+      description: Resolved Core customer key, scoped to the deployment.
+      schema:
+        type: integer
+        format: int64
+    ApprovalId:
+      name: id
+      in: path
+      required: true
+      description: Core approval request identifier.
+      schema:
+        type: integer
+        format: int64
+    Actor:
+      name: X-Actor-Id
+      in: header
+      required: true
+      description: Authenticated operator supplied by the trusted caller.
+      schema:
+        type: string
+    Cursor:
+      name: cursor
+      in: query
+      description: Use nextCursor from the previous page.
+      schema: { type: string }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
     MemberId:
       name: memberId
       in: path
@@ -220,6 +981,17 @@ components:
       description: 'Stable key across replays of the same logical write. Required on every write.'
 
   responses:
+    Identity:
+      description: Stable internal customer key with the original source and string identifier.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - { $ref: '#/components/schemas/ExternalCustomer' }
+              - type: object
+                required: [customerId]
+                properties:
+                  customerId: { type: integer, format: int64 }
     BadRequest:
       description: Malformed request body.
       content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
@@ -228,6 +1000,257 @@ components:
       content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
   schemas:
+    MemberState:
+      type: string
+      enum:
+      - ACTIVE
+      - SUSPENDED_TCS
+      - OPTED_OUT
+      - CLOSED
+    TierRef:
+      type: object
+      properties:
+        tierId:
+          type: integer
+          format: int64
+        name:
+          type: string
+    MemberSummary:
+      type: object
+      properties:
+        memberId:
+          type: integer
+          format: int64
+        customerId:
+          type: integer
+          format: int64
+        createdAt:
+          type: string
+          format: date-time
+    MemberDetail:
+      allOf:
+      - $ref: '#/components/schemas/MemberSummary'
+      - type: object
+        properties:
+          programs:
+            type: array
+            items:
+              $ref: '#/components/schemas/MemberProjection'
+    Enrolment:
+      type: object
+      properties:
+        programId:
+          type: integer
+          format: int64
+        programCode:
+          type: string
+        optInStatus:
+          $ref: '#/components/schemas/MemberState'
+        tcsVersionAccepted:
+          type: integer
+        eligibilityStatus:
+          type: string
+        redeemableBalance:
+          type: integer
+          format: int64
+        qualifyingBalance:
+          type: integer
+          format: int64
+        tier:
+          $ref: '#/components/schemas/TierRef'
+    Member:
+      type: object
+      properties:
+        memberId:
+          type: integer
+          format: int64
+        customerId:
+          type: integer
+          format: int64
+        programId:
+          type: integer
+          format: int64
+        status:
+          $ref: '#/components/schemas/MemberState'
+        redeemableBalance:
+          type: integer
+          format: int64
+        qualifyingBalance:
+          type: integer
+          format: int64
+        tierCode:
+          type: string
+    OptIn:
+      type: object
+      required:
+      - programId
+      - customerId
+      - tcsVersionAccepted
+      properties:
+        programId:
+          type: integer
+          format: int64
+        customerId:
+          type: integer
+          format: int64
+        tcsVersionAccepted:
+          type: integer
+    TermsAcceptance:
+      type: object
+      required:
+      - acceptedVersion
+      properties:
+        acceptedVersion:
+          type: integer
+    ApprovalType:
+      type: string
+      enum:
+      - ADJUSTMENT
+      - RULE_ACTIVATION
+      - FACT_UPGRADE
+      - EXPIRY_CHANGE
+      - REWARD_CHANGE
+    ApprovalState:
+      type: string
+      enum:
+      - PENDING
+      - APPLYING
+      - REVIEW
+      - APPLIED
+      - REJECTED
+    Change:
+      type: object
+      properties:
+        memberId:
+          type: integer
+          format: int64
+        programId:
+          type: integer
+          format: int64
+        qualifyingDelta:
+          type: integer
+          format: int64
+        redeemableDelta:
+          type: integer
+          format: int64
+        reason:
+          type: string
+        ruleId:
+          type: integer
+          format: int64
+        upgradeId: { type: integer, format: int64 }
+        cohortId: { type: integer, format: int64 }
+        rewardId:
+          type: integer
+          format: int64
+    AdjustmentChange:
+      allOf:
+        - $ref: '#/components/schemas/Change'
+        - required: [memberId, programId]
+          anyOf:
+            - required: [qualifyingDelta]
+            - required: [redeemableDelta]
+    ApprovalCreate:
+      type: object
+      oneOf:
+        - description: Adjustment with legacy top-level fields.
+          allOf:
+            - $ref: '#/components/schemas/AdjustmentChange'
+            - not: { required: [payload] }
+              properties:
+                type: { const: ADJUSTMENT }
+        - description: Typed adjustment or draft activation.
+          required: [type, payload]
+          oneOf:
+            - properties:
+                type: { const: ADJUSTMENT }
+                payload: { $ref: '#/components/schemas/AdjustmentChange' }
+            - properties:
+                type: { const: FACT_UPGRADE }
+                payload:
+                  allOf:
+                    - $ref: '#/components/schemas/Change'
+                    - required: [upgradeId]
+            - properties:
+                type: { const: RULE_ACTIVATION }
+                payload:
+                  allOf:
+                    - $ref: '#/components/schemas/Change'
+                    - required: [ruleId]
+            - properties:
+                type: { const: REWARD_CHANGE }
+                payload:
+                  allOf:
+                    - $ref: '#/components/schemas/Change'
+                    - required: [rewardId]
+    ApprovalDecision:
+      type: object
+      required:
+      - decision
+      - bepApprovalRef
+      properties:
+        decision:
+          type: string
+          enum:
+          - APPROVED
+          - REJECTED
+        bepApprovalRef:
+          type: string
+          maxLength: 128
+          writeOnly: true
+          description: Original opaque bank proof. Preserve it for retries by the same checker.
+    Approval:
+      type: object
+      properties:
+        approvalRequestId:
+          type: integer
+          format: int64
+        requestId:
+          type: integer
+          format: int64
+        type:
+          $ref: '#/components/schemas/ApprovalType'
+        status:
+          $ref: '#/components/schemas/ApprovalState'
+        payload:
+          $ref: '#/components/schemas/Change'
+        memberId:
+          type: integer
+          format: int64
+        programId:
+          type: integer
+          format: int64
+        requestedBy:
+          type: string
+        qualifyingDelta:
+          type: integer
+          format: int64
+        redeemableDelta:
+          type: integer
+          format: int64
+        requirements: { type: [object, "null"], readOnly: true, description: Pinned rule revision and policy fingerprint with approval levels and evidence type. }
+        bepApprovalRef:
+          type: [string, 'null']
+          readOnly: true
+          description: Public approval-<id> reference after a decision. Never use it as the proof.
+        appliedRef:
+          type: integer
+          format: int64
+        ledgerEntryId:
+          type: integer
+          format: int64
+        createdAt:
+          type: string
+          format: date-time
+        appliedAt:
+          type: string
+          format: date-time
+    ExternalCustomer:
+      type: object
+      required: [source, externalId]
+      properties:
+        source: { type: string, pattern: '^[A-Z][A-Z0-9_]{0,31}$' }
+        externalId: { type: string, minLength: 1, maxLength: 128, example: '00123' }
     ProgramRef:
       type: object
       required: [programId, programCode]
@@ -245,7 +1268,7 @@ components:
         sourceRef:       { type: string, description: 'Bridge-translated `eventId + ruleId`. Uniqueness key — `(sourceRef, entryType=Earned)` is enforced at the table level.' }
         qualifyingDelta: { type: integer, format: int64, description: Points toward Tier qualification. }
         redeemableDelta: { type: integer, format: int64, description: Points spendable in redemption. }
-        currency:        { type: string, example: USD, nullable: true, description: 'Debited-perspective currency from the original event; USD or VND.' }
+        currency:        { type: [string, 'null'], example: USD, description: 'Debited-perspective currency from the original event; USD or VND.' }
         occurredAt:      { type: string, format: date-time }
 
     LedgerEntry:
@@ -268,8 +1291,8 @@ components:
         memberId:  { type: integer, format: int64 }
         programId: { type: integer, format: int64 }
         points:    { type: integer, format: int64, minimum: 1 }
-        rewardId:  { type: integer, format: int64, nullable: true, description: 'For audit + TTL lookup; not used by Ledger semantics.' }
-        ttlSeconds: { type: integer, nullable: true, description: 'Per-Reward TTL override; null = use platform default.' }
+        rewardId:  { type: [integer, 'null'], format: int64, description: 'For audit + TTL lookup; not used by Ledger semantics.' }
+        ttlSeconds: { type: [integer, 'null'], description: 'Per-Reward TTL override; null = use platform default.' }
 
     Reservation:
       type: object
@@ -278,8 +1301,10 @@ components:
         memberId:      { type: integer, format: int64 }
         programId:     { type: integer, format: int64 }
         points:        { type: integer, format: int64 }
-        status:        { type: string, enum: [HELD, COMMITTED, RELEASED, EXPIRED] }
+        status:        { type: string, enum: [HELD, RECONCILING, COMMITTED, RELEASED, EXPIRED] }
         expiresAt:     { type: string, format: date-time }
+        ledgerEntryId: { type: [integer, 'null'], format: int64 }
+        externalRef:   { type: [string, 'null'] }
 
     MemberProjection:
       allOf:
@@ -289,7 +1314,17 @@ components:
             memberId:           { type: integer, format: int64 }
             redeemableBalance:  { type: integer, format: int64 }
             qualifyingBalance:  { type: integer, format: int64 }
-            tierCode:           { type: string, nullable: true }
+            tierCode:           { type: [string, 'null'] }
+            tenureDays:         { type: integer, description: Calendar days since enrollment in the bank zone. }
+            tierOrdinal:        { type: [integer, 'null'] }
+            customerId:         { type: integer, format: int64 }
+            tier:               { $ref: '#/components/schemas/TierRef' }
+            nextTier:           { $ref: '#/components/schemas/TierRef' }
+            effectiveRedeemableBalance: { type: integer, format: int64 }
+            eligibilityStatus:  { type: string, enum: [ELIGIBLE, INELIGIBLE] }
+            tcsVersionAccepted: { type: [integer, 'null'] }
+            pointsToNextTier:   { type: [integer, 'null'], format: int64 }
+            progressPercent:    { type: number, format: float }
             status:             { type: string, enum: [ACTIVE, SUSPENDED_TCS, OPTED_OUT, CLOSED] }
             asOf:               { type: string, format: date-time }
 

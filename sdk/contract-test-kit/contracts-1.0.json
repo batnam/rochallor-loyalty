@@ -1,0 +1,293 @@
+{
+  "card_spend": {
+    "properties": {
+      "amount": {
+        "exclusiveMinimum": 0,
+        "type": "number"
+      },
+      "currency": {
+        "enum": [
+          "USD",
+          "VND"
+        ],
+        "type": "string"
+      },
+      "customerId": {
+        "maximum": 9223372036854775807,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "eventId": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "mcc": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "merchantId": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "occurredAt": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "schemaVersion": {
+        "enum": [
+          1
+        ],
+        "type": "integer"
+      }
+    },
+    "required": [
+      "amount",
+      "currency",
+      "customerId",
+      "eventId",
+      "occurredAt",
+      "schemaVersion"
+    ]
+  },
+  "customer_lifecycle": {
+    "properties": {
+      "customerId": {
+        "maximum": 9223372036854775807,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "eventId": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "lifecycleType": {
+        "enum": [
+          "CUSTOMER_CLOSED"
+        ],
+        "type": "string"
+      },
+      "occurredAt": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "reason": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "schemaVersion": {
+        "enum": [
+          1
+        ],
+        "type": "integer"
+      }
+    },
+    "required": [
+      "customerId",
+      "eventId",
+      "lifecycleType",
+      "occurredAt",
+      "schemaVersion"
+    ]
+  },
+  "payment": {
+    "properties": {
+      "amount": {
+        "exclusiveMinimum": 0,
+        "type": "number"
+      },
+      "billerCategory": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "currency": {
+        "enum": [
+          "USD",
+          "VND"
+        ],
+        "type": "string"
+      },
+      "customerId": {
+        "maximum": 9223372036854775807,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "eventId": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "merchantId": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "occurredAt": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "paymentType": {
+        "enum": [
+          "BILL_PAYMENT",
+          "FUND_TRANSFER",
+          "P2P_TRANSFER",
+          "QR_PAYMENT",
+          "TOPUP",
+          "OTHER"
+        ],
+        "type": "string"
+      },
+      "recipientRelationship": {
+        "enum": [
+          "OWN_ACCOUNT",
+          "OWN_CUSTOMER",
+          "OTHER_CUSTOMER",
+          "EXTERNAL_BANK",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "schemaVersion": {
+        "enum": [
+          1
+        ],
+        "type": "integer"
+      },
+      "topupTarget": {
+        "enum": [
+          "MOBILE_AIRTIME",
+          "E_WALLET",
+          "PREPAID_CARD",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "amount",
+      "currency",
+      "customerId",
+      "eventId",
+      "occurredAt",
+      "paymentType",
+      "schemaVersion"
+    ]
+  },
+  "reversal": {
+    "properties": {
+      "amount": {
+        "exclusiveMinimum": 0,
+        "type": [
+          "number",
+          "null"
+        ]
+      },
+      "currency": {
+        "enum": [
+          "USD",
+          "VND",
+          null
+        ],
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "customerId": {
+        "maximum": 9223372036854775807,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "eventId": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "occurredAt": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "originalEventId": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "reversalEventId": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "schemaVersion": {
+        "enum": [
+          1
+        ],
+        "type": "integer"
+      }
+    },
+    "required": [
+      "customerId",
+      "eventId",
+      "occurredAt",
+      "originalEventId",
+      "reversalEventId",
+      "schemaVersion"
+    ]
+  },
+  "term_deposit": {
+    "properties": {
+      "amount": {
+        "exclusiveMinimum": 0,
+        "type": "number"
+      },
+      "currency": {
+        "enum": [
+          "USD",
+          "VND"
+        ],
+        "type": "string"
+      },
+      "customerId": {
+        "maximum": 9223372036854775807,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "eventId": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "occurredAt": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "schemaVersion": {
+        "enum": [
+          1
+        ],
+        "type": "integer"
+      },
+      "termMonths": {
+        "exclusiveMinimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "amount",
+      "currency",
+      "customerId",
+      "eventId",
+      "occurredAt",
+      "schemaVersion",
+      "termMonths"
+    ]
+  }
+}

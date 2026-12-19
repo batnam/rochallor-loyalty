@@ -33,7 +33,7 @@ public class TierReevaluationJob {
         this.processor = processor;
     }
 
-    @Scheduled(cron = "${core.tier-reeval.cron}")
+    @Scheduled(cron = "${core.tier-reeval.cron}", zone = "${bank.zone:UTC}")
     @SchedulerLock(name = "tierReeval", lockAtMostFor = "PT30M")
     public void run() {
         Instant now = Instant.now();

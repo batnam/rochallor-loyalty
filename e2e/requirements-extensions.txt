@@ -1,0 +1,2 @@
+playwright==1.66.1
+wasmtime==51.0.0

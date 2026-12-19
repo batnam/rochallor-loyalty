@@ -19,11 +19,12 @@ public interface ReservationRepository extends JpaRepository<PointReservation, L
     @Query("select r from PointReservation r where r.reservationId = :id")
     Optional<PointReservation> findByIdForUpdate(@Param("id") Long id);
 
-    /** Sum of points currently HELD and not yet expired — the deduction in Effective Redeemable Balance. */
+    /** Ordinary unexpired holds and all unresolved payouts — the deduction in Effective Redeemable Balance. */
     @Query("""
             select coalesce(sum(r.points), 0) from PointReservation r
-            where r.memberId = :memberId and r.status = io.github.batnam.loyalty.core.reservation.ReservationStatus.HELD
-              and r.heldUntil > :now
+            where r.memberId = :memberId and (
+                r.status = io.github.batnam.loyalty.core.reservation.ReservationStatus.RECONCILING
+                or (r.status = io.github.batnam.loyalty.core.reservation.ReservationStatus.HELD and r.heldUntil > :now))
             """)
     long sumActiveHeld(@Param("memberId") Long memberId, @Param("now") Instant now);
 

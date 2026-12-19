@@ -10,14 +10,13 @@ import org.springframework.web.client.RestClient;
 import java.net.http.HttpClient;
 
 /**
- * The five outbound {@link RestClient}s the admin BFF aggregates (Anti-Corruption boundaries — the BFF
+ * The four outbound {@link RestClient}s the admin BFF aggregates (Anti-Corruption boundaries — the BFF
  * is a client of these services, never a sharer of their data stores):
  * <ul>
- *   <li>{@code coreRestClient} — loyalty-core: member admin, ledger audit, approval requests.</li>
+ *   <li>{@code coreRestClient} — loyalty-core: member admin, ledger audit, approvals and fraud alerts.</li>
  *   <li>{@code earningRestClient} — loyalty-earning: earn sources + Earning Rule authoring.</li>
  *   <li>{@code redemptionRestClient} — loyalty-redemption: Reward Type catalogue + Reward authoring.</li>
  *   <li>{@code campaignRestClient} — loyalty-campaign: campaign + drawing admin.</li>
- *   <li>{@code bridgeRestClient} — loyalty-integration-bridge: velocity-anomaly fraud alerts.</li>
  * </ul>
  * Each is pinned to HTTP/1.1 — the JDK client otherwise negotiates HTTP/2, which is flaky against the
  * WireMock stubs used in tests. mTLS is provided by cluster infra (out of scope here).
@@ -54,8 +53,4 @@ public class RestClientConfig {
         return http11(props.campaign().baseUrl(), errorHandler);
     }
 
-    @Bean
-    public RestClient bridgeRestClient(AdminBffProperties props, UpstreamErrorHandler errorHandler) {
-        return http11(props.bridge().baseUrl(), errorHandler);
-    }
 }

@@ -1,8 +1,11 @@
 package io.github.batnam.loyalty.core.job;
 
+import io.github.batnam.loyalty.core.approval.ExpiryConversions;
 import io.github.batnam.loyalty.core.cohort.CohortRepository;
 import io.github.batnam.loyalty.core.cohort.PointCohort;
 import io.github.batnam.loyalty.core.ledger.LedgerService;
+import io.github.batnam.loyalty.core.member.MemberRepository;
+import io.github.batnam.loyalty.core.reservation.ReservationRepository;
 import jakarta.persistence.EntityManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -23,11 +26,18 @@ public class ProgramExpiryProcessor {
 
     private static final Logger log = LoggerFactory.getLogger(ProgramExpiryProcessor.class);
 
+    private final ReservationRepository reservations;
+    private final ExpiryConversions conversions;
     private final CohortRepository cohorts;
     private final LedgerService ledger;
+    private final MemberRepository members;
     private final EntityManager em;
 
-    public ProgramExpiryProcessor(CohortRepository cohorts, LedgerService ledger, EntityManager em) {
+    public ProgramExpiryProcessor(CohortRepository cohorts, LedgerService ledger, EntityManager em, MemberRepository members,
+                                  ExpiryConversions conversions, ReservationRepository reservations) {
+        this.reservations = reservations;
+        this.conversions = conversions;
+        this.members = members;
         this.cohorts = cohorts;
         this.ledger = ledger;
         this.em = em;
@@ -44,15 +54,34 @@ public class ProgramExpiryProcessor {
             return 0;
         }
 
-        List<PointCohort> expiredCohorts =
-                cohorts.findByProgramIdAndExpiresAtLessThanOrderByEarnedAtAsc(programId, now);
+        conversions.applyDue(programId, now, null);
+        return expire(programId, now, cohorts.findByProgramIdAndExpiresAtLessThanOrderByEarnedAtAsc(programId, now));
+    }
+
+    @Transactional
+    public void expireOnReturn(long programId, long memberId, Instant now) {
+        conversions.applyDue(programId, now, memberId);
+        expire(programId, now, cohorts.findByMemberIdAndProgramIdAndExpiresAtLessThanEqualOrderByEarnedAtAsc(
+                memberId, programId, now));
+    }
+
+    private int expire(long programId, Instant now, List<PointCohort> expiredCohorts) {
         int expiredCount = 0;
         for (PointCohort c : expiredCohorts) {
+            // The scan may predate a concurrent redemption or refund. Re-read under its member lock.
+            if (c.remaining() <= 0) continue;
+            var member = members.findByIdForUpdate(c.getMemberId()).orElseThrow();
+            em.refresh(c);
+            long held = reservations.sumActiveHeld(c.getMemberId(), now);
             long remaining = c.remaining();
+            if (held > 0) remaining = Math.min(remaining, Math.max(0, member.getRedeemableBalance()) - held);
             if (remaining <= 0) continue;
+            long previous = c.getExpiredAmount();
+            long qualifying = Math.min(remaining, Math.max(0, cohorts.qualifyingLeft(c.getEntryId()) - previous));
             c.expire(remaining);
             cohorts.save(c);
-            ledger.appendExpired(c.getMemberId(), programId, remaining, "expiry-cohort-" + c.getCohortId());
+            String ref = "expiry-cohort-" + c.getCohortId() + (previous == 0 ? "" : "-" + previous);
+            ledger.appendExpired(c.getMemberId(), programId, qualifying, remaining, ref);
             expiredCount++;
         }
         if (expiredCount > 0) log.info("expired {} cohort(s) for programId={}", expiredCount, programId);

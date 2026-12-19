@@ -19,29 +19,28 @@ WIREMOCK_MAPPINGS = E2E_DIR / "wiremock" / "mappings"
 
 # --- host endpoints (compose published ports) --------------------------------
 HOST = os.environ.get("E2E_HOST", "localhost")
-CORE = f"http://{HOST}:8081"
-EARNING = f"http://{HOST}:8082"
-REDEMPTION = f"http://{HOST}:8083"
-CAMPAIGN = f"http://{HOST}:8084"
-BRIDGE = f"http://{HOST}:8085"
-MOBILE_BFF = f"http://{HOST}:8090"
-ADMIN_BFF = f"http://{HOST}:8091"
-WIREMOCK = f"http://{HOST}:9300"
+PORT_OFFSET = int(os.environ.get("E2E_PORT_OFFSET", 0))
+CORE = f"http://{HOST}:{8081 + PORT_OFFSET}"
+EARNING = f"http://{HOST}:{8082 + PORT_OFFSET}"
+REDEMPTION = f"http://{HOST}:{8083 + PORT_OFFSET}"
+CAMPAIGN = f"http://{HOST}:{8084 + PORT_OFFSET}"
+BRIDGE = f"http://{HOST}:{8085 + PORT_OFFSET}"
+MOBILE_BFF = f"http://{HOST}:{8090 + PORT_OFFSET}"
+ADMIN_BFF = f"http://{HOST}:{8091 + PORT_OFFSET}"
+CORE_PROXY = f"http://{HOST}:{9302 + PORT_OFFSET}"
+PAYMENT_HUB = f"http://{HOST}:{9301 + PORT_OFFSET}"
+WIREMOCK = f"http://{HOST}:{9300 + PORT_OFFSET}"
 
-# Any HTTP response from these proves the Spring context finished starting (web server
-# binds at the end of context refresh, after Flyway + Kafka listener registration).
 HEALTH_TARGETS = {
-    "loyalty-core": CORE + "/members/lookup?programId=1&customerId=999999999",
-    "loyalty-earning": EARNING + "/programs/1/earn-sources",
-    "loyalty-redemption": REDEMPTION + "/rewards/999999999",
-    "loyalty-campaign": CAMPAIGN + "/programs/1/campaigns",
-    "loyalty-integration-bridge": BRIDGE + "/webhooks/voucher",
-    "loyalty-mobile-bff": MOBILE_BFF + "/me/programs?customerId=1",
-    "loyalty-admin-bff": ADMIN_BFF + "/reward-types?userId=health&roles=loyalty-readonly",
-    "wiremock": WIREMOCK + "/__admin/mappings",
+    name: url + "/actuator/health" for name, url in {
+        "core-proxy": CORE_PROXY, "payment-hub": PAYMENT_HUB, "loyalty-core": CORE, "loyalty-earning": EARNING, "loyalty-redemption": REDEMPTION,
+        "loyalty-campaign": CAMPAIGN, "loyalty-integration-bridge": BRIDGE,
+        "loyalty-mobile-bff": MOBILE_BFF, "loyalty-admin-bff": ADMIN_BFF,
+    }.items()
 }
+HEALTH_TARGETS["wiremock"] = WIREMOCK + "/__admin/mappings"
 
-KAFKA_BOOTSTRAP = os.environ.get("E2E_KAFKA_BOOTSTRAP", f"{HOST}:29092")
+KAFKA_BOOTSTRAP = os.environ.get("E2E_KAFKA_BOOTSTRAP", f"{HOST}:{29092 + PORT_OFFSET}")
 
 # --- canonical topics --------------------------------------------------------
 TOPIC_INGRESS_CARD_SPEND = "loyalty.ingress.card_spend.v1"
@@ -49,11 +48,10 @@ TOPIC_EARN_TRANSLATED = "loyalty.earn.translated.v1"     # bridge -> earning
 TOPIC_LEDGER = "loyalty.ledger.v1"                       # core outbox
 
 # --- domain fixtures ---------------------------------------------------------
-# customerId MUST be 1 so that on a fresh DB the first opted-in member is assigned
-# member_id = 1 (IDENTITY). Earning resolves customerId->memberId via core (real id),
-# while mobile-bff->redemption forces memberId == customerId; they only agree at id 1.
+# A bank customer ID must never be used as the generated loyalty member ID.
 PROGRAM_ID = 1
-CUSTOMER_ID = 1
+HUB_PROBE_CUSTOMER = 10**15  # Reserved for the independent Payment Hub contract test.
+CUSTOMER_ID = 90001
 TCS_VERSION = 1
 CARD_SPEND_AMOUNT = 60_000          # one synthetic large spend, enough to cross SILVER
 EXPECTED_EARN_POINTS = 60_000       # RATE perAmount=1 points=1 -> floor(amount) == amount
@@ -72,14 +70,14 @@ ASSUME_RUNNING = os.environ.get("E2E_ASSUME_RUNNING") == "1"
 KEEP_STACK = os.environ.get("E2E_KEEP_STACK") == "1"
 
 
-def compose_cmd(*args: str) -> list[str]:
+def compose_cmd(*args: str, project: str | None = None) -> list[str]:
     """`docker compose` invocation for the layered stack.
 
     --project-directory is the base file's dir (src/) so the base build contexts
     (./loyalty-core, ...) resolve; absolute -f paths make it cwd-independent.
     """
     return [
-        "docker", "compose",
+        "docker", "compose", "-p", project or os.environ.get("E2E_PROJECT", "rochallor-loyalty-e2e"),
         "--project-directory", str(SRC_DIR),
         "-f", str(BASE_COMPOSE),
         "-f", str(E2E_COMPOSE),

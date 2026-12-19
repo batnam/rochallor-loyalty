@@ -15,7 +15,7 @@ import io.github.batnam.loyalty.redemption.reward.Reward;
 import io.github.batnam.loyalty.redemption.reward.RewardCatalogue;
 import io.github.batnam.loyalty.redemption.reward.RewardStatus;
 import io.github.batnam.loyalty.redemption.saga.SagaRepository;
-import io.github.batnam.loyalty.redemption.saga.SagaStatus;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -38,6 +38,7 @@ import java.util.List;
 @RestController
 public class RewardController {
 
+    private final String programCode;
     private final RewardCatalogue catalogue;
     private final EligibilityEngine eligibility;
     private final LedgerClient ledger;
@@ -45,7 +46,9 @@ public class RewardController {
     private final ObjectMapper mapper;
 
     public RewardController(RewardCatalogue catalogue, EligibilityEngine eligibility, LedgerClient ledger,
-                            SagaRepository sagas, ObjectMapper appObjectMapper) {
+                            SagaRepository sagas, ObjectMapper appObjectMapper,
+                            @Value("${redemption.default-program-code}") String programCode) {
+        this.programCode = programCode;
         this.catalogue = catalogue;
         this.eligibility = eligibility;
         this.ledger = ledger;
@@ -79,11 +82,14 @@ public class RewardController {
     @GetMapping("/programs/{programId}/rewards/eligible")
     public List<RewardResponse> listEligible(@PathVariable long programId, @RequestParam long memberId) {
         MemberProjectionResponse projection = ledger.projection(memberId, programId);
-        MemberSnapshot member = new MemberSnapshot(null, null, null, projection.redeemableBalance(), null);
+        if (!"ACTIVE".equals(projection.status()) || "INELIGIBLE".equals(projection.eligibilityStatus())) {
+            return List.of();
+        }
+        MemberSnapshot member = new MemberSnapshot(projection.tierOrdinal(), null, null, projection.availablePoints(), projection.tenureDays());
         return catalogue.listActive(programId).stream()
                 .filter(r -> eligibility.isEligible(true, catalogue.eligibilityRulesFor(r.getRewardId()),
                         member, r.getPointCost(),
-                        sagas.countByMemberIdAndRewardIdAndStatus(memberId, r.getRewardId(), SagaStatus.COMMITTED)))
+                        sagas.usedSlots(memberId, r.getRewardId())))
                 .map(this::toResponse)
                 .toList();
     }
@@ -99,12 +105,12 @@ public class RewardController {
                                        @RequestBody RewardUpdateRequest req) {
         RewardStatus status = req.status() == null ? null : parseStatus(req.status());
         Reward updated = catalogue.updateReward(actor, rewardId, status, req.pointCost(),
-                req.inventoryTotal(), req.bepApprovalRef());
+                req.inventoryTotal(), req.bepApprovalRef(), req.approvalRequestId(), req.expectedVersion());
         return toResponse(updated);
     }
 
     private RewardResponse toResponse(Reward r) {
-        return RewardResponse.from(r, catalogue.inventoryFor(r.getRewardId()).orElse(null), mapper);
+        return RewardResponse.from(r, catalogue.inventoryFor(r.getRewardId()).orElse(null), mapper, programCode);
     }
 
     private static RewardStatus parseStatus(String raw) {

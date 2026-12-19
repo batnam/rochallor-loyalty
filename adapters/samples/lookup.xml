@@ -1,0 +1,8 @@
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+  <s:Body>
+    <LookupResponse xmlns="urn:bank:customer">
+      <reference>r1</reference>
+      <externalId>C-00042</externalId>
+    </LookupResponse>
+  </s:Body>
+</s:Envelope>

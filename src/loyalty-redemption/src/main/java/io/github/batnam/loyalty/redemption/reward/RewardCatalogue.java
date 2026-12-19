@@ -10,7 +10,7 @@ import java.util.List;
 
 /**
  * Reward Catalogue (L3 §4 component 3) — Reward CRUD + the approval gate. Authoring creates a DRAFT;
- * the {@code ACTIVE} transition and any {@code pointCost} change are approval-gated (require a
+ * the {@code ACTIVE} transition and live {@code pointCost} changes are approval-gated (require a
  * {@code bepApprovalRef}, mirroring core/earning's confirm seam) while {@code ARCHIVE} and inventory
  * bumps apply directly. Every admin write is hash-chain audited. Also owns the atomic inventory
  * reserve/restore the Saga calls on the hot path.
@@ -111,19 +111,51 @@ public class RewardCatalogue {
     @Transactional
     public Reward updateReward(String actor, long rewardId, RewardStatus status, Long pointCost,
                                Long inventoryTotal, String bepApprovalRef) {
-        Reward r = get(rewardId);
+        return updateReward(actor, rewardId, status, pointCost, inventoryTotal, bepApprovalRef, null, null);
+    }
+
+    @Transactional
+    public Reward updateReward(String actor, long rewardId, RewardStatus status, Long pointCost,
+                               Long inventoryTotal, String bepApprovalRef, Long requestId, Integer version) {
+        Reward r = rewards.findByRewardId(rewardId)
+                .orElseThrow(() -> RedemptionException.notFound("REWARD_NOT_FOUND", "reward " + rewardId));
         String before = "{\"status\":\"" + r.getStatus() + "\",\"pointCost\":" + r.getPointCost() + "}";
 
-        boolean needsApproval = status == RewardStatus.ACTIVE || pointCost != null;
+        boolean pause = status == RewardStatus.DRAFT;
+        if (pause && (!r.isActive() || version == null || version != r.getRewardRevision()
+                || requestId != null || inventoryTotal != null || pointCost != null && pointCost <= 0))
+            throw RedemptionException.conflict("STALE_VERSION", "pause requires the current active reward revision");
+        if (status == RewardStatus.ACTIVE && !r.isActive() && r.getRewardRevision() > 1 && requestId == null)
+            throw RedemptionException.conflict("MISSING_APPROVAL", "revised draft requires a new approval request");
+        boolean needsApproval = status == RewardStatus.ACTIVE || pointCost != null && !pause;
         if (needsApproval && (bepApprovalRef == null || bepApprovalRef.isBlank())) {
             throw RedemptionException.conflict("MISSING_APPROVAL",
                     "ACTIVE transition or pointCost change requires a bepApprovalRef (approval reference)");
         }
 
-        if (pointCost != null) {
+        if (requestId != null) {
+            if (version == null || status != RewardStatus.ACTIVE || pointCost != null || inventoryTotal != null) {
+                throw RedemptionException.conflict("STALE_VERSION", "reward version or change differs");
+            }
+            var approved = r.approvedRevision(requestId);
+            if (version.equals(approved)) return r;
+            if (approved != null || r.getRewardRevision() != version) {
+                throw RedemptionException.conflict("STALE_VERSION", "reward version or change differs");
+            }
+            if (r.isActive()) {
+                throw RedemptionException.conflict("OTHER_ACTIVATION", "reward already activated");
+            }
+            r.recordActivation(requestId);
+        }
+        if (pause) {
+            r.pauseForRevision(pointCost);
+        } else if (pointCost != null) {
             r.changePointCost(pointCost);
         }
         if (status == RewardStatus.ACTIVE) {
+            if (r.getStatus() == RewardStatus.ARCHIVED) {
+                throw RedemptionException.conflict("ILLEGAL_TRANSITION", "cannot activate an archived reward");
+            }
             r.activate();
         } else if (status == RewardStatus.ARCHIVED) {
             r.archive();

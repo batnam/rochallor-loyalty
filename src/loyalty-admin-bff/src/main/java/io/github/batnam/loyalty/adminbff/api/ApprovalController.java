@@ -34,27 +34,38 @@ public class ApprovalController {
 
     @PostMapping("/approval-requests")
     public ResponseEntity<ApprovalRequest> create(EmployeeIdentity caller,
+                                                  @org.springframework.web.bind.annotation.RequestAttribute(
+                                                          value = "allowedPrograms", required = false) java.util.Set<Long> scope,
                                                   @RequestBody ApprovalCreateRequest req) {
-        caller.requireAnyRole(Roles.CS_MAKER, Roles.CAMPAIGN_MANAGER);
+        if ("FACT_UPGRADE".equals(req.type())) return ResponseEntity.status(403).build();
+        if (scope != null && (!"ADJUSTMENT".equals(req.type()) || !(req.payload() instanceof java.util.Map<?, ?> payload)
+                || !(payload.get("programId") instanceof Number n) || !scope.contains(n.longValue()))) {
+            return ResponseEntity.status(403).build();
+        }
+        if (req.type() == null || req.type().isBlank()) {
+            return ResponseEntity.badRequest().build();
+        }
+        caller.requireAnyRole("ADJUSTMENT".equals(req.type()) ? Roles.CS_MAKER : Roles.CAMPAIGN_MANAGER);
         return ResponseEntity.status(HttpStatus.CREATED).body(approvals.create(caller.userId(), req));
     }
 
     @GetMapping("/approval-requests")
     public List<ApprovalRequest> list(EmployeeIdentity caller,
+                                      @org.springframework.web.bind.annotation.RequestAttribute(
+                                              value = "allowedPrograms", required = false) java.util.Set<Long> scope,
                                       @RequestParam(required = false, defaultValue = "PENDING") String status,
                                       @RequestParam(required = false) String type) {
         caller.requireAnyRole(Roles.CS_MAKER, Roles.CS_CHECKER, Roles.CAMPAIGN_MANAGER, Roles.READONLY);
-        return approvals.list(status, type);
+        return approvals.list(status, type).stream().filter(item -> scope == null
+                || item.payload() instanceof java.util.Map<?, ?> payload
+                && payload.get("programId") instanceof Number n && scope.contains(n.longValue())).toList();
     }
 
-    /**
-     * Applied/rejected on BEP's decision. The hardened confirm seam is authenticated by mTLS service
-     * identity + a verifiable BEP approval assertion (Arch §7.1); it is not gated by an employee role
-     * here — the {@code bepApprovalRef} in the body is the system-of-record for who approved.
-     */
+    /** BEP verifies its approval assertion upstream. Only the checker role may forward a decision. */
     @PostMapping("/approval-requests/{requestId}/confirm")
     public ApprovalRequest confirm(EmployeeIdentity caller, @PathVariable long requestId,
                                    @RequestBody ApprovalConfirmRequest req) {
-        return approvals.confirm(requestId, req);
+        caller.requireAnyRole(Roles.CS_CHECKER);
+        return approvals.confirm(caller.userId(), requestId, req);
     }
 }

@@ -8,6 +8,7 @@ import io.github.batnam.loyalty.earning.dsl.MemberContext;
 import io.github.batnam.loyalty.earning.error.EarningException;
 import io.github.batnam.loyalty.earning.rule.DryRunTarget;
 import io.github.batnam.loyalty.earning.rule.Rules;
+import io.github.batnam.loyalty.earning.policy.PolicyPreview;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -23,30 +24,42 @@ import java.util.Map;
  * what the live engine would do on the next fire.
  */
 @Service
-@Transactional(readOnly = true)
+// Granted modules take a shared lock so a concurrent revocation cannot race a replay.
+@Transactional
 public class DryRunService {
 
     private static final int SAMPLE_LIMIT = 10;
 
     private final Rules rules;
+    private final PolicyPreview preview;
+    private final boolean scoped;
     private final EarnEventLogRepository replayStore;
     private final DslInterpreter interpreter;
     private final ObjectMapper mapper;
 
-    public DryRunService(Rules rules, EarnEventLogRepository replayStore,
-                         DslInterpreter interpreter, ObjectMapper mapper) {
+    public DryRunService(PolicyPreview preview, Rules rules, EarnEventLogRepository replayStore,
+                         DslInterpreter interpreter, ObjectMapper mapper,
+                         @org.springframework.beans.factory.annotation.Value("${earning.event-time-targets:false}") boolean scoped) {
+        this.preview = preview;
+        this.scoped = scoped;
         this.rules = rules;
         this.replayStore = replayStore;
         this.interpreter = interpreter;
         this.mapper = mapper;
     }
 
-    public DryRunReport dryRun(long ruleId, Instant from, Instant to) {
+    public DryRunReport dryRun(long programId, long ruleId, Instant from, Instant to) {
         DryRunTarget target = rules.findForDryRun(ruleId)
                 .orElseThrow(() -> EarningException.notFound("RULE_NOT_FOUND", "rule " + ruleId + " not found"));
 
-        List<EarnEventLog> events = replayStore.findBySourceAndOccurredAtBetweenOrderByOccurredAtAsc(
-                target.earnSourceCode(), from, to);
+        if (target.policy() != null) {
+            var report = preview.history(programId, target.policy(), from, to);
+            return new DryRunReport(report.matched(), report.evaluated(), report.totalQualifying(),
+                    report.totalRedeemable(), report.examples());
+        }
+        List<EarnEventLog> events = scoped
+                ? replayStore.programEvents(programId, target.earnSourceCode(), from, to)
+                : replayStore.findBySourceAndOccurredAtBetweenOrderByOccurredAtAsc(target.earnSourceCode(), from, to);
 
         int matched = 0;
         long totalQ = 0;

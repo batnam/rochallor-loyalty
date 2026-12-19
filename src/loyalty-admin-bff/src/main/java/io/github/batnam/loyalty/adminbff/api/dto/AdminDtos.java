@@ -1,5 +1,7 @@
 package io.github.batnam.loyalty.adminbff.api.dto;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
+
 import java.time.Instant;
 import java.util.List;
 
@@ -51,7 +53,7 @@ public final class AdminDtos {
 
     public record ApprovalRequest(Long requestId, String type, Object payload, String status,
                                   String requestedBy, String bepApprovalRef, Long appliedRef,
-                                  Instant createdAt, Instant appliedAt) {
+                                  Instant createdAt, Instant appliedAt, Object requirements) {
     }
 
     // --- earning rules -------------------------------------------------------
@@ -70,7 +72,7 @@ public final class AdminDtos {
     public record DryRunResult(Integer matchedEvents, Long totalQualifying, Long totalRedeemable) {
     }
 
-    public record RuleStatusRequest(String status) {
+    public record RuleStatusRequest(String status, Integer expectedVersion) {
     }
 
     public record EarningRule(Long programId, String programCode, Long ruleId, Long earnSourceId,
@@ -88,7 +90,7 @@ public final class AdminDtos {
                                       Object fulfillmentParams, Object eligibility, Long inventoryTotal) {
     }
 
-    public record RewardStatusRequest(String status) {
+    public record RewardStatusRequest(String status, Long pointCost, Integer expectedVersion) {
     }
 
     public record AdminReward(Long programId, String programCode, Long rewardId, String rewardTypeCode,
@@ -111,11 +113,11 @@ public final class AdminDtos {
 
     public record DrawingCreateRequest(Instant scheduledAt, String selectionStrategy, Object prize,
                                        Instant entryWindowStart, Instant entryWindowEnd,
-                                       Boolean allowMultipleEntries) {
+                                       Boolean allowMultipleEntries, Integer entryBudget, Integer entriesPerMember, Integer winnersCount) {
     }
 
-    public record Drawing(Long drawingId, Long campaignId, Instant scheduledAt, String selectionStrategy,
-                          String status) {
+    public record Drawing(Long drawingId, Long campaignId, @JsonAlias("drawAt") Instant scheduledAt, String selectionStrategy,
+                          String status, Integer entryBudget, Integer entriesPerMember, Integer winnersCount) {
     }
 
     public record WinnerRecord(Long winnerId, Long drawingId, Long memberId, String seedHex,

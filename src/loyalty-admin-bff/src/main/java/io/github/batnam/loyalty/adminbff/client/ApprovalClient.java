@@ -10,14 +10,7 @@ import org.springframework.web.client.RestClient;
 
 import java.util.List;
 
-/**
- * Anti-Corruption boundary to loyalty-core's approval-request store. Loyalty does <strong>not</strong>
- * implement maker-checker — the bank's BEP Approval Workflow owns routing, Job Roles, 4-eyes, and caps.
- * loyalty-core persists the proposed change as {@code PENDING} and, on {@code confirm/APPROVED}, applies
- * it atomically (writing the {@code Adjusted} ledger entry itself, or invoking the owning service's
- * hardened {@code confirm} seam with the {@code bepApprovalRef}). The admin BFF is a thin forwarder so it
- * stays aggregation-only.
- */
+/** Forwards operator identity and BEP decisions to the approval store in Core. */
 @Component
 public class ApprovalClient {
 
@@ -28,10 +21,14 @@ public class ApprovalClient {
     }
 
     public ApprovalRequest create(String actor, ApprovalCreateRequest req) {
-        return core.post()
-                .uri("/approval-requests")
-                .header("X-Actor", actor)
-                .body(req)
+        return create(actor, req, null, null);
+    }
+
+    public ApprovalRequest create(String actor, ApprovalCreateRequest req, String key, Integer version) {
+        var call = core.post().uri("/approval-requests").header("X-Actor-Id", actor);
+        if (key != null) call.header("Idempotency-Key", key);
+        if (version != null) call.header("X-Expected-Version", version.toString());
+        return call.body(req)
                 .retrieve()
                 .body(ApprovalRequest.class);
     }
@@ -52,9 +49,10 @@ public class ApprovalClient {
                 .body(new ParameterizedTypeReference<>() {});
     }
 
-    public ApprovalRequest confirm(long requestId, ApprovalConfirmRequest req) {
+    public ApprovalRequest confirm(String actor, long requestId, ApprovalConfirmRequest req) {
         return core.post()
                 .uri("/approval-requests/{requestId}/confirm", requestId)
+                .header("X-Actor-Id", actor)
                 .body(req)
                 .retrieve()
                 .body(ApprovalRequest.class);

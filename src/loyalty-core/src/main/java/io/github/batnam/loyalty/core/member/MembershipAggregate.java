@@ -3,6 +3,7 @@ package io.github.batnam.loyalty.core.member;
 import io.github.batnam.loyalty.core.config.CoreProperties;
 import io.github.batnam.loyalty.core.error.CoreException;
 import io.github.batnam.loyalty.core.event.MemberEvent;
+import io.github.batnam.loyalty.core.job.ProgramExpiryProcessor;
 import io.github.batnam.loyalty.core.outbox.OutboxRelay;
 import io.github.batnam.loyalty.core.program.Program;
 import io.github.batnam.loyalty.core.program.ProgramRepository;
@@ -24,12 +25,22 @@ public class MembershipAggregate {
     private static final Logger log = LoggerFactory.getLogger(MembershipAggregate.class);
 
     private final MemberRepository members;
+    private final CustomerIdentities identities;
     private final ProgramRepository programs;
     private final OutboxRelay outbox;
     private final String memberTopic;
+    private final io.github.batnam.loyalty.core.program.TierAuthority tiers;
+    private final String verificationKey;
+    private final ProgramExpiryProcessor expiry;
 
     public MembershipAggregate(MemberRepository members, ProgramRepository programs,
-                               OutboxRelay outbox, CoreProperties props) {
+                               OutboxRelay outbox, CoreProperties props, CustomerIdentities identities,
+                               io.github.batnam.loyalty.core.program.TierAuthority tiers, ProgramExpiryProcessor expiry,
+                               @org.springframework.beans.factory.annotation.Value("${bank.identity.reverification-key:}") String key) {
+        this.expiry = expiry;
+        this.tiers = tiers;
+        this.verificationKey = key;
+        this.identities = identities;
         this.members = members;
         this.programs = programs;
         this.outbox = outbox;
@@ -39,15 +50,19 @@ public class MembershipAggregate {
     /** Opt a Customer into a Program (enroll new, or reactivate an opted-out/closed Member). */
     @Transactional
     public Member optIn(long programId, long customerId, Integer tcsVersionAccepted) {
-        Member member = members.findByProgramIdAndCustomerId(programId, customerId).orElse(null);
+        identities.lockForEnrollment(customerId);
+        identities.requireVerified(customerId);
+        Member member = members.findForEnrollment(programId, customerId).orElse(null);
         if (member == null) {
             Member created = members.save(Member.enroll(programId, customerId, tcsVersionAccepted));
             publish("MemberOptedIn", created, "opt-in");
             return created;
         }
         if (member.getStatus() != MemberStatus.ACTIVE) {
+            expiry.expireOnReturn(programId, member.getMemberId(), Instant.now());
             member.setStatus(MemberStatus.ACTIVE);
             member.setTcsVersionAccepted(tcsVersionAccepted);
+            tiers.recompute(member, Instant.now());
             members.save(member);
             publish("MemberReactivated", member, "reactivated");
         }
@@ -55,8 +70,17 @@ public class MembershipAggregate {
     }
 
     @Transactional
+    public void reverify(long customer, String key, String receipt, Instant verifiedAt) {
+        if (verificationKey.isBlank() || !verificationKey.equals(key))
+            throw new CoreException(org.springframework.http.HttpStatus.FORBIDDEN,"VERIFIER_REQUIRED","trusted verifier required");
+        identities.recordVerification(customer, receipt, verifiedAt);
+    }
+
+    @Transactional
     public Member optOut(long memberId) {
         Member member = require(memberId);
+        if (member.getStatus() == MemberStatus.CLOSED)
+            throw CoreException.conflict("REVERIFICATION_REQUIRED","account closed");
         member.setStatus(MemberStatus.OPTED_OUT);
         members.save(member);
         publish("MemberOptedOut", member, "opt-out");
@@ -66,10 +90,16 @@ public class MembershipAggregate {
     /** Close every Member a Customer holds (CUSTOMER_CLOSED lifecycle from the bridge). Idempotent. */
     @Transactional
     public void closeForCustomer(long customerId, String reason) {
+        closeForCustomer(customerId, reason, null);
+    }
+
+    @Transactional
+    public void closeForCustomer(long customerId, String reason, java.time.Instant occurredAt) {
         for (Member member : members.findByCustomerId(customerId)) {
             if (member.getStatus() == MemberStatus.CLOSED) continue;
             member.setStatus(MemberStatus.CLOSED);
             members.save(member);
+            if (occurredAt != null) members.recordClosure(member.getMemberId(), occurredAt);
             publish("MemberClosed", member, reason);
             log.debug("closed memberId={} customerId={} reason={}", member.getMemberId(), customerId, reason);
         }

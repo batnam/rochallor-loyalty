@@ -5,7 +5,7 @@ import io.github.batnam.loyalty.redemption.fulfil.FulfillmentAdapter;
 import io.github.batnam.loyalty.redemption.fulfil.PartnerOutcome;
 import io.github.batnam.loyalty.redemption.fulfil.RewardType;
 import io.github.batnam.loyalty.redemption.fulfil.SagaContext;
-import io.github.batnam.loyalty.redemption.fulfil.client.VoucherPartnerClient;
+import io.github.batnam.loyalty.redemption.fulfil.VoucherProvider;
 import org.springframework.stereotype.Component;
 
 import java.util.Optional;
@@ -19,9 +19,9 @@ import java.util.Optional;
 @Component
 public class ThirdPartyVoucherAdapter implements FulfillmentAdapter {
 
-    private final VoucherPartnerClient partner;
+    private final VoucherProvider partner;
 
-    public ThirdPartyVoucherAdapter(VoucherPartnerClient partner) {
+    public ThirdPartyVoucherAdapter(VoucherProvider partner) {
         this.partner = partner;
     }
 
@@ -33,11 +33,13 @@ public class ThirdPartyVoucherAdapter implements FulfillmentAdapter {
     @Override
     public FulfilmentResult fulfil(SagaContext ctx) {
         String sku = ctx.param("sku") == null ? "UNKNOWN-SKU" : ctx.param("sku").toString();
+        String requestRef = "saga-" + ctx.sagaId();
         try {
-            String ref = partner.provision(sku, "saga-" + ctx.sagaId());
+            String ref = partner.provision(sku, requestRef);
             return FulfilmentResult.pending(ref);   // park; the webhook resumes the Saga later
-        } catch (RuntimeException e) {
-            return FulfilmentResult.failure("voucher partner submit failed: " + e.getMessage());
+        } catch (org.springframework.web.client.RestClientException | IllegalStateException unavailable) {
+            // The partner may already have issued the voucher. Only reconcile by the saved client reference.
+            return FulfilmentResult.pending(requestRef);
         }
     }
 

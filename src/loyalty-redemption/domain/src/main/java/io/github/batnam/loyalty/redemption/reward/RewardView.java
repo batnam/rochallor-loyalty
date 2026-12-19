@@ -12,6 +12,7 @@ public record RewardView(
         String rewardTypeCode,
         long pointCost,
         String fulfillmentParams,
+        int revision,
         boolean active
 ) {
 }

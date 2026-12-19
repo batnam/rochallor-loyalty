@@ -4,15 +4,19 @@
 |---|---|
 | Version | 0.1 — Initial Draft |
 | Status | DRAFT |
-| Last updated | 2026-05-26 |
+| Last updated | 2026-12-19 |
 | Author | Nam Vu |
-| Companion doc | [`docs/Digital-Loyalty-Arch.md`](../enterprise-architect.md) §11.3 |
+| Companion doc | [`docs/enterprise-architect.md`](../enterprise-architect.md) §11.3 |
 | Preceding view | [`level-2-containers.md`](level-2-containers.md) |
-| Glossary | [`CONTEXT.md`](../../CONTEXT.md) |
+| Glossary | [`CONTEXT.md`](../domain-context.md) |
 
 ---
 
 ## 1. Purpose & Scope
+
+> **[Policy controls](../dsl/business-policies.md).** A partial receipt can gain grants while a refund is pending. Core applies previous refunds to those grants immediately. Only the ledger service can change balances.
+
+> **Implemented lab behavior.** Core owns program terms, calendars, tiers, identity mapping and membership intervals. Each customer has a separate member per program. Bank profiles resolve active memberships at transaction time. A no-target receipt prevents late enrollment from turning a retry into an award. Each eligible program has a separate earn receipt, including for zero points. Refunds can wait for the original receipt and preserve the original program allocation. See the [deployment profiles](../deployments/README.md) and [API catalogue](../supporting-artifacts/api-catalogue.md).
 
 This document is the **C4 Level 3 — Component** view for the `loyalty-core` service. Its single job is to answer:
 
@@ -62,7 +66,7 @@ It zooms inside the single `loyalty-core` rectangle drawn at [L2 §3.1](level-2-
 - A solid arrow `A → B` means *A calls B in-process* (Spring bean call) or *A writes B* (component → table).
 - A dashed arrow `A ⇢ B` means *A publishes to B via the Outbox Relay* (asynchronous, eventually-consistent).
 - Components inside the dashed `loyalty-core` boundary share a **single JVM, single connection pool, and single transactional context**. Cross-component calls do not cross a network — they are method calls.
-- Every Ledger write happens **inside the same DB transaction** as the projection update it implies (single-writer invariant, [§7.4 of Arch doc](../enterprise-architect.md#74-fraud--audit)).
+- Every Ledger write happens **inside the same DB transaction** as the projection update it implies (single-writer invariant, [§7.4 of Arch doc](../enterprise-architect.md#74-fraud-audit)).
 
 ---
 
@@ -397,9 +401,9 @@ The 13 components inside `loyalty-core`. Each is a Spring Boot `@Component` / `@
 **Notes on the inventory:**
 
 - The **8→7 collapse** shows here as the dotted line between **Membership Aggregate** (Membership context) and **Ledger Service / Balance Projection / Reservation Manager** (Ledger context) — they are *different* contexts but share a JVM and a DB transaction, which is the entire point of co-deploying them. Tier Projection is the bridge bean: it reads Ledger sums and writes Membership columns.
-- There is deliberately **no** `Tier Service` — Tier is a *projection*, not an aggregate. It has no independent state machine; it is recomputed any time Qualifying Balance moves. (Glossary entry "Tier" in [`CONTEXT.md`](../../CONTEXT.md).)
+- There is deliberately **no** `Tier Service` — Tier is a *projection*, not an aggregate. It has no independent state machine; it is recomputed any time Qualifying Balance moves. (Glossary entry "Tier" in [`CONTEXT.md`](../domain-context.md).)
 - **Why an Outbox Relay and not direct MSK publish?** The transactional-outbox pattern is the cheapest way to give "ledger insert and event publish must succeed together" without a distributed transaction across Postgres and Kafka. It's the operational complement to the single-writer invariant.
-- **The Approval Request Store lives here, not in `loyalty-admin-bff`** — the BFF is the UX seam; the request lifecycle (`PENDING → APPLIED | REJECTED`) is a Ledger concern because the only legal outcome of a confirmed request is an `Adjusted` Ledger entry, linked back via `point_ledger.approval_request_id`. The **4-eyes itself is delegated to BEP's Approval Workflow** — Loyalty stores only `bep_approval_ref` and hardens the confirm seam.
+- **Approval requests live in Core.** A checker must differ from the maker. When IAM is enabled Core verifies the decision against bank evidence. Adjustments and the linked ledger entry commit locally. Activation crosses a service boundary and may need recovery.
 
 ---
 
@@ -409,11 +413,11 @@ These are the tables `loyalty-core` exclusively owns. No other service has direc
 
 | Table | Purpose | Notes |
 |---|---|---|
-| **`member`** | Master Member record per `(programId, customerId)`. Carries `redeemable_balance`, `qualifying_balance`, `current_tier`, lifecycle status. | PII-free (CustomerId only, per [`CONTEXT.md`](../../CONTEXT.md) "PII Boundary"). Single-writer columns split between Membership Aggregate (lifecycle), Balance Projection (balances), Tier Projection (tier). |
+| **`member`** | Master Member record per `(programId, customerId)`. Carries `redeemable_balance`, `qualifying_balance`, `current_tier`, lifecycle status. | PII-free (CustomerId only, per [`CONTEXT.md`](../domain-context.md) "PII Boundary"). Single-writer columns split between Membership Aggregate (lifecycle), Balance Projection (balances), Tier Projection (tier). |
 | **`point_ledger`** | Append-only immutable record of every Point movement. | **Source of truth**. `(sourceRef, entryType)` is unique. No UPDATE or DELETE ever. |
-| **`point_reservation`** | Transient `HELD` / `COMMITTED` / `RELEASED` rows for the two-phase redemption flow. | Separate from Ledger (not append-only). `held_until` drives the TTL Sweeper. |
+| **`point_reservation`** | Ordinary `HELD` and protected `RECONCILING` holds, then `COMMITTED` or `RELEASED`. | Expiry sweeps only ordinary holds. Uncertain bank transfers require an explicit settlement decision. |
 | **`point_cohort`** | Per-`Earned`-entry consumption tracker for FIFO expiry. | Rebuildable projection. Loss does not destroy the Ledger. |
-| **`approval_request`** | Generic approval-request rows for adjustments and config activation. | `status PENDING\|APPLIED\|REJECTED`; stores `bep_approval_ref` (the BEP Approval Workflow decision) — **no** maker/checker identity columns. The applied `point_ledger` entry links back via `approval_request_id`. 4-eyes delegated to BEP. |
+| **`approval_request`** | Maker, checker, target, decision evidence and lifecycle. | `PENDING`, `APPLYING`, `APPLIED`, `REJECTED` or `REVIEW`. Public references use `approval-<id>`. The raw bank proof is never a response field. |
 | **`core_audit_log`** | Per-service audit trail for every BEP-originated write. | `{actor_keycloak_id, action, entity_type, entity_id, before_json, after_json, occurred_at, prev_hash, row_hash}`. ≥ 7-year retention. **Tamper-evident**: hash-chained + DB-immutable in Postgres, nightly-sealed to S3 Object Lock WORM (`loyalty-audit-archive-*`). |
 | **`outbox`** | Transactional-outbox staging for `loyalty.member.*` and `loyalty.ledger.*` events. | Inserted in the same txn as the business write; drained by Outbox Relay; rows TTL-purged after `SENT + 7d`. |
 | **`shedlock`** | ShedLock distributed-lock table: one row per `@Scheduled` method name with `lock_until`, `locked_at`, `locked_by` columns. | Owned by the ShedLock library; not domain data. Required because `loyalty-core` runs multi-Pod and must serialise scheduled-job execution. |
@@ -441,12 +445,12 @@ These are the edges `loyalty-core` exposes at the L2 boundary. They are reproduc
 The reasons `loyalty-core` exists as one deployable and not several:
 
 - **Same-transaction guarantee for Membership + Ledger.** Tier evaluation, balance projection updates, and Ledger inserts must commit-or-roll-back together. Splitting them into separate services would force a 2PC or a saga over what is conceptually one decision.
-- **Single-writer-per-table** — Principle P5 ([Arch §3](../enterprise-architect.md#3-architectural-principles)). The Component Inventory table's "Writes" column is the enforcement contract.
+- **Single-writer-per-table** — Principle P5 ([Arch §3](../enterprise-architect.md#2-architectural-principles)). The Component Inventory table's "Writes" column is the enforcement contract.
 - **Append-only Ledger.** The Ledger Service is the **only** component that may `INSERT` into `point_ledger`, and that component never `UPDATE`s or `DELETE`s rows. Corrections are new compensating entries.
 - **Idempotency on every Ledger write** — `(sourceRef, entryType)` uniqueness. Replays of an `EarnEvent`, a `commit()`, or an `Expired` cohort are silent no-ops.
 - **Two-phase redemption with separate Reservation table.** Reservation state changes are mutable; Ledger state is not. Mixing them would break the immutability invariant.
 - **FIFO consumption from earn date.** Cohort Projection enforces FIFO and is the only legal way to mark Earned points as consumed.
-- **Approval-gated adjustments, 4-eyes delegated to BEP.** The Approval Request Store holds the request lifecycle; only a `confirm` carrying a valid `bep_approval_ref` may produce an `Adjusted` Ledger entry. The 4-eyes control runs in BEP's Approval Workflow, not in Loyalty — the trust boundary is the confirm seam (DD-9).
+- **Approval recovery.** Confirm with the original checker and proof after a lost response. Core checks the owning service’s activation receipt and expected revision before another attempt. A conflicting outcome goes to review.
 - **Transactional outbox for outbound events** — keeps "ledger insert" and "event publish" in the same Postgres transaction without a distributed transaction across Postgres and Kafka.
 
 Next L3 view: [`level-3-loyalty-earning.md`](level-3-loyalty-earning.md) — Rule Engine, DSL Interpreter, Cap Counter, Earn Source Registry.

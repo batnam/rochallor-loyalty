@@ -1,7 +1,10 @@
 # Rochallor Loyalty Platform — Sample Earning-Rule DSL Library
 
-> **Artifact §11.4** of [`enterprise-architect.md`](../enterprise-architect.md#114-supporting-artifacts-to-build).
-> Canonical examples of the constrained Earning-Rule DSL, one per Earn Source, with documented behaviour. The DSL grammar is formalised as a JSON Schema at [`docs/dsl/schema/earning-rule.schema.json`](../dsl/schema/earning-rule.schema.json); the example rules live in [`docs/dsl/examples/`](dsl/examples/) and each stores into one `earning_rule.dsl_json` row ([loyalty-earning DDL](data-catalogue.md#102-loyalty-earning)).
+These examples configure **DSL v1**. See [Policy Studio and DSL v2](../dsl/business-policies.md) for typed formulas, versioned facts and grouped benefits. Identity checks, membership history, approvals and payment recovery remain service responsibilities.
+
+
+> **Artifact §10.4** of [`enterprise-architect.md`](../enterprise-architect.md#104-supporting-artifacts-to-build).
+> Canonical examples of the constrained Earning-Rule DSL, one per Earn Source, with documented behaviour. The DSL grammar is formalised as a JSON Schema at [`docs/dsl/schema/earning-rule.schema.json`](../dsl/schema/earning-rule.schema.json); the example rules live in [`docs/dsl/examples/`](https://github.com/batnam/rochallor-loyalty/tree/main/docs/dsl/examples) and each stores into one `earning_rule.dsl_json` row ([loyalty-earning DDL](data-catalogue.md#102-loyalty-earning)).
 
 > **Note — this artifact also *defines* the DSL.** The DSL philosophy is fixed (constrained, non-Turing-complete, decision-table-first authoring); this artifact fixes the grammar. The canonical shape here is the **decision-table** form: one rule = an ordered list of `when → earn` rows + a hit policy + caps. This decision-table grammar is **the v1 canonical form**; the JSON Schema is the normative contract and this prose is illustrative.
 
@@ -51,24 +54,24 @@ Optional `balances` (default `["qualifying","redeemable"]`) selects which balanc
 - **`COLLECT`** — every matching row contributes; the per-row points are summed. Use for stacking bonuses.
 
 ### 1.4 `caps`
-Closed set. `perEventMax` is stateless; the per-member caps accumulate in `cap_counter (programId, ruleId, memberId, window_key)`. These are **per-rule** caps; the Program-level **Source-Aggregate cap** (per Earn Source, across *all* that source's rules) and the Program per-member daily ceiling are a **separate enforcement layer outside the DSL** ([§7.4](../enterprise-architect.md#74-fraud--audit)).
+Omit unused limits. Earning applies `perEventMax` per balance and stores daily, monthly and lifetime limits in `cap_counter`. An aggregate source cap can also apply across rules for one member and program.
 
 | Cap | Window |
 |---|---|
 | `perEventMax` | a single event |
 | `perMemberPerDay` | calendar day — **per-rule** (≠ the Program Source-Aggregate cap; see above) |
 | `perMemberPerMonth` | calendar month |
-| `perMemberPerRule` | lifetime per member (`1` = one-time award; `null` = unlimited) |
+| `perMemberPerRule` | Lifetime **points** per member. Use 1000 for a fixed 1000-point award. Omit or use `null` for unlimited. |
 
 ### 1.5 Evaluation order (Rule Engine)
-1. **Dedup** the inbound event by `eventId` (`idempotency_key` table) — already-seen ⇒ drop.
-2. **Fan out** to each Program the member is enrolled in (broadcast); steps 3–8 run per `(program, rule)` independently.
-3. For each ACTIVE rule whose `earnSource` matches and whose validity window covers the event, evaluate `rows` per `hitPolicy` → raw points per row.
-4. **Tier multiplier** — if `tierMultiplier`, multiply each row's points by the member's current `tier.benefits.multiplier` (default `1.0`).
+1. Compare incoming facts against the source event log. Reuse saved targets and pending deliveries on retry. Reject conflicting reuse of a source ID.
+2. In bank profiles resolve eligible memberships at `occurredAt`. An earlier purchase is ineligible for a newly joined program. Freeze the target set, rules, multipliers and source caps. The local compatibility stack uses its default program.
+3. At first evaluation, select currently active rules for the source whose validity covers the event. Archiving before this step excludes the rule. A saved snapshot preserves that decision.
+4. **Tier multiplier.** When enabled, multiply by the saved member multiplier before rounding.
 5. **Rounding** — apply `rounding` to each row's points; for `COLLECT`, sum the rounded rows.
-6. **`perEventMax`** — clamp the rule's total for this event.
-7. **Per-member caps** — clamp cumulative against `cap_counter`; the awarded amount is `min(computed, remaining)`.
-8. If net points > 0, call `loyalty-core` `POST /ledger/earn` with `sourceRef = "<eventId>:rule:<ruleId>"` (the idempotency key), the `balances`, and `expires_at` snapshotted from Program/Tier expiry; increment `cap_counter`.
+6. **Event limit.** Apply `perEventMax` independently to each balance.
+7. **Member limits.** Skip a grant if the larger of the two deltas exceeds any remaining rule window. An aggregate source limit can then reduce a grant and restore unused rule capacity. Save final grants and counter changes together.
+8. Submit the complete per-program set to `POST /ledger/earn-events` outside the Earning transaction. Core records zero awards too. Use the no-target endpoint for an empty set of memberships. On acknowledgment stage `PointsEarned` only for a receipt with posted entries.
 
 Because each rule writes its own ledger entry under its own `rule_id`, stacking rules (base + campaign) produce **separate, independently-attributable** entries.
 
@@ -87,7 +90,7 @@ All examples validate against the schema; malformed variants (missing `perAmount
 > **Event** `CardSpendPosted {amount: 40.00, currency: USD, mcc: "5812"}`, member tier **Gold (×1.5)**.
 > Row 1 matches (dining) → `3 × 40 = 120` → ×1.5 = `180` → FLOOR `180` → ≤ perEventMax 500 → **+180 qualifying, +180 redeemable**, one `Earned` entry.
 > Same event but `mcc 5411` (grocery) → row 2 → `2×40×1.5 = 120`. `mcc 5999` → row 3 → `1×40×1.5 = 60`.
-> If the member already earned 900 today from this rule, the daily cap clamps the 180 to **100**.
+> If this rule has already granted 900 of its 1000 daily points, a 180-point award is skipped. The remaining 100 still fit a smaller award. A separate source limit can partially grant an award that passed the rule limits.
 
 ### 2.2 [`card-spend-flat.json`](../dsl/examples/card-spend-flat.json) — simplest base rate
 One row, `1 point / 1 USD`, tier multiplier on, daily cap 1000. The minimal viable earn rule; the `amount ≥ 1` guard avoids zero/penny noise.
@@ -118,9 +121,9 @@ A **campaign-linked** rule (the `earning_rule.campaign_id` column points at the 
 > Net: **qualifying +180, redeemable +300**, across two attributable ledger entries. Tier multiplier is off here to avoid double-multiplying the promo.
 
 ### 2.7 [`welcome-bonus-onetime.json`](../dsl/examples/welcome-bonus-onetime.json) — one-time award via a lifetime cap
-`FIXED 1000` redeemable on the first card spend ≥ $10, `perMemberPerRule: 1`.
+`FIXED 1000` redeemable on a card spend of at least 10 currency units, with `perMemberPerRule: 1000` and no tier multiplier.
 
-> First qualifying event → +1000 (cap_counter now 1). Every later event → cap remaining 0 → clamp to **0**, no entry. The lifetime cap, not bespoke "first-time" logic, models the one-time bonus — keeping the rule purely declarative.
+> With sufficient source capacity the first qualifying purchase earns 1000. The remaining lifetime limit is zero and the next purchase earns no welcome points. A lower aggregate source limit may split the award across purchases. A point limit is not a count of transactions.
 
 ---
 

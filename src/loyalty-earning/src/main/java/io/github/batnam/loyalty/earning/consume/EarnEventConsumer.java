@@ -6,27 +6,22 @@ import io.github.batnam.loyalty.earning.engine.RuleEngine;
 import io.github.batnam.loyalty.earning.member.MemberRef;
 import io.github.batnam.loyalty.earning.member.MemberResolver;
 import io.github.batnam.loyalty.earning.replay.EarnEventLogRepository;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.web.client.HttpClientErrorException;
+import com.fasterxml.jackson.core.type.TypeReference;
+import org.slf4j.LoggerFactory;
 
-import java.util.Optional;
+import java.util.List;
 
-/**
- * The Earn Event Consumer (L3 §4 component 2) — the hot-path entry point. For each translated
- * {@code loyalty.earn.translated.v1} message it: persists the event to the replay store (for dry-run),
- * resolves the customer to a Member (per-Program fan-out is 1:1 in v1), and drives the Rule Engine.
- *
- * <p>Runs in a transaction so the replay-store write and the engine's work commit together; the
- * idempotency gate makes redelivery safe (ack-mode RECORD → a thrown exception re-delivers).
- * Unresolved / inactive members are skipped (not errors).
- */
+/** Keep source ingestion separate from the atomic target snapshot so a failed lookup can retry. */
 @Component
 public class EarnEventConsumer {
 
-    private static final Logger log = LoggerFactory.getLogger(EarnEventConsumer.class);
+    private final boolean eventTimeTargets;
+    private final EarningProperties.Recovery recovery;
 
     private final ObjectMapper mapper;
     private final EarnEventLogRepository replayStore;
@@ -35,34 +30,67 @@ public class EarnEventConsumer {
     private final long defaultProgramId;
 
     public EarnEventConsumer(ObjectMapper mapper, EarnEventLogRepository replayStore,
-                             MemberResolver memberResolver, RuleEngine engine, EarningProperties props) {
+                             MemberResolver memberResolver, RuleEngine engine, EarningProperties props,
+                             @Value("${earning.event-time-targets:false}") boolean eventTimeTargets) {
+        this.eventTimeTargets = eventTimeTargets;
         this.mapper = mapper;
         this.replayStore = replayStore;
         this.memberResolver = memberResolver;
         this.engine = engine;
+        this.recovery = props.recovery();
         this.defaultProgramId = props.defaultProgramId();
     }
 
     @KafkaListener(topics = "${earning.topics.earn-translated}", containerFactory = "kafkaListenerContainerFactory")
-    @Transactional
     public void onEarnEvent(String message) throws Exception {
         EarnEvent event = mapper.readValue(message, EarnEvent.class);
 
+        if (eventTimeTargets) {
+            // Keep first evaluation and a later retry reconstructed from PostgreSQL at identical precision.
+            event = new EarnEvent(event.eventId(), event.eventType(),
+                    event.occurredAt().truncatedTo(java.time.temporal.ChronoUnit.MICROS), event.schemaVersion(),
+                    event.customerId(), event.source(), event.payload());
+        }
         // Replay store: persist the translated event (idempotent on event_id) for dry-run.
-        replayStore.insertIgnore(event.eventId(), event.source(), event.customerId(),
-                mapper.writeValueAsString(event.payload()), event.occurredAt());
+        String payload = mapper.writeValueAsString(event.payload());
+        replayStore.insertIgnore(event.eventId(), event.source(), event.customerId(), payload, event.occurredAt());
+        if (!replayStore.matches(event.eventId(), event.source(), event.customerId(), payload, event.occurredAt())) {
+            throw new IllegalArgumentException("source event id reused with different content");
+        }
+        resolve(event);
+    }
 
-        // Resolve customer -> Member (v1: single Program, 1:1).
-        Optional<MemberRef> member = memberResolver.resolve(defaultProgramId, event.customerId());
-        if (member.isEmpty()) {
-            log.debug("eventId={} customerId={} not enrolled — skipping", event.eventId(), event.customerId());
+    private void resolve(EarnEvent event) {
+        if (event.eventId().isBlank() || event.eventId().length() > 256) {
+            replayStore.resolve(event.eventId(), "INVALID_EVENT_ID");
             return;
         }
-        if (!member.get().isActive()) {
-            log.debug("eventId={} member={} not ACTIVE — skipping", event.eventId(), member.get().memberId());
-            return;
+        List<MemberRef> members = List.of();
+        if (replayStore.resolution(event.eventId()) == null) {
+            try {
+                members = eventTimeTargets ? memberResolver.activeAt(event.customerId(), event.occurredAt())
+                    : memberResolver.resolve(defaultProgramId, event.customerId()).filter(MemberRef::isActive)
+                            .stream().toList();
+            } catch (HttpClientErrorException.Conflict gap) {
+                if (!gap.getResponseBodyAsString().contains("MEMBERSHIP_HISTORY_UNKNOWN")) throw gap;
+                replayStore.resolve(event.eventId(), "MEMBERSHIP_HISTORY_UNKNOWN");
+                return;
+            }
         }
+        engine.processTargets(event, members, eventTimeTargets);
+    }
 
-        engine.process(event, member.get());
+    @Scheduled(fixedDelayString = "${earning.delivery-poll:PT10S}")
+    public void retryUnresolved() {
+        for (String id : replayStore.claimUnresolved(recovery.batchSize(), recovery.retrySeconds())) {
+            try {
+                var row = replayStore.findById(id).orElseThrow();
+                resolve(new EarnEvent(id, "loyalty.earn.translated.v1", row.getOccurredAt(), 1,
+                        row.getCustomerId(), row.getSource(), mapper.readValue(row.getPayload(), new TypeReference<>() {})));
+            } catch (Exception error) {
+                LoggerFactory.getLogger(EarnEventConsumer.class).warn("Earn source pending cause={}",
+                        error.getClass().getSimpleName());
+            }
+        }
     }
 }

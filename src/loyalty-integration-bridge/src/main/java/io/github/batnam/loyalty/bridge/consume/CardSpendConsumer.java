@@ -7,7 +7,6 @@ import io.github.batnam.loyalty.bridge.config.BridgeTopics;
 import io.github.batnam.loyalty.bridge.ingress.CardSpendIngress;
 import io.github.batnam.loyalty.bridge.translate.CardSpendTranslator;
 import io.github.batnam.loyalty.bridge.validate.IngressSchemaValidator;
-import com.networknt.schema.ValidationMessage;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.header.Header;
@@ -54,11 +53,11 @@ public class CardSpendConsumer {
         try {
             node = mapper.readTree(record.value());
         } catch (Exception parseError) {
-            toDlq(record, "unparseable JSON: " + parseError.getMessage());
+            toDlq(record, "INVALID_JSON");
             return;
         }
 
-        Set<ValidationMessage> errors = validator.validateCardSpend(node);
+        Set<String> errors = validator.validateCardSpend(node);
         if (!errors.isEmpty()) {
             toDlq(record, "schema validation failed: " + errors);
             return;
@@ -72,7 +71,7 @@ public class CardSpendConsumer {
                 String.valueOf(earn.customerId()),   // partition key = customerId
                 mapper.writeValueAsString(earn));
         propagateHeaders(record, out);
-        kafka.send(out);
+        kafka.send(out).join();
         log.debug("translated card_spend eventId={} customerId={}", earn.eventId(), earn.customerId());
     }
 
@@ -86,10 +85,10 @@ public class CardSpendConsumer {
     }
 
     private void toDlq(ConsumerRecord<String, String> record, String reason) {
-        log.warn("routing card_spend to DLQ: {} (key={})", reason, record.key());
+        log.warn("routing card_spend to DLQ: {}", reason);
         ProducerRecord<String, String> dlq =
                 new ProducerRecord<>(topics.cardSpendDlq(), record.key(), record.value());
         dlq.headers().add("dlq-reason", reason.getBytes(StandardCharsets.UTF_8));
-        kafka.send(dlq);
+        kafka.send(dlq).join();
     }
 }
