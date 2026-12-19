@@ -1,12 +1,11 @@
-openapi: 3.0.3
+openapi: 3.1.0
 info:
   title: loyalty-campaign — Internal API
   version: '0.1.0'
   x-api-tier: internal
   description: |
-    **Internal service-to-service API.** Not exposed at the AWS API Gateway edge. Reached only
-    from inside the Loyalty EKS cluster over **mTLS**. Caller identity is the service mTLS
-    certificate; end-user AuthZ is the BFF's job.
+    Internal service API. Sibling services call it over HTTP in the isolated lab.
+    Use authenticated service identities and protected connections in a bank deployment.
 
     This spec documents the surface that `loyalty-campaign` exposes per
     [L3 §6](../../c4/level-3-loyalty-campaign.md#6-external-edges-re-exposed-from-l2):
@@ -107,7 +106,7 @@ paths:
               required: [status]
               properties:
                 status:         { type: string, enum: [SCHEDULED, LIVE, ENDED, ARCHIVED] }
-                bepApprovalRef: { type: string, nullable: true }
+                bepApprovalRef: { type: [string, 'null'] }
       responses:
         '200':
           description: Updated.
@@ -188,7 +187,7 @@ paths:
                 memberId:       { type: integer, format: int64 }
                 sagaId:         { type: integer, format: int64, description: 'Calling Saga ID (for audit linking).' }
                 idempotencyKey: { type: string, maxLength: 128 }
-                weight:         { type: integer, nullable: true, description: 'Per-entry weight for `WEIGHTED` selection (frozen at entry time).' }
+                weight:         { type: [integer, 'null'], description: 'Per-entry weight for `WEIGHTED` selection (frozen at entry time).' }
       responses:
         '200':
           description: Idempotent replay — same entry recorded.
@@ -225,7 +224,7 @@ paths:
                     drawingId: { type: integer, format: int64 }
                     campaignId: { type: integer, format: int64 }
                     isWinner: { type: boolean }
-                    drawnAt: { type: string, format: date-time, nullable: true }
+                    drawnAt: { type: [string, 'null'], format: date-time }
 
   /drawings/{drawingId}/winners:
     get:
@@ -298,8 +297,8 @@ components:
             status:         { type: string, enum: [DRAFT, SCHEDULED, LIVE, ENDED, ARCHIVED] }
             startsAt:       { type: string, format: date-time }
             endsAt:         { type: string, format: date-time }
-            multiplierRule: { type: object, additionalProperties: true, nullable: true }
-            targetSegment:  { type: object, additionalProperties: true, nullable: true }
+            multiplierRule: { type: [object, 'null'], additionalProperties: true }
+            targetSegment:  { type: [object, 'null'], additionalProperties: true }
 
     CampaignCreateRequest:
       type: object
@@ -308,8 +307,8 @@ components:
         name:           { type: string }
         startsAt:       { type: string, format: date-time }
         endsAt:         { type: string, format: date-time }
-        multiplierRule: { type: object, additionalProperties: true, nullable: true }
-        targetSegment:  { type: object, additionalProperties: true, nullable: true }
+        multiplierRule: { type: [object, 'null'], additionalProperties: true }
+        targetSegment:  { type: [object, 'null'], additionalProperties: true }
 
     Drawing:
       type: object
@@ -341,7 +340,7 @@ components:
         entryId:        { type: integer, format: int64 }
         drawingId:      { type: integer, format: int64 }
         memberId:       { type: integer, format: int64 }
-        weight:         { type: integer, nullable: true }
+        weight:         { type: [integer, 'null'] }
         createdAt:      { type: string, format: date-time }
 
     WinnerRecord:
@@ -351,7 +350,7 @@ components:
         drawingId:    { type: integer, format: int64 }
         memberId:     { type: integer, format: int64 }
         winnerIndex:  { type: integer }
-        seedHex:      { type: string, nullable: true, description: 'NULL for `FIRST_N` strategy (no RNG used).' }
+        seedHex:      { type: [string, 'null'], description: 'NULL for `FIRST_N` strategy (no RNG used).' }
         drawnAt:      { type: string, format: date-time }
 
     Problem:

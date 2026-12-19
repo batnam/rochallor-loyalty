@@ -1,4 +1,7 @@
 asyncapi: '2.6.0'
+id: https://github.com/batnam/rochallor-loyalty/blob/main/docs/asyncapi/loyalty-redemption.yaml
+tags:
+  - name: loyalty-redemption
 info:
   title: loyalty-redemption — Domain Events
   version: '0.1.0'
@@ -7,11 +10,15 @@ info:
     `subscribe` operation describes a message this application emits (AsyncAPI 2.x
     client-centric convention). `loyalty-redemption` *consumes*
     `loyalty.fulfillment.resume.v1` (3rd-party voucher webhook resume); consumption is
-    mapped in [`docs/event-catalogue.md`](../event-catalogue.md).
+    mapped in [Event catalogue](../supporting-artifacts/event-catalogue.md).
 
     Transport: shared MSK (Kafka). Topic naming: `loyalty.<context>.<event_type>.v<n>`.
+  license:
+    name: Apache License 2.0
+    url: https://github.com/batnam/rochallor-loyalty/blob/main/LICENSE
   contact:
-    name: Loyalty Platform — 
+    name: Rochallor Loyalty Platform
+    url: https://github.com/batnam/rochallor-loyalty/issues
 defaultContentType: application/json
 
 servers:
@@ -34,7 +41,7 @@ channels:
         $ref: '#/components/messages/RedemptionCompleted'
 
   loyalty.redemption.failed.v1:
-    description: A redemption was released/failed (TTL expiry or partner failure) and points returned — Arch §4.6.3.
+    description: Terminal failure after cancellation, decline or release. An unresolved cashback instruction keeps its hold and emits no terminal event.
     parameters:
       memberId: { $ref: '#/components/parameters/memberId' }
     subscribe:

@@ -1,12 +1,11 @@
-openapi: 3.0.3
+openapi: 3.1.0
 info:
   title: loyalty-redemption — Internal API
   version: '0.1.0'
   x-api-tier: internal
   description: |
-    **Internal service-to-service API.** Not exposed at the AWS API Gateway edge. Reached only
-    from inside the Loyalty EKS cluster over **mTLS**. Caller identity is the service mTLS
-    certificate; end-user AuthZ is the BFF's job.
+    Internal routes for trusted services. The isolated lab uses HTTP. A bank deployment
+    must protect service identity and restrict direct access to administrative routes.
 
     This spec documents the surface that `loyalty-redemption` exposes per
     [L3 §6](../../c4/level-3-loyalty-redemption.md#6-external-edges-re-exposed-from-l2):
@@ -21,9 +20,9 @@ info:
     **Idempotency:** `POST /redemptions` requires an `Idempotency-Key` header; replays
     return the original outcome (200 sync committed, 202 async pending, or 4xx error).
 
-    **Reward activation is approval-gated:** `PATCH /rewards/{rewardId}` with
-    `status=ACTIVE` or any `pointCost` change is raised as `REWARD_CHANGE` and applies on
-    `confirm` — `ARCHIVED` applies directly.
+    The Admin BFF opens an approval for a draft. Core calls this internal endpoint
+    after a verified decision. It sends approvalRequestId, expectedVersion and a public
+    reference. A retry can check activationRequestId on the target. Archive is separate.
   contact:
     name: Loyalty Platform — 
 
@@ -43,6 +42,75 @@ tags:
     description: 'Internal-only. Per-Program Reward catalogue read + admin.'
 
 paths:
+  /reconciliation/vouchers/{id}/lookup:
+    post:
+      operationId: reconcileVoucher
+      summary: Query an opted-in partner for a pending voucher and apply a confirmed result once.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        '200':
+          description: Current saga state after the lookup.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [redemptionId, status]
+                properties:
+                  redemptionId: { type: integer, format: int64 }
+                  status: { type: string }
+        '404': { description: Unknown voucher redemption. }
+        '409': { description: Partner lookup is disabled. }
+  /reconciliation/vouchers:
+    get:
+      tags: [Redemptions]
+      operationId: lateVouchers
+      x-internal: true
+      summary: First confirmed delivery after release, ordered by redemption ID.
+      parameters:
+        - { name: after, in: query, schema: { type: integer, format: int64, default: 0 } }
+      responses:
+        '200':
+          description: Up to 100 cases requiring review by voucher operations.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [redemptionId, reservationId, lateDeliveryAt]
+                  properties:
+                    redemptionId: { type: integer, format: int64 }
+                    reservationId: { type: integer, format: int64 }
+                    lateDeliveryAt: { type: string, format: date-time }
+  /reconciliation/cashback:
+    get:
+      tags: [Redemptions]
+      operationId: outstandingCashback
+      x-internal: true
+      summary: Pending cashback cases for Payments Operations, ordered by redemption ID.
+      parameters:
+        - { name: after, in: query, schema: { type: integer, format: int64, default: 0 } }
+      responses:
+        '200':
+          description: Up to 100 cases. Use the last redemptionId for the next page.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    redemptionId: { type: integer, format: int64 }
+                    orderId: { type: string, format: uuid }
+                    reservationId: { type: [integer, 'null'], format: int64 }
+                    createdAt: { type: string, format: date-time }
+                    status: { type: string, enum: [RESERVED, RECONCILING] }
+                    decision: { type: [string, 'null'], enum: [PAID, DECLINED, CANCELLED, null] }
+                    attempts: { type: integer }
+                    nextCheck: { type: [string, 'null'], format: date-time }
+                    manualReview: { type: boolean }
+
   /redemptions:
     post:
       tags: [Redemptions]
@@ -55,6 +123,9 @@ paths:
         return `200` with `status=COMMITTED`. Asynchronous adapter (3rd-Party Voucher) returns
         `202` with `status=FULFILLING`; the client polls `GET /redemptions/{id}` while the
         partner webhook resumes the Saga via Kafka.
+        A cashback request still awaiting Core or bank confirmation returns `202` with
+        `RESERVED` or `RECONCILING`. Reusing the key with another target account returns
+        `409`. A definitive decline returns `200` with `FAILED`.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -64,10 +135,10 @@ paths:
             schema: { $ref: '#/components/schemas/RedemptionRequest' }
       responses:
         '200':
-          description: Saga COMMITTED synchronously.
+          description: Terminal decision. Inspect status for success or failure.
           content: { application/json: { schema: { $ref: '#/components/schemas/Redemption' } } }
         '202':
-          description: Saga FULFILLING — partner-dependent path. Poll status.
+          description: Processing. Poll the same redemption ID until terminal.
           content: { application/json: { schema: { $ref: '#/components/schemas/Redemption' } } }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -184,7 +255,10 @@ paths:
       operationId: updateReward
       x-internal: true
       summary: Update Reward status / pointCost / inventory.
-      description: '`ACTIVE` transition and `pointCost` changes are **approval-gated** — `loyalty-admin-bff` raises a `REWARD_CHANGE` approval-request rather than calling this directly. `ARCHIVED` applies immediately. Inventory bumps are operational and apply directly.'
+      description: |
+        The public Admin PATCH accepts status only. Activation opens a REWARD_CHANGE request.
+        Core applies the approved revision with its request ID. This internal contract also
+        includes gated price changes and operational inventory updates. Archive applies directly.
       parameters: [ { $ref: '#/components/parameters/RewardId' } ]
       requestBody:
         required: true
@@ -194,9 +268,11 @@ paths:
               type: object
               properties:
                 status:         { type: string, enum: [ACTIVE, ARCHIVED] }
-                pointCost:      { type: integer, format: int64, nullable: true }
-                inventoryTotal: { type: integer, format: int64, nullable: true }
-                bepApprovalRef: { type: string, nullable: true, description: 'Required when `status=ACTIVE` or `pointCost` is set.' }
+                pointCost:      { type: [integer, 'null'], format: int64 }
+                inventoryTotal: { type: [integer, 'null'], format: int64 }
+                bepApprovalRef: { type: [string, 'null'], description: Reference from Core for the approved change. }
+                approvalRequestId: { type: [integer, 'null'], format: int64 }
+                expectedVersion: { type: [integer, 'null'], description: Draft version captured by Core. }
       responses:
         '200':
           description: Updated.
@@ -247,6 +323,15 @@ components:
       content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
   schemas:
+    RewardEligibility:
+      type: object
+      description: Eligibility gates understood by Redemption. Use numeric tier ordinals.
+      properties:
+        minTierOrdinal: { type: integer, example: 2 }
+        segment: { type: string }
+        currency: { type: string }
+        perMemberCap: { type: integer }
+        minTenureDays: { type: integer }
     ProgramRef:
       type: object
       required: [programId, programCode]
@@ -259,11 +344,12 @@ components:
       required: [memberId, customerId, programId, rewardId]
       properties:
         memberId:  { type: integer, format: int64, description: 'Loyalty-internal member (ledger/saga actor).' }
-        customerId: { type: integer, format: int64, description: 'Host Bank customer identifier (CIF). The Payment Hub disbursement is addressed by CIF + accountNumber, never by memberId.' }
-        accountNumber: { type: string, nullable: true, description: 'Target CASA for a cashback credit (one CIF may own several). Required by the Cashback adapter; null for reward types that do not credit an account.' }
+        customerId: { type: integer, format: int64, description: 'Core customer key. Resolve the external pair before a v2 bank instruction. Never pay an internal key.' }
+        accountNumber: { type: [string, 'null'], description: 'Target CASA for a cashback credit (one CIF may own several). Required by the Cashback adapter; null for reward types that do not credit an account.' }
         programId: { type: integer, format: int64 }
         rewardId:  { type: integer, format: int64 }
-        stepUpToken: { type: string, nullable: true, description: 'Step-up token for high-value redemptions, forwarded by `loyalty-mobile-bff`.' }
+        externalIdentity: { type: boolean, default: false, description: 'Set by the v2 gateway to require external identity and account verification, including for a numeric CIF.' }
+        stepUpToken: { type: [string, 'null'], description: 'Required for cashback with bank IAM enabled. Bound to the order details and caller.' }
 
     Redemption:
       type: object
@@ -271,9 +357,9 @@ components:
         redemptionId:   { type: integer, format: int64 }
         memberId:       { type: integer, format: int64 }
         rewardId:       { type: integer, format: int64 }
-        status:         { type: string, enum: [RESERVED, FULFILLING, COMMITTED, RELEASED, FAILED] }
-        ledgerEntryId:  { type: integer, format: int64, nullable: true, description: 'Non-null once `status=COMMITTED`.' }
-        externalRef:    { type: string, nullable: true, description: 'Adapter outcome reference (PaymentHub disbursement / voucher code / partner ref).' }
+        status:         { type: string, enum: [RESERVED, FULFILLING, RECONCILING, COMMITTED, RELEASED, FAILED] }
+        ledgerEntryId:  { type: [integer, 'null'], format: int64, description: 'Non-null once `status=COMMITTED`.' }
+        externalRef:    { type: [string, 'null'], description: 'Adapter outcome reference (PaymentHub disbursement / voucher code / partner ref).' }
         createdAt:      { type: string, format: date-time }
         updatedAt:      { type: string, format: date-time }
 
@@ -293,13 +379,14 @@ components:
             rewardId:           { type: integer, format: int64 }
             rewardTypeCode:     { type: string }
             rewardRevision:     { type: integer }
+            activationRequestId: { type: [integer, 'null'], format: int64 }
             name:               { type: string }
             pointCost:          { type: integer, format: int64 }
             status:             { type: string, enum: [DRAFT, ACTIVE, ARCHIVED] }
-            inventoryTotal:     { type: integer, format: int64, nullable: true }
-            inventoryRemaining: { type: integer, format: int64, nullable: true }
+            inventoryTotal:     { type: [integer, 'null'], format: int64 }
+            inventoryRemaining: { type: [integer, 'null'], format: int64 }
             fulfillmentParams:  { type: object, additionalProperties: true }
-            eligibility:        { type: object, additionalProperties: true }
+            eligibility: { $ref: '#/components/schemas/RewardEligibility' }
 
     RewardCreateRequest:
       type: object
@@ -309,8 +396,8 @@ components:
         name:              { type: string }
         pointCost:         { type: integer, format: int64 }
         fulfillmentParams: { type: object, additionalProperties: true }
-        eligibility:       { type: object, additionalProperties: true }
-        inventoryTotal:    { type: integer, format: int64, nullable: true }
+        eligibility: { $ref: '#/components/schemas/RewardEligibility' }
+        inventoryTotal:    { type: [integer, 'null'], format: int64 }
 
     Problem:
       type: object

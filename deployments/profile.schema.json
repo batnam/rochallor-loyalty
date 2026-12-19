@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Loyalty lab deployment v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "bankId", "environment", "zone", "identity", "currencies", "programs",
+               "channels", "payout", "security", "secrets", "operations"],
+  "properties": {
+    "version": {"const": 1},
+    "bankId": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,30}$"},
+    "environment": {"const": "lab"},
+    "zone": {"type": "string", "minLength": 1},
+    "identity": {
+      "type": "object", "additionalProperties": false, "required": ["source", "format"],
+      "properties": {
+        "source": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,31}$"},
+        "format": {"enum": ["CIF", "UUID", "TEXT"]}
+      }
+    },
+    "currencies": {
+      "type": "object", "minProperties": 1, "additionalProperties": false,
+      "properties": {"VND": {"const": 0}, "USD": {"const": 2}, "THB": {"const": 2}}
+    },
+    "programs": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["id", "code", "currency", "effectiveFrom"],
+        "properties": {
+          "id": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+          "code": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,31}$"},
+          "currency": {"type": "string"},
+          "effectiveFrom": {"type": "string", "format": "date"}
+        }
+      }
+    },
+    "channels": {"type": "array", "uniqueItems": true, "minItems": 1,
+                 "items": {"enum": ["kafka", "rest", "webhook", "soap", "sftp"]}},
+    "payout": {
+      "type": "object", "additionalProperties": false,
+      "required": ["enabled", "mode", "lookup", "timeoutSeconds"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "mode": {"enum": ["sync", "callback", "batch"]},
+        "lookup": {"type": "boolean"},
+        "endpoint": {"type": "string", "pattern": "^https?://[a-zA-Z0-9.-]+(:[0-9]{1,5})?$"},
+        "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 60}
+      }
+    },
+    "security": {
+      "type": "object", "additionalProperties": false, "required": ["auth", "approval", "roles"],
+      "properties": {
+        "auth": {"enum": ["oidc", "oauth2", "gateway"]},
+        "approval": {"enum": ["bep", "bpm", "callback"]},
+        "roles": {"type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$"}
+      }
+    },
+    "secrets": {
+      "type": "object", "additionalProperties": false, "required": ["selectionKey", "voucherKey"],
+      "properties": {
+        "cashbackKey": {"$ref": "#/$defs/envRef"},
+        "selectionKey": {"$ref": "#/$defs/envRef"},
+        "voucherKey": {"$ref": "#/$defs/envRef"}
+      }
+    },
+    "operations": {
+      "type": "object", "additionalProperties": false,
+      "required": ["maxChecks", "delaySeconds", "pollSeconds", "owner"],
+      "properties": {
+        "maxChecks": {"type": "integer", "minimum": 1, "maximum": 100},
+        "delaySeconds": {"type": "integer", "minimum": 1, "maximum": 3600},
+        "pollSeconds": {"type": "integer", "minimum": 1, "maximum": 3600},
+        "owner": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$"}
+      }
+    }
+  },
+  "$defs": {"envRef": {"type": "string", "pattern": "^env:[A-Z][A-Z0-9_]{1,62}$"}}
+}

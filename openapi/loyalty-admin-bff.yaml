@@ -7,19 +7,16 @@ info:
     Portal (BEP) via AWS API Gateway under `/api/loyalty/admin/*`. Aggregates `loyalty-core`,
     `loyalty-earning`, `loyalty-redemption`, and `loyalty-campaign` (Arch §4.2.2).
 
-    **Auth:** the RDB Authentication Service verifies the employee token and injects the actor into the
-    request as the `userId` + comma-separated `roles` query parameters before it reaches the BFF; the BFF
-    does no token handling. Loyalty roles gate operations (Arch §7.1): `loyalty-cs-maker`,
-    `loyalty-cs-checker`, `loyalty-campaign-manager`, `loyalty-fraud-ops`, `loyalty-admin`,
-    `loyalty-readonly`. The employee `userId` is distinct from the `customerId` (CIF) that member-scoped
-    endpoints act on. Per-Program scope is enforced via `PROGRAM_ADMIN` assignment; a maker-checker action
-    in Program A cannot affect Program B.
+    With bank IAM enabled, supply a Bearer credential. The BFF obtains the employee, roles and
+    allowed programs from the configured provider. Supplying userId or roles as query parameters
+    in this mode is forbidden. The local compatibility stack uses those parameters as fixtures.
+    Authorize both program paths and resources addressed by ID. The actor and customer are distinct.
+    With IAM enabled, unscoped member lookup, member detail and reward type listing return 403.
+    Filter fraud alerts by exactly one programId. Approval queues include authorized programs only.
 
-    **Approvals:** Loyalty does **not** implement maker-checker. Money-equivalent and
-    economic-config changes (adjustments, rule/reward/tier/T&Cs activation) are raised via
-    `POST /approval-requests` and applied via `POST /approval-requests/{id}/confirm` once the bank's
-    **BEP Approval Workflow** approves. BEP owns routing, Job Roles, 4-eyes, and caps; Loyalty stores
-    only a `bepApprovalRef`. The negative-balance policy is unchanged.
+    The checker must differ from the maker. Core records pending adjustments and captures the
+    target revision of rule and reward drafts. It verifies the decision proof when IAM is enabled.
+    The public response contains a reference, never the credential. The bank owns workflow routing.
 
     **Program lifecycle is NOT here:** create/activate/sunset/close a Program is a migration,
     not a BEP operation. This API configures already-created Programs.
@@ -48,6 +45,31 @@ tags:
     description: Velocity-anomaly fraud alerts (Fraud Ops).
 
 paths:
+  /v2/members/lookup:
+    post:
+      tags: [Members]
+      operationId: lookupMembersByExternalIdentity
+      summary: Resolve an external customer for the same roles that may read members.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [source, externalId]
+              properties:
+                source: { type: string, pattern: '^[A-Z][A-Z0-9_]{0,31}$' }
+                externalId: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        '200':
+          description: Memberships associated with the resolved key.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/MemberSummary' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /members:
     get:
       tags: [Members]
@@ -57,7 +79,7 @@ paths:
         - name: customerId
           in: query
           required: true
-          schema: { type: integer, format: int64 }
+          schema: { type: integer, format: int64, minimum: 0 }
       responses:
         '200':
           description: Matching members.
@@ -112,11 +134,13 @@ paths:
     post:
       tags: [Approvals]
       operationId: createApprovalRequest
-      summary: Raise a change for BEP approval (manual adjustment or economic config activation).
+      summary: Request a manual adjustment for independent approval.
       description: |
-        A CS maker can submit an adjustment. A campaign manager can request activation of a
-        draft rule or reward. Core records the maker and returns a pending request for BEP.
-        TIER_CHANGE and TCS_VERSION are reserved for future workflows and currently return HTTP 400.
+        With IAM enabled, only ADJUSTMENT is accepted here. A CS maker must supply an
+        authorized programId. Use PATCH /rules/{ruleId} or /rewards/{rewardId} to request
+        activation as a campaign manager. Other direct request types return HTTP 403.
+        The compatibility fixture also accepts direct draft activation requests.
+        TIER_CHANGE and TCS_VERSION reach Core only in that fixture and return HTTP 400.
       requestBody:
         required: true
         content:
@@ -127,12 +151,13 @@ paths:
               properties:
                 type:
                   type: string
-                  enum: [ADJUSTMENT, RULE_ACTIVATION, REWARD_CHANGE, TIER_CHANGE, TCS_VERSION]
+                  enum: [ADJUSTMENT, RULE_ACTIVATION, REWARD_CHANGE]
                 payload:
                   type: object
                   additionalProperties: true
                   description: 'Provide memberId, programId, reason and an adjustment delta, or the ruleId or rewardId of a draft.'
       responses:
+        '400': { description: Invalid adjustment or unsupported change in the compatibility fixture. }
         '201':
           description: Approval request created (PENDING).
           content: { application/json: { schema: { $ref: '#/components/schemas/ApprovalRequest' } } }
@@ -145,7 +170,7 @@ paths:
       parameters:
         - name: status
           in: query
-          schema: { type: string, enum: [PENDING, APPLIED, REJECTED], default: PENDING }
+          schema: { type: string, enum: [PENDING, APPLYING, REVIEW, APPLIED, REJECTED], default: PENDING }
         - name: type
           in: query
           schema: { type: string }
@@ -166,10 +191,11 @@ paths:
       operationId: confirmApprovalRequest
       summary: Apply or reject a request on BEP's approval decision.
       description: |
-        Requires the checker role and a different operator from the maker. The deployment gateway
-        must verify the BEP assertion. Local Compose trusts the supplied identity and reference.
-        Approval posts the adjustment in Core or activates the draft in the owning service.
-        Rejection leaves the ledger and draft unchanged. Repeating the same decision is idempotent.
+        Requires a different checker from the maker. For the protected profile, pass the proof
+        bound to this actor, decision, immutable payload, program and target revision. Core posts
+        adjustments locally. For activation it persists APPLYING before contacting the owner.
+        Retry a lost response with the original checker and proof. Core checks the activation
+        receipt first. Investigate REVIEW before resubmitting. Rejection leaves the draft unchanged.
       parameters: [ { $ref: '#/components/parameters/RequestId' } ]
       requestBody:
         required: true
@@ -180,11 +206,11 @@ paths:
               required: [decision, bepApprovalRef]
               properties:
                 decision: { type: string, enum: [APPROVED, REJECTED] }
-                bepApprovalRef: { type: string }
+                bepApprovalRef: { type: string, minLength: 1, maxLength: 128, writeOnly: true }
                 rejectionReason: { type: string, nullable: true }
       responses:
         '200':
-          description: Applied or rejected.
+          description: Applied, rejected or held for review. Check the returned status.
           content: { application/json: { schema: { $ref: '#/components/schemas/ApprovalRequest' } } }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -362,7 +388,7 @@ paths:
                 name: { type: string }
                 pointCost: { type: integer, format: int64 }
                 fulfillmentParams: { type: object, additionalProperties: true }
-                eligibility: { type: object, additionalProperties: true }
+                eligibility: { $ref: '#/components/schemas/RewardEligibility' }
                 inventoryTotal: { type: integer, format: int64, nullable: true }
       responses:
         '201':
@@ -509,8 +535,8 @@ paths:
     get:
       tags: [Fraud]
       operationId: listFraudAlerts
-      summary: Velocity-anomaly fraud alerts (consumed from loyalty.fraud.alert.v1).
-      description: Role `loyalty-fraud-ops`.
+      summary: Read the Core projection of loyalty.fraud.alert.v1 for authorized programs.
+      description: Role `loyalty-fraud-ops`. Exactly one programId is required with IAM enabled.
       parameters:
         - { $ref: '#/components/parameters/ProgramIdQuery' }
         - { $ref: '#/components/parameters/Cursor' }
@@ -535,8 +561,7 @@ components:
     employeeJwt:
       type: http
       scheme: bearer
-      bearerFormat: JWT
-      description: Employee JWT from RDB Authentication Service (Keycloak), business-employee-portal realm. Roles gate operations (Arch §7.1).
+      description: Employee credential verified through the configured bank IAM provider.
 
   parameters:
     MemberId:
@@ -592,7 +617,7 @@ components:
 
   responses:
     Unauthorized:
-      description: Missing or invalid JWT.
+      description: Missing or invalid employee credential.
       content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
     Forbidden:
       description: Authenticated but lacks the required role / Program scope.
@@ -602,6 +627,15 @@ components:
       content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
   schemas:
+    RewardEligibility:
+      type: object
+      description: Eligibility gates understood by Redemption. Use numeric tier ordinals.
+      properties:
+        minTierOrdinal: { type: integer, example: 2 }
+        segment: { type: string }
+        currency: { type: string }
+        perMemberCap: { type: integer }
+        minTenureDays: { type: integer }
     ProgramRef:
       type: object
       required: [programId, programCode]
@@ -653,11 +687,11 @@ components:
       description: A change submitted to BEP for an independent decision.
       properties:
         requestId: { type: integer, format: int64 }
-        type: { type: string, enum: [ADJUSTMENT, RULE_ACTIVATION, REWARD_CHANGE, TIER_CHANGE, TCS_VERSION] }
+        type: { type: string, enum: [ADJUSTMENT, RULE_ACTIVATION, REWARD_CHANGE] }
         payload: { type: object, additionalProperties: true, description: The proposed change. }
-        status: { type: string, enum: [PENDING, APPLIED, REJECTED] }
+        status: { type: string, enum: [PENDING, APPLYING, REVIEW, APPLIED, REJECTED] }
         requestedBy: { type: string, nullable: true }
-        bepApprovalRef: { type: string, nullable: true, description: BEP approval-workflow reference; system-of-record for who approved. }
+        bepApprovalRef: { type: string, nullable: true, description: Public approval-<id> reference. Never a decision credential. }
         appliedRef: { type: integer, format: int64, nullable: true, description: 'Resulting artifact id (e.g. ledger entryId) once APPLIED.' }
         createdAt: { type: string, format: date-time }
         appliedAt: { type: string, format: date-time, nullable: true }

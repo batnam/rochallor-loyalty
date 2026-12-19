@@ -1,4 +1,7 @@
 asyncapi: '2.6.0'
+id: https://github.com/batnam/rochallor-loyalty/blob/main/docs/asyncapi/external-consumed.yaml
+tags:
+  - name: external-consumed
 info:
   title: External Events Consumed by Loyalty (reference)
   version: '0.2.0'
@@ -28,8 +31,12 @@ info:
     validates every inbound message and routes failures to a per-topic DLQ (integration-bridge
     L3 §3.2). ACLs (canonical channel families): `paymenthub.*`, `corebank.*`, `customer.*` —
     each binding to a deployment-actual topic via the Bridge alias config.
+  license:
+    name: Apache License 2.0
+    url: https://github.com/batnam/rochallor-loyalty/blob/main/LICENSE
   contact:
-    name: Loyalty Platform —  (reference only; producers own these)
+    name: Rochallor Loyalty Platform
+    url: https://github.com/batnam/rochallor-loyalty/issues
 defaultContentType: application/json
 
 servers:

@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "bankId": "bank-c",
+  "environment": "lab",
+  "zone": "Asia/Bangkok",
+  "identity": {
+    "source": "BRANCH",
+    "format": "TEXT"
+  },
+  "currencies": {
+    "THB": 2
+  },
+  "programs": [
+    {
+      "id": 1,
+      "code": "RDB_REWARDS",
+      "currency": "THB",
+      "effectiveFrom": "2026-01-01"
+    }
+  ],
+  "channels": [
+    "soap",
+    "sftp"
+  ],
+  "payout": {
+    "enabled": false,
+    "mode": "batch",
+    "lookup": false,
+    "timeoutSeconds": 5
+  },
+  "security": {
+    "auth": "gateway",
+    "approval": "callback",
+    "roles": "roles"
+  },
+  "secrets": {
+    "selectionKey": "env:BANK_C_SELECTION_KEY",
+    "voucherKey": "env:BANK_C_VOUCHER_KEY"
+  },
+  "operations": {
+    "maxChecks": 10,
+    "delaySeconds": 30,
+    "pollSeconds": 5,
+    "owner": "payments-ops"
+  }
+}

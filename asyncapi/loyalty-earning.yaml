@@ -1,4 +1,7 @@
 asyncapi: '2.6.0'
+id: https://github.com/batnam/rochallor-loyalty/blob/main/docs/asyncapi/loyalty-earning.yaml
+tags:
+  - name: loyalty-earning
 info:
   title: loyalty-earning — Domain Events
   version: '0.1.0'
@@ -6,12 +9,16 @@ info:
     Events **published** by `loyalty-earning`. Per the AsyncAPI 2.x client-centric
     convention, a `subscribe` operation describes a message this application *emits*
     (downstream services subscribe to receive it). Consumption relationships are in
-    [`docs/event-catalogue.md`](../event-catalogue.md).
+    [Event catalogue](../supporting-artifacts/event-catalogue.md).
 
     Transport: shared MSK (Kafka). **JSON Schema, no schema registry**; backward-compatibility
     enforced in CI. Topic naming: `loyalty.<context>.<event_type>.v<n>`.
+  license:
+    name: Apache License 2.0
+    url: https://github.com/batnam/rochallor-loyalty/blob/main/LICENSE
   contact:
-    name: Loyalty Platform — 
+    name: Rochallor Loyalty Platform
+    url: https://github.com/batnam/rochallor-loyalty/issues
 defaultContentType: application/json
 
 servers:
@@ -24,7 +31,7 @@ servers:
 
 channels:
   loyalty.earning.points_earned.v1:
-    description: Emitted once per Earn Event after the Earned Ledger entries are written (Arch §4.6.1).
+    description: One logical event per program with a non-empty Core receipt. Deduplicate broker redeliveries by eventId.
     parameters:
       memberId:
         $ref: '#/components/parameters/memberId'
@@ -71,14 +78,14 @@ components:
               totalQualifyingDelta:
                 type: integer
                 format: int64
-                description: Sum of qualifying_delta across all entries written for this Earn Event.
+                description: Sum of qualifying_delta across the posted entries for this program.
               totalRedeemableDelta:
                 type: integer
                 format: int64
               entryIds:
                 type: array
                 items: { type: integer, format: int64 }
-                description: point_ledger.entry_id values written (one per matching rule).
+                description: point_ledger.entry_id values written (one per posted grant).
               sourceEventId:
                 type: string
                 description: Originating EarnEvent eventId (idempotency lineage).
@@ -111,7 +118,7 @@ components:
         programId:
           type: integer
           format: int64
-          description: Always present from v1 even though only one Program is seeded.
+          description: Program of the committed grant. Different targets can share sourceEventId.
         schemaVersion:
           type: integer
           example: 1

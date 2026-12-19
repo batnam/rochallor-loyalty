@@ -1,27 +1,24 @@
-openapi: 3.0.3
+openapi: 3.1.0
 info:
   title: loyalty-earning — Internal API
   version: '0.1.0'
   x-api-tier: internal
   description: |
-    **Internal service-to-service API.** Not exposed at the AWS API Gateway edge. Reached only
-    from inside the Loyalty EKS cluster over **mTLS**. Caller identity is the service mTLS
-    certificate; per-end-user AuthZ is the **BFF's** job — when `loyalty-admin-bff` calls this
-    surface it has already validated the employee JWT and BEP role.
+    Internal routes for trusted services. The isolated lab uses HTTP. A bank deployment
+    must protect service identity and restrict direct access to administrative routes.
 
     This spec documents the surface that `loyalty-earning` exposes per
     [L3 §6](../../c4/level-3-loyalty-earning.md#6-external-edges-re-exposed-from-l2):
     the **Earn Source registry** and **Earning Rule** authoring / dry-run / activation operations.
 
-    Hot-path Kafka topics (`loyalty.earn.translated.v1` in, `loyalty.earning.PointsEarned` out)
-    are out of scope here — they live in
-    [`docs/asyncapi/loyalty-earning.yaml`](../../asyncapi/loyalty-earning.yaml). The only sync
-    outbound call this service makes is `POST /ledger/earn` on `loyalty-core` — see
-    [`internal/loyalty-core.yaml`](loyalty-core.yaml).
+    The translated customer event drives historical member lookup, target selection and
+    POST /ledger/earn-events in Core. For an empty target set, acknowledge the source at
+    POST /ledger/earn-events/no-targets. Only targets with a posted entry emit PointsEarned
+    on loyalty.earning.points_earned.v1.
 
-    **Rule activation is approval-gated:** `PATCH /rules/{ruleId}` with `status=ACTIVE`
-    is not idempotent — it raises an `ApprovalRequest` of type `RULE_ACTIVATION` and only applies
-    on `confirm`. `ARCHIVED` applies directly.
+    The Admin BFF opens an approval for a draft. Core calls this internal endpoint
+    after a verified decision. It sends approvalRequestId, expectedVersion and a public
+    reference. A retry can check activationRequestId on the target. Archive is separate.
   contact:
     name: Loyalty Platform — 
 
@@ -159,7 +156,9 @@ paths:
               required: [status]
               properties:
                 status: { type: string, enum: [ACTIVE, ARCHIVED] }
-                bepApprovalRef: { type: string, nullable: true, description: 'Required when `status=ACTIVE` (proof BEP approved the activation).' }
+                bepApprovalRef: { type: [string, 'null'], description: Reference from Core for the approved change. }
+                approvalRequestId: { type: [integer, 'null'], format: int64 }
+                expectedVersion: { type: [integer, 'null'], description: Draft version captured by Core. }
       responses:
         '200':
           description: Updated.
@@ -213,10 +212,11 @@ components:
         earnSourceId:   { type: integer, format: int64 }
         dslJson:        { type: object, additionalProperties: true }
         version:        { type: integer }
+        activationRequestId: { type: [integer, 'null'], format: int64 }
         status:         { type: string, enum: [DRAFT, ACTIVE, ARCHIVED] }
-        effectiveFrom:  { type: string, format: date-time, nullable: true }
-        effectiveTo:    { type: string, format: date-time, nullable: true }
-        campaignId:     { type: integer, format: int64, nullable: true }
+        effectiveFrom:  { type: [string, 'null'], format: date-time }
+        effectiveTo:    { type: [string, 'null'], format: date-time }
+        campaignId:     { type: [integer, 'null'], format: int64 }
         createdAt:      { type: string, format: date-time }
         updatedAt:      { type: string, format: date-time }
 
@@ -226,9 +226,9 @@ components:
       properties:
         earnSourceId:   { type: integer, format: int64 }
         dslJson:        { type: object, additionalProperties: true, description: 'Constrained JSON DSL.' }
-        effectiveFrom:  { type: string, format: date-time, nullable: true }
-        effectiveTo:    { type: string, format: date-time, nullable: true }
-        campaignId:     { type: integer, format: int64, nullable: true }
+        effectiveFrom:  { type: [string, 'null'], format: date-time }
+        effectiveTo:    { type: [string, 'null'], format: date-time }
+        campaignId:     { type: [integer, 'null'], format: int64 }
 
     DryRunReport:
       type: object

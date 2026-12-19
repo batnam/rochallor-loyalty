@@ -1,4 +1,7 @@
 asyncapi: '2.6.0'
+id: https://github.com/batnam/rochallor-loyalty/blob/main/docs/asyncapi/loyalty-core.yaml
+tags:
+  - name: loyalty-core
 info:
   title: loyalty-core — Domain Events
   version: '0.1.0'
@@ -7,12 +10,20 @@ info:
     operation describes a message this application emits (AsyncAPI 2.x client-centric
     convention). `loyalty-core` also *consumes* `loyalty.member.lifecycle.v1` and
     `loyalty.payment.reversed.v1` (core-driven clawback); consumption is mapped in
-    [`docs/event-catalogue.md`](../event-catalogue.md).
+    [Event catalogue](../supporting-artifacts/event-catalogue.md).
+
+    These are logical notification contracts. The local relay also uses loyalty.ledger.v1
+    and loyalty.member.v1. Check the deployment routing before subscribing to a dedicated
+    notification. Core consumes loyalty.fraud.alert.v1 to build scoped alert projections.
 
     Transport: shared MSK (Kafka). **JSON Schema, no schema registry**; backward-compat enforced
     in CI. Topic naming: `loyalty.<context>.<event_type>.v<n>`.
+  license:
+    name: Apache License 2.0
+    url: https://github.com/batnam/rochallor-loyalty/blob/main/LICENSE
   contact:
-    name: Loyalty Platform — 
+    name: Rochallor Loyalty Platform
+    url: https://github.com/batnam/rochallor-loyalty/issues
 defaultContentType: application/json
 
 servers:

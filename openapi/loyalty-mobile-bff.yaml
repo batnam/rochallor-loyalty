@@ -7,14 +7,15 @@ info:
     via AWS API Gateway under `/api/loyalty/mobile/*`. Aggregates `loyalty-core`,
     `loyalty-redemption`, and `loyalty-campaign` (Arch §4.2.2).
 
-    **Auth:** the RDB Authentication Service verifies the customer token and injects the customer
-    identity into the request before it reaches the BFF (Arch §7.1). The BFF does no token handling;
-    requests are keyed by `customerId` (the Host Bank customer identifier) — Loyalty's internal `memberId`
-    is never exposed at this edge.
+    When bank IAM is enabled, only the v2 customer routes are authorized. Supply a Bearer
+    credential and exactly one X-Identity-Source and X-External-Customer-Id header. Both
+    values must match the verified customer. Program access and ownership are checked before
+    returning redemption status. Legacy CIF query and body examples apply to the local
+    compatibility deployment. A customer can have different member IDs in several programs.
 
-    **Multi-Program:** every Points-bearing payload carries a non-null
-    `programId` (+ `programCode`) from v1. Mobile v1 reads but does not render it (one Program
-    seeded); Mobile v2 switches behaviour on it. Program-scoped paths take `{programId}`.
+    In the protected lab every cashback order needs X-Step-Up-Token for the selected account,
+    customer, program, reward revision, point cost, amount and currency. The bank must also
+    establish account ownership. Use the same Idempotency-Key for recovery.
 
     **Idempotency:** `POST /redemptions` requires an `Idempotency-Key` header; retries
     on poor connectivity must not create duplicate reservations.
@@ -39,6 +40,120 @@ tags:
     description: Live campaigns and sweepstakes entries.
 
 paths:
+  /v2/me/programs/{programId}/opt-in:
+    post:
+      operationId: optInExternalCustomer
+      summary: Enrol the customer identified by the gateway headers.
+      parameters:
+        - { $ref: '#/components/parameters/IdentitySource' }
+        - { $ref: '#/components/parameters/ExternalId' }
+        - { $ref: '#/components/parameters/ProgramId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tcsVersion]
+              properties:
+                tcsVersion: { type: integer, format: int32 }
+      responses:
+        '200':
+          description: Active enrolment.
+          content: { application/json: { schema: { $ref: '#/components/schemas/EnrolledProgram' } } }
+        '400': { description: Missing or invalid identity or conflicting numeric ID. }
+        '409': { description: Identity source mismatch. }
+        '401': { description: Missing or invalid credential when IAM is enabled. }
+        '403': { description: 'Customer, scope, account or proof rejected.' }
+  /v2/me/programs/{programId}/balance:
+    get:
+      operationId: externalCustomerBalance
+      summary: Read balances for a previously registered external customer.
+      parameters:
+        - { $ref: '#/components/parameters/IdentitySource' }
+        - { $ref: '#/components/parameters/ExternalId' }
+        - { $ref: '#/components/parameters/ProgramId' }
+      responses:
+        '200':
+          description: Current member balance.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Balance' } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '401': { description: Missing or invalid credential when IAM is enabled. }
+        '403': { description: 'Customer, scope, account or proof rejected.' }
+  /v2/me/programs/{programId}/transactions:
+    get:
+      tags: [Balance & History]
+      operationId: externalCustomerTransactions
+      summary: Paginated Point transaction history (Ledger entries) for a Program.
+      parameters:
+        - { $ref: '#/components/parameters/IdentitySource' }
+        - { $ref: '#/components/parameters/ExternalId' }
+        - { $ref: '#/components/parameters/ProgramId' }
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: Transaction page.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/LedgerEntry' }
+                  nextCursor: { type: string, nullable: true }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+        '403': { description: 'Customer, scope, account or proof rejected.' }
+  /v2/me/programs/{programId}/redemptions/{id}:
+    get:
+      operationId: externalRedemptionStatus
+      summary: Read a redemption belonging to this member and program.
+      parameters:
+        - { $ref: '#/components/parameters/IdentitySource' }
+        - { $ref: '#/components/parameters/ExternalId' }
+        - { $ref: '#/components/parameters/ProgramId' }
+        - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        '200':
+          description: Current outcome.
+          content: { application/json: { schema: { $ref: '#/components/schemas/RedemptionResult' } } }
+        '403': { description: Credential outside the requested scope. }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '401': { description: Missing or invalid credential when IAM is enabled. }
+  /v2/redemptions:
+    post:
+      operationId: redeemExternalCustomer
+      summary: Redeem with a gateway identity and an independent target account.
+      parameters:
+        - { $ref: '#/components/parameters/IdentitySource' }
+        - { $ref: '#/components/parameters/ExternalId' }
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { name: X-Step-Up-Token, in: header, description: Required for cashback with IAM enabled., schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [programId, rewardId]
+              properties:
+                programId: { type: integer, format: int64 }
+                rewardId: { type: integer, format: int64 }
+                accountNumber: { type: string, description: Required for cashback. }
+      responses:
+        '200':
+          description: Terminal outcome.
+          content: { application/json: { schema: { $ref: '#/components/schemas/RedemptionResult' } } }
+        '202':
+          description: Poll status by program and redemption ID. RECONCILING is exposed as PENDING.
+          content: { application/json: { schema: { $ref: '#/components/schemas/RedemptionResult' } } }
+        '400': { description: Invalid or conflicting identity. }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: Conflicting key or ineligible redemption. }
+        '401': { description: Missing or invalid credential when IAM is enabled. }
+        '403': { description: 'Customer, scope, account or proof rejected.' }
   /me/programs:
     get:
       tags: [Programs]
@@ -73,7 +188,7 @@ paths:
               type: object
               required: [customerId, tcsVersion]
               properties:
-                customerId: { type: integer, format: int64, description: 'Host Bank customer identifier (CIF), supplied by the request (gateway Auth Service injects it after verifying the token); the edge never uses Loyalty memberId.' }
+                customerId: { type: integer, format: int64, minimum: 0, description: 'Host Bank customer identifier (CIF), supplied by the request (gateway Auth Service injects it after verifying the token); the edge never uses Loyalty memberId.' }
                 tcsVersion: { type: integer, description: T&Cs version being accepted. }
       responses:
         '200':
@@ -115,7 +230,7 @@ paths:
               type: object
               required: [customerId, tcsVersion]
               properties:
-                customerId: { type: integer, format: int64, description: 'Host Bank customer identifier (CIF), supplied by the request (gateway Auth Service injects it after verifying the token); the edge never uses Loyalty memberId.' }
+                customerId: { type: integer, format: int64, minimum: 0, description: 'Host Bank customer identifier (CIF), supplied by the request (gateway Auth Service injects it after verifying the token); the edge never uses Loyalty memberId.' }
                 tcsVersion: { type: integer }
       responses:
         '200':
@@ -246,20 +361,16 @@ paths:
       operationId: redeem
       summary: Redeem a reward (two-phase; sync or async fulfillment).
       description: |
-        Initiates redemption (Arch §4.6.2/§4.6.3). Sync adapters (cashback, internal voucher,
-        sweepstakes entry) return `200` with `status=COMPLETED`; async adapters (3rd-party voucher)
-        return `202` with `status=PENDING` — poll `GET /redemptions/{id}`.
-
-        **Step-up:** high-value redemptions (e.g. cashback > USD 50, configurable per Program)
-        require a transaction-PIN step-up token in `X-Step-Up-Token`; absent/invalid → `403`
-        with code `STEP_UP_REQUIRED` (Arch §7.1).
+        Legacy compatibility endpoint. With bank IAM enabled use POST /v2/redemptions instead.
+        Terminal outcomes use HTTP 200. Pending cashback and asynchronous vouchers use 202.
+        Retain the original idempotency key on retry and poll the same order.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
         - name: X-Step-Up-Token
           in: header
           required: false
           schema: { type: string }
-          description: Transaction-PIN step-up token for high-value redemptions.
+          description: Forwarded legacy header. Protected cashback requires the v2 route and a bound proof.
       requestBody:
         required: true
         content:
@@ -268,16 +379,17 @@ paths:
               type: object
               required: [customerId, programId, rewardId]
               properties:
-                customerId: { type: integer, format: int64, description: 'Host Bank customer identifier (CIF) — whose points are spent and whose CASA the disbursement is credited to. Supplied by the Mobile App; the edge never uses Loyalty memberId.' }
+                customerId: { type: integer, format: int64, minimum: 0, description: 'Host Bank customer identifier (CIF) — whose points are spent and whose CASA the disbursement is credited to. Supplied by the Mobile App; the edge never uses Loyalty memberId.' }
                 accountNumber: { type: string, nullable: true, description: 'Target CASA the customer picked for a cashback credit (one CIF may own several). Required for cashback rewards; null otherwise.' }
                 programId: { type: integer, format: int64 }
                 rewardId: { type: integer, format: int64 }
       responses:
         '200':
-          description: Synchronous fulfillment completed.
+          description: Terminal result. Check status for COMPLETED or FAILED.
           content: { application/json: { schema: { $ref: '#/components/schemas/RedemptionResult' } } }
         '202':
-          description: Asynchronous fulfillment accepted; poll for completion.
+          description: Processing. Poll the redemption ID. PENDING includes an unresolved payout.
+            Use the same key and account on retry.
           content: { application/json: { schema: { $ref: '#/components/schemas/RedemptionResult' } } }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
@@ -340,19 +452,28 @@ components:
     customerJwt:
       type: http
       scheme: bearer
-      bearerFormat: JWT
-      description: Customer JWT from RDB Authentication Service (Keycloak), retail-banking realm.
+      description: Customer bearer verified through bank IAM. The synthetic provider issues opaque tokens.
 
   parameters:
+    IdentitySource:
+      name: X-Identity-Source
+      in: header
+      required: true
+      schema: { type: string, pattern: '^[A-Z][A-Z0-9_]{0,31}$' }
+    ExternalId:
+      name: X-External-Customer-Id
+      in: header
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 128 }
+      description: Original bank customer identifier. Preserve leading zeros.
     CustomerIdQuery:
       name: customerId
       in: query
       required: true
-      schema: { type: integer, format: int64 }
+      schema: { type: integer, format: int64, minimum: 0 }
       description: >-
-        The Host Bank customer identifier (CIF) whose data is read. Supplied by the Mobile App; the
-        gateway Authentication Service verifies it against the token before the request reaches the BFF.
-        The edge never uses Loyalty's internal memberId.
+        Numeric customer identifier for the compatibility fixture. Core resolves the
+        member independently for each program. This route is disabled under bank IAM.
     ProgramId:
       name: programId
       in: path
@@ -387,7 +508,7 @@ components:
 
   responses:
     Unauthorized:
-      description: Missing or invalid JWT.
+      description: Missing or invalid bearer credential.
       content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
     NotFound:
       description: Resource not found or not visible to this member.
