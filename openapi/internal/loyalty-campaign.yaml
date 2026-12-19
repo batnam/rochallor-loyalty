@@ -202,6 +202,31 @@ paths:
           description: 'Drawing closed, outside entry window, or already drawn.'
           content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
+  /members/{memberId}/programs/{programId}/drawing-entries:
+    get:
+      tags: [Entries]
+      operationId: listMemberDrawingEntries
+      x-internal: true
+      summary: List a member's entries with winner status in newest-first order.
+      parameters:
+        - { name: memberId, in: path, required: true, schema: { type: integer, format: int64 } }
+        - $ref: '#/components/parameters/ProgramId'
+      responses:
+        '200':
+          description: Entries in this program.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    entryId: { type: integer, format: int64 }
+                    drawingId: { type: integer, format: int64 }
+                    campaignId: { type: integer, format: int64 }
+                    isWinner: { type: boolean }
+                    drawnAt: { type: string, format: date-time, nullable: true }
+
   /drawings/{drawingId}/winners:
     get:
       tags: [Drawings]
@@ -322,6 +347,7 @@ components:
     WinnerRecord:
       type: object
       properties:
+        winnerId:     { type: integer, format: int64 }
         drawingId:    { type: integer, format: int64 }
         memberId:     { type: integer, format: int64 }
         winnerIndex:  { type: integer }

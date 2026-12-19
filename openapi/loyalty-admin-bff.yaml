@@ -114,9 +114,9 @@ paths:
       operationId: createApprovalRequest
       summary: Raise a change for BEP approval (manual adjustment or economic config activation).
       description: |
-        Loyalty persists the proposed change as `PENDING` and returns a `requestId`; the bank's **BEP
-        Approval Workflow** routes it per its Job Roles, 4-eyes, and caps. Loyalty does **not**
-        enforce roles or caps. `type` selects the change kind; `payload` carries the change body.
+        A CS maker can submit an adjustment. A campaign manager can request activation of a
+        draft rule or reward. Core records the maker and returns a pending request for BEP.
+        TIER_CHANGE and TCS_VERSION are reserved for future workflows and currently return HTTP 400.
       requestBody:
         required: true
         content:
@@ -131,7 +131,7 @@ paths:
                 payload:
                   type: object
                   additionalProperties: true
-                  description: 'Change-specific body. ADJUSTMENT: {memberId, programId, qualifyingDelta, redeemableDelta, reason, caseReference}.'
+                  description: 'Provide memberId, programId, reason and an adjustment delta, or the ruleId or rewardId of a draft.'
       responses:
         '201':
           description: Approval request created (PENDING).
@@ -166,10 +166,10 @@ paths:
       operationId: confirmApprovalRequest
       summary: Apply or reject a request on BEP's approval decision.
       description: |
-        Called by BEP's Approval Workflow on decision. On `APPROVED`, Loyalty applies the change atomically
-        (writes the `Adjusted` ledger entry / activates the rule / …) and stores `bepApprovalRef`; on `REJECTED`
-        it records the rejection and applies nothing. **Idempotent on `requestId`.** The caller is authenticated
-        by mTLS service identity **and** a verifiable BEP approval assertion (the hardened confirm seam).
+        Requires the checker role and a different operator from the maker. The deployment gateway
+        must verify the BEP assertion. Local Compose trusts the supplied identity and reference.
+        Approval posts the adjustment in Core or activates the draft in the owning service.
+        Rejection leaves the ledger and draft unchanged. Repeating the same decision is idempotent.
       parameters: [ { $ref: '#/components/parameters/RequestId' } ]
       requestBody:
         required: true
@@ -189,7 +189,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '409':
-          description: Not in PENDING state (already applied/rejected).
+          description: Conflicting decision, same maker and checker, or target archived before approval.
           content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
   /programs/{programId}/earn-sources:
@@ -270,7 +270,7 @@ paths:
             schema:
               type: object
               properties:
-                eventReplayWindow: { type: string, description: 'e.g. P30D (ISO-8601 duration) or an explicit date range.' }
+                eventReplayWindow: { type: string, description: 'Positive ISO-8601 duration such as P30D or two ISO instants separated by a slash.' }
       responses:
         '200':
           description: Simulation result.
@@ -303,8 +303,13 @@ paths:
                 status: { type: string, enum: [ACTIVE, ARCHIVED] }
       responses:
         '200':
-          description: Updated.
+          description: Archived.
           content: { application/json: { schema: { $ref: '#/components/schemas/EarningRule' } } }
+        '202':
+          description: Activation pending a BEP decision.
+          content: { application/json: { schema: { $ref: '#/components/schemas/ApprovalRequest' } } }
+        '409':
+          description: Only a draft can be submitted for activation.
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
@@ -371,7 +376,7 @@ paths:
       tags: [Rewards]
       operationId: updateRewardStatus
       summary: Activate or archive a Reward.
-      description: Activation (→ ACTIVE) and `point_cost` changes are economic and **approval-gated** — they raise an `ApprovalRequest` of type `REWARD_CHANGE` and apply on `confirm`. `ARCHIVED` applies directly.
+      description: Activation raises a REWARD_CHANGE request for BEP confirmation. Archiving applies directly. This endpoint accepts status changes only.
       parameters: [ { $ref: '#/components/parameters/RewardId' } ]
       requestBody:
         required: true
@@ -384,8 +389,13 @@ paths:
                 status: { type: string, enum: [ACTIVE, ARCHIVED] }
       responses:
         '200':
-          description: Updated.
+          description: Archived.
           content: { application/json: { schema: { $ref: '#/components/schemas/AdminReward' } } }
+        '202':
+          description: Activation pending a BEP decision.
+          content: { application/json: { schema: { $ref: '#/components/schemas/ApprovalRequest' } } }
+        '409':
+          description: Only a draft can be submitted for activation.
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
@@ -640,7 +650,7 @@ components:
 
     ApprovalRequest:
       type: object
-      description: A proposed change Loyalty raised for BEP approval. No maker/checker — BEP owns that.
+      description: A change submitted to BEP for an independent decision.
       properties:
         requestId: { type: integer, format: int64 }
         type: { type: string, enum: [ADJUSTMENT, RULE_ACTIVATION, REWARD_CHANGE, TIER_CHANGE, TCS_VERSION] }

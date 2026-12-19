@@ -66,12 +66,12 @@ channels:
     description: |
       Velocity-anomaly fraud alert derived from the translated earn stream (degraded-availability feature).
       Customer-scoped — the Velocity Anomaly consumer reads the customer-scoped `loyalty.earn.translated.v1`,
-      so it detects and alerts per `customerId`; `loyalty-admin-bff` resolves the Member for display.
+      so it detects and alerts per `customerId`. Core resolves memberships for display in the Admin BFF.
     parameters:
       customerId: { $ref: '#/components/parameters/customerId' }
     subscribe:
       operationId: emitFraudAlert
-      summary: Bridge publishes; loyalty-admin-bff (Fraud Ops) subscribes.
+      summary: Bridge publishes to Core for the Fraud Ops read API.
       message:
         $ref: '#/components/messages/FraudAlert'
 
@@ -153,7 +153,7 @@ components:
           - type: object
             required: [customerId, anomalyType, detectedAt]
             properties:
-              customerId: { type: integer, format: int64, description: 'Member resolution for display happens in loyalty-admin-bff.' }
+              customerId: { type: integer, format: int64, description: 'Core resolves this customer to enrolled members.' }
               anomalyType: { type: string, example: EARN_VELOCITY_SPIKE }
               windowDays: { type: integer, example: 30 }
               observedRate: { type: number }

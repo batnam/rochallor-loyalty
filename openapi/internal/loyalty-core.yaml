@@ -111,7 +111,8 @@ paths:
         Called by the Saga after the Fulfillment Adapter returns `SUCCESS`. Single transaction:
         transition reservation to `COMMITTED`, insert immutable `Redeemed` Ledger entry, finalise
         balance projection, enqueue outbox for `loyalty.ledger.PointsRedeemed`. Idempotent on
-        `reservationId` — a second commit returns the original entry.
+        `reservationId`. A repeat returns the same ledgerEntryId. A tier boost includes a
+        qualifying-only grant in this transaction. Expired holds cannot be committed.
       parameters:
         - $ref: '#/components/parameters/ReservationId'
       requestBody:
@@ -122,17 +123,18 @@ paths:
               type: object
               required: [externalRef]
               properties:
+                qualifyingDelta: { type: integer, format: int64, minimum: 1, nullable: true, description: 'Tier boost only.' }
                 externalRef: { type: string, description: 'Adapter outcome reference (e.g. PaymentHub disbursement ID, voucher SKU).' }
       responses:
         '200':
           description: Committed.
-          content: { application/json: { schema: { $ref: '#/components/schemas/LedgerEntry' } } }
+          content: { application/json: { schema: { $ref: '#/components/schemas/Reservation' } } }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404':
           description: Reservation not found.
           content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
         '409':
-          description: Not in HELD state (already committed / released / expired).
+          description: Released or expired reservation.
           content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
   /reservations/{reservationId}/release:
@@ -166,6 +168,120 @@ paths:
           description: Not in HELD state.
           content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
+  /members/lookup:
+    get:
+      tags: [Projections]
+      operationId: lookupMember
+      summary: Resolve a bank customer to a membership within the requested program.
+      parameters:
+        - { name: programId, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: customerId, in: query, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        '200':
+          description: Resolved membership.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  memberId: { type: integer, format: int64 }
+                  programId: { type: integer, format: int64 }
+                  status: { type: string }
+                  earnMultiplier: { type: number }
+        '404': { description: No matching membership. }
+
+  /members/{memberId}/programs/{programId}/ledger:
+    get:
+      tags: [Projections]
+      operationId: listMemberLedger
+      summary: Newest entries first. Mobile removes operator and internal reference fields.
+      parameters:
+        - $ref: '#/components/parameters/MemberId'
+        - $ref: '#/components/parameters/ProgramId'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Ledger page.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nextCursor: { type: string, nullable: true }
+                  items:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: '#/components/schemas/ProgramRef'
+                        - type: object
+                          properties:
+                            entryId: { type: integer, format: int64 }
+                            entryType: { type: string }
+                            qualifyingDelta: { type: integer, format: int64 }
+                            redeemableDelta: { type: integer, format: int64 }
+                            sourceRef: { type: string }
+                            reason: { type: string, nullable: true }
+                            createdAt: { type: string, format: date-time }
+                            expiresAt: { type: string, format: date-time, nullable: true }
+                            makerUserId: { type: string, nullable: true }
+                            checkerUserId: { type: string, nullable: true }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /members/{memberId}/programs/{programId}/expiring-points:
+    get:
+      tags: [Projections]
+      operationId: listExpiringCohorts
+      summary: Unspent points ordered by upcoming expiry.
+      parameters:
+        - $ref: '#/components/parameters/MemberId'
+        - $ref: '#/components/parameters/ProgramId'
+      responses:
+        '200':
+          description: Upcoming expiries.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    amount: { type: integer, format: int64 }
+                    expiresAt: { type: string, format: date-time }
+
+  /fraud/alerts:
+    get:
+      tags: [Projections]
+      operationId: listFraudAlerts
+      summary: Read the Bridge velocity alerts matched to members at ingestion.
+      parameters:
+        - { name: programId, in: query, schema: { type: integer, format: int64 } }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Alert page ordered by descending alert ID.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nextCursor: { type: string, nullable: true }
+                  items:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: '#/components/schemas/ProgramRef'
+                        - type: object
+                          properties:
+                            alertId: { type: integer, format: int64 }
+                            memberId: { type: integer, format: int64 }
+                            anomalyType: { type: string }
+                            observedRate: { type: number }
+                            threshold: { type: number }
+                            detectedAt: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
   /members/{memberId}/programs/{programId}/projection:
     get:
       tags: [Projections]
@@ -197,6 +313,15 @@ components:
         internal hops — the caller acts as itself, not on behalf of any user.
 
   parameters:
+    Cursor:
+      name: cursor
+      in: query
+      description: Use nextCursor from the previous page.
+      schema: { type: string }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
     MemberId:
       name: memberId
       in: path
@@ -280,6 +405,8 @@ components:
         points:        { type: integer, format: int64 }
         status:        { type: string, enum: [HELD, COMMITTED, RELEASED, EXPIRED] }
         expiresAt:     { type: string, format: date-time }
+        ledgerEntryId: { type: integer, format: int64, nullable: true }
+        externalRef:   { type: string, nullable: true }
 
     MemberProjection:
       allOf:
@@ -290,6 +417,12 @@ components:
             redeemableBalance:  { type: integer, format: int64 }
             qualifyingBalance:  { type: integer, format: int64 }
             tierCode:           { type: string, nullable: true }
+            tierOrdinal:        { type: integer, nullable: true }
+            effectiveRedeemableBalance: { type: integer, format: int64 }
+            eligibilityStatus:  { type: string, enum: [ELIGIBLE, INELIGIBLE] }
+            tcsVersionAccepted: { type: integer, nullable: true }
+            pointsToNextTier:   { type: integer, format: int64, nullable: true }
+            progressPercent:    { type: number, format: float }
             status:             { type: string, enum: [ACTIVE, SUSPENDED_TCS, OPTED_OUT, CLOSED] }
             asOf:               { type: string, format: date-time }
 
