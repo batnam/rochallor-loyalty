@@ -8,7 +8,7 @@ info:
     The isolated lab uses HTTP. Partner deployments must protect these internal routes and authenticate
     service callers. Do not publish them at the customer edge.
 
-    Earning resolves historical targets and submits one complete receipt per event and program.
+    Earning resolves historical targets and submits one receipt per event and program, optionally in additive stages.
     Zero grants and a customer with no eligible program have separate acknowledgements.
     The legacy single-entry API cannot reconstruct a multi-rule grant. Protected cashback holds
     stay reserved during reconciliation. A conflicting reuse of an idempotency key can return 409.
@@ -35,6 +35,133 @@ tags:
     description: 'Internal-only. Read-side member balance / tier projection for Eligibility checks before a reserve.'
 
 paths:
+  /programs/{programId}/workflows:
+    put:
+      operationId: configureRuleWorkflowCore
+      summary: Set the route for new rule activation proposals.
+      description: |
+        Only RULE_ACTIVATION is routed. OFF leaves new cases with the ordinary
+        approval process. OBSERVE mirrors a decision. COORDINATE needs the release
+        gate and a MATCHED observation of an APPLIED request for this bank and
+        program. PAUSED blocks new proposals. Existing cases keep their route.
+      parameters:
+        - { $ref: '#/components/parameters/ProgramId' }
+        - { name: X-Service-Key, in: header, required: true, schema: { type: string } }
+        - { name: X-Actor-Id, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mode, owner, version]
+              properties:
+                mode: { type: string, enum: ['OFF', OBSERVE, COORDINATE, PAUSED] }
+                owner: { type: string, enum: [ROCHALLOR, BPM] }
+                version: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Route audited for this Program. Existing cases keep their owner.
+          content:
+            application/json:
+              schema: { type: object }
+        '403': { description: Missing grant or wrong scope. }
+        '400': { description: INVALID_ROUTE for missing mode or owner or nonpositive version. }
+        '409': { description: OBSERVATION_REQUIRED if the coordination gate or matching observation is missing. }
+  /programs/{programId}/workflows/{requestId}:
+    get:
+      operationId: inspectRuleWorkflowCore
+      summary: Inspect a scoped rule approval and its pinned workflow.
+      description: |
+        The decision comes from Core. State tracks the provider reconciliation.
+        A timer can mark an open case overdue but cannot authorize activation.
+      parameters:
+        - { $ref: '#/components/parameters/ProgramId' }
+        - { name: X-Service-Key, in: header, required: true, schema: { type: string } }
+        - { name: requestId, in: path, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        '200':
+          description: Owner, version, request, step, decision, instance, reconciliation error and overdue flag.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RuleWorkflowCase' }
+        '403': { description: Missing grant or wrong scope. }
+        '404': { description: 'NO_WORKFLOW when no case is linked for the bank, program and request.' }
+  /programs/{programId}/expiry-conversions:
+    parameters:
+      - { $ref: '#/components/parameters/ProgramId' }
+    post:
+      parameters:
+        - { name: X-Actor-Id, in: header, required: true, schema: { type: string } }
+      operationId: proposeExpiryConversion
+      summary: Calculate remaining points and earlier expiry for one cohort, then request separate EXPIRY_CHANGE approval.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cohortId, months, graceDays]
+              properties:
+                cohortId: { type: integer, format: int64 }
+                months: { type: integer, minimum: 1, maximum: 1200 }
+                graceDays: { type: integer, minimum: 1, maximum: 36500 }
+      responses:
+        '201': { description: 'requestId, cohortId, remaining, original, proposed, graceDays, approved, effectiveAt and applied.' }
+        '409': { description: Empty cohort or no earlier expiry possible. }
+  /programs/{programId}/expiry-conversions/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/ProgramId' }
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    get:
+      operationId: getExpiryConversion
+      summary: Inspect simulated impact and delivery, grace and application status by approval request id.
+      responses:
+        '200': { description: Original proposal with current status. }
+        '404': { description: Unknown request in this program. }
+  /programs/{programId}/expiry-conversions/{id}/notice:
+    parameters:
+      - { $ref: '#/components/parameters/ProgramId' }
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    post:
+      operationId: confirmExpiryNotice
+      summary: Trusted notifier acknowledges delivery after approval and starts calendar grace.
+      parameters:
+        - { name: X-Service-Key, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [receipt]
+              properties:
+                receipt: { type: string, maxLength: 128 }
+      responses:
+        '200': { description: Schedule with the original grace deadline even on retry. }
+        '403': { description: Not a configured notifier. }
+        '409': { description: Missing approval or conflicting receipt. }
+  /members/reverification:
+    post:
+      operationId: reverifyClosedCustomer
+      summary: Register fresh verification by the trusted identity service. The customer must still opt in.
+      parameters:
+        - { name: X-Service-Key, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [customerId, receipt, verifiedAt]
+              properties:
+                customerId: { type: integer, format: int64 }
+                verifiedAt: { type: string, format: date-time }
+                receipt: { type: string, maxLength: 128 }
+      responses:
+        '200': { description: Evidence recorded. A receipt dated before closure cannot reopen membership. }
+        '403': { description: Dedicated verification service credential required. }
+        '409': { description: Receipt conflict. }
   /members:
     get:
       operationId: findMembers
@@ -67,7 +194,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Member'
         '409':
-          description: Incompatible customer or membership state.
+          description: Incompatible customer or membership state including REVERIFICATION_REQUIRED after closure.
   /members/programs:
     get:
       operationId: getCustomerPrograms
@@ -161,8 +288,14 @@ paths:
                   $ref: '#/components/schemas/Approval'
     post:
       operationId: requestCoreApproval
-      summary: Record an adjustment or capture the current draft revision.
+      summary: Request an adjustment, rule activation, reward change or fact upgrade.
+      description: |
+        For RULE_ACTIVATION the optional key is scoped to the bank. Preserve
+        the actor, rule and expected revision on retry. Use the dedicated
+        expiry-conversions endpoint for an expiry proposal.
       parameters:
+      - { name: Idempotency-Key, in: header, schema: { type: string, pattern: '^[A-Za-z0-9_.:-]{1,128}$' } }
+      - { name: X-Expected-Version, in: header, schema: { type: integer } }
       - $ref: '#/components/parameters/Actor'
       requestBody:
         required: true
@@ -172,15 +305,15 @@ paths:
               $ref: '#/components/schemas/ApprovalCreate'
       responses:
         '201':
-          description: Record an adjustment or capture the current draft revision.
+          description: Approval recorded or original rule request returned on replay.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Approval'
         '400':
-          description: Missing target or adjustment details.
+          description: Missing target or adjustment details or INVALID_SUBMISSION for a malformed key.
         '409':
-          description: Target is no longer a draft.
+          description: 'Invalid target state, STALE_VERSION, SUBMISSION_CONFLICT or WORKFLOW_PAUSED.'
   /approval-requests/{id}:
     get:
       operationId: getCoreApproval
@@ -322,10 +455,10 @@ paths:
       tags: [Ledger]
       operationId: postEarnEvent
       x-internal: true
-      summary: Post the complete set of grants after caps, including an empty set.
+      summary: Post a capped receipt or finalize an earlier partial receipt.
       description: |
-        The eventId identifies the immutable v1 payment. Commit all grants, the receipt and
-        eligible waiting reversals together. Replay returns the same entries in grant order.
+        Each new receipt retains every earlier grant unchanged. Final receipts are immutable.
+        Refunds cover posted grants immediately and apply cumulatively to later grants. Replays return the original entries.
       requestBody:
         required: true
         content:
@@ -342,6 +475,7 @@ paths:
                 occurredAt: { type: string, format: date-time }
                 amount: { type: [number, 'null'], description: Original amount in v1 currency units. }
                 currency: { type: [string, 'null'] }
+                partial: { type: boolean, default: false, description: Supplements preserve existing grants and may append grants until final. Core applies refunds to partial grants and reconciles additions. }
                 targetPrograms:
                   type: array
                   description: Frozen list of eligible programs in ascending order. Omit for legacy singleton events.
@@ -354,10 +488,17 @@ paths:
                     type: object
                     required: [sourceRef, qualifyingDelta, redeemableDelta, proportional]
                     properties:
-                      sourceRef: { type: string, maxLength: 320, description: 'eventId:programId.memberId.ruleId or legacy eventId:ruleId' }
+                      sourceRef: { type: string, maxLength: 320, description: 'eventId:programId.memberId.ruleId or legacy eventId:ruleId, with an optional .index for multiple benefits' }
                       qualifyingDelta: { type: integer, format: int64, minimum: 0 }
                       redeemableDelta: { type: integer, format: int64, minimum: 0 }
                       proportional: { type: boolean, description: Allow proportional partial refunds for this rule. }
+                      expiryMonths: { type: integer, minimum: 1, maximum: 1200 }
+                      recovery:
+                        type: object
+                        properties:
+                          floorRedeemable: { type: boolean, default: false }
+                          floorQualifying: { type: boolean, default: false }
+                          restoreCap: { type: boolean, default: false }
       responses:
         '200':
           description: Committed entries or replay.
@@ -571,12 +712,63 @@ paths:
           description: Not in HELD state.
           content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
+  /members/enrollment:
+    get:
+      operationId: enrollmentWindow
+      summary: State at purchase and first later enrollment of a customer in a particular program.
+      parameters:
+        - { name: programId, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: customerId, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: occurredAt, in: query, required: true, schema: { type: string, format: date-time } }
+      responses:
+        '200':
+          description: Prior status and optional historical member. FIRST denotes no prior enrollment.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [prior]
+                properties:
+                  prior: { type: string }
+                  member: { type: [object, 'null'] }
+  /ledger/earn-events/close-enrollment:
+    post:
+      operationId: closeEnrollment
+      summary: Finish a split event after all outstanding candidates fail the enrollment window.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [eventId, excluded]
+              properties:
+                eventId: { type: string }
+                excluded: { type: array, items: { type: integer, format: int64 }, minItems: 1, uniqueItems: true }
+      responses:
+        '200': { description: Remaining targets closed and pending refunds checked. }
+        '409': { description: Supplied programs differ from outstanding targets. }
+  /reconciliation/recovery-shortfalls:
+    get:
+      operationId: listRecoveryShortfalls
+      summary: Outstanding qualifying and redeemable points by original grant.
+      parameters:
+        - { name: programId, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: after, in: query, schema: { type: integer, format: int64, default: 0 } }
+      responses:
+        '200':
+          description: Up to 100 records in increasing ID order.
+          content:
+            application/json:
+              schema: { type: array, items: { type: object, required: [id, eventId, reversalId, entryId, qualifying, redeemable] } }
+
   /members/earn-targets:
     get:
       tags: [Projections]
       operationId: activeEarnTargets
       summary: Memberships active at the event timestamp for effective deployment programs.
       parameters:
+        - { name: includeGaps, in: query, schema: { type: boolean, default: false }, description: Emit HISTORY_UNKNOWN for an unresolved program instead of rejecting the whole list. }
         - { name: customerId, in: query, required: true, schema: { type: integer, format: int64 } }
         - { name: occurredAt, in: query, required: true, schema: { type: string, format: date-time } }
       responses:
@@ -588,12 +780,14 @@ paths:
                 type: array
                 items:
                   type: object
-                  required: [memberId, programId, status, earnMultiplier]
+                  required: [programId, status]
                   properties:
-                    memberId: { type: integer, format: int64 }
+                    memberId: { type: [integer, 'null'], format: int64 }
                     programId: { type: integer, format: int64 }
-                    status: { type: string, enum: [ACTIVE] }
-                    earnMultiplier: { type: number }
+                    status: { type: string, enum: [ACTIVE, HISTORY_UNKNOWN] }
+                    earnMultiplier: { type: [number, 'null'] }
+                    tierCode: { type: [string, 'null'] }
+                    activeSince: { type: [string, 'null'], format: date-time }
         '409':
           description: Membership existed before history capture. Route to review.
           content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
@@ -618,6 +812,8 @@ paths:
                   programId: { type: integer, format: int64 }
                   status: { type: string }
                   earnMultiplier: { type: number }
+                  tierCode: { type: [string, 'null'] }
+                  activeSince: { type: [string, 'null'], format: date-time }
         '404': { description: No matching membership. }
 
   /members/{memberId}/programs/{programId}/ledger:
@@ -795,7 +991,7 @@ components:
       in: header
       required: true
       schema: { type: string, maxLength: 128 }
-      description: 'Stable key across replays of the same logical write. Required on every write.'
+      description: 'Stable key across replays of this operation.'
 
   responses:
     Identity:
@@ -817,6 +1013,27 @@ components:
       content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
   schemas:
+    RuleWorkflowCase:
+      type: object
+      required: [requestId, programId, mode, owner, definitionId, version, businessKey, state, decision, ruleId, revision, eventId, overdue]
+      properties:
+        requestId: { type: integer, format: int64 }
+        programId: { type: integer, format: int64 }
+        mode: { type: string, enum: [OBSERVE, COORDINATE] }
+        owner: { type: string, enum: [ROCHALLOR, BPM] }
+        definitionId: { type: string, example: loyalty-rule }
+        version: { type: integer, minimum: 1, description: Pinned workflow definition version. }
+        businessKey: { type: string, format: uuid }
+        instanceId: { type: [string, "null"] }
+        state: { type: string, enum: [QUEUED, STARTING, WAITING, MATCHED, REVIEW] }
+        decision: { type: string, enum: [PENDING, APPLYING, APPLIED, REJECTED, REVIEW] }
+        ruleId: { type: integer, format: int64 }
+        revision: { type: integer, description: Reviewed rule revision. }
+        policyVersion: { type: [string, "null"] }
+        eventId: { type: string, format: uuid }
+        stepExecution: { type: [string, "null"] }
+        error: { type: [string, "null"] }
+        overdue: { type: boolean }
     MemberState:
       type: string
       enum:
@@ -924,6 +1141,8 @@ components:
       enum:
       - ADJUSTMENT
       - RULE_ACTIVATION
+      - FACT_UPGRADE
+      - EXPIRY_CHANGE
       - REWARD_CHANGE
     ApprovalState:
       type: string
@@ -953,6 +1172,8 @@ components:
         ruleId:
           type: integer
           format: int64
+        upgradeId: { type: integer, format: int64 }
+        cohortId: { type: integer, format: int64 }
         rewardId:
           type: integer
           format: int64
@@ -978,6 +1199,12 @@ components:
             - properties:
                 type: { const: ADJUSTMENT }
                 payload: { $ref: '#/components/schemas/AdjustmentChange' }
+            - properties:
+                type: { const: FACT_UPGRADE }
+                payload:
+                  allOf:
+                    - $ref: '#/components/schemas/Change'
+                    - required: [upgradeId]
             - properties:
                 type: { const: RULE_ACTIVATION }
                 payload:
@@ -1035,6 +1262,7 @@ components:
         redeemableDelta:
           type: integer
           format: int64
+        requirements: { type: [object, "null"], readOnly: true, description: Pinned rule revision and policy fingerprint with approval levels and evidence type. }
         bepApprovalRef:
           type: [string, 'null']
           readOnly: true
@@ -1121,6 +1349,7 @@ components:
             redeemableBalance:  { type: integer, format: int64 }
             qualifyingBalance:  { type: integer, format: int64 }
             tierCode:           { type: [string, 'null'] }
+            tenureDays:         { type: integer, description: Calendar days since enrollment in the bank zone. }
             tierOrdinal:        { type: [integer, 'null'] }
             customerId:         { type: integer, format: int64 }
             tier:               { $ref: '#/components/schemas/TierRef' }

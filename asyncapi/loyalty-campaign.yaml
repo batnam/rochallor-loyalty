@@ -34,20 +34,20 @@ channels:
       drawingId: { $ref: '#/components/parameters/drawingId' }
     subscribe:
       operationId: emitDrawingCompleted
-      summary: loyalty-campaign publishes; notification-service subscribes.
+      summary: loyalty-campaign publishes for downstream consumers.
       message:
         $ref: '#/components/messages/DrawingCompleted'
 
   loyalty.campaign.winner_selected.v1:
     description: |
-      One event per selected winner, carrying the auditable seeded-RNG selection proof.
-      Prize fulfillment itself is a direct API call to loyalty-redemption (Arch §4.6.5),
-      not driven by this event.
+      One event per selected winner. The strategy determines the evidence
+      available. The current producer leaves prizeRewardId null and ends at
+      winner selection. Prize fulfillment requires a separate integration.
     parameters:
       memberId: { $ref: '#/components/parameters/memberId' }
     subscribe:
       operationId: emitWinnerSelected
-      summary: loyalty-campaign publishes; notification-service subscribes.
+      summary: loyalty-campaign publishes for downstream consumers.
       message:
         $ref: '#/components/messages/WinnerSelected'
 
@@ -60,7 +60,7 @@ channels:
       drawingId: { $ref: '#/components/parameters/drawingId' }
     subscribe:
       operationId: emitDrawingVoid
-      summary: loyalty-campaign publishes; notification-service subscribes.
+      summary: loyalty-campaign publishes for downstream consumers.
       message:
         $ref: '#/components/messages/DrawingVoid'
 
@@ -96,13 +96,6 @@ components:
               winnerMemberIds:
                 type: array
                 items: { type: integer, format: int64 }
-              prizes:
-                type: array
-                items:
-                  type: object
-                  properties:
-                    memberId: { type: integer, format: int64 }
-                    prizeRewardId: { type: integer, format: int64 }
               drawnAt: { type: string, format: date-time }
 
     WinnerSelected:
@@ -119,10 +112,10 @@ components:
               drawingId: { type: integer, format: int64 }
               campaignId: { type: integer, format: int64 }
               memberId: { type: integer, format: int64 }
-              prizeRewardId: { type: integer, format: int64, nullable: true }
+              prizeRewardId: { type: [integer, 'null'], format: int64 }
               selectionStrategy: { type: string, enum: [SEEDED_RNG, WEIGHTED, FIRST_N], description: 'Strategy used.' }
               winnerIndex: { type: integer, format: int64, description: "Winner's index into the entry set ordered by entry_id (arrival rank for FIRST_N)." }
-              seedHex: { type: string, nullable: true, description: 'Seed used (SEEDED_RNG/WEIGHTED); NULL for FIRST_N. With the HMAC secret + frozen entries/weights the draw is re-verifiable.' }
+              seedHex: { type: [string, 'null'], description: 'Seed used (SEEDED_RNG/WEIGHTED); NULL for FIRST_N. With the HMAC secret + frozen entries/weights the draw is re-verifiable.' }
               drawnAt: { type: string, format: date-time }
 
     DrawingVoid:
@@ -143,7 +136,6 @@ components:
   schemas:
     EventHeaders:
       type: object
-      required: [traceparent, source]
       properties:
         traceparent: { type: string }
         source: { type: string, example: loyalty-campaign }

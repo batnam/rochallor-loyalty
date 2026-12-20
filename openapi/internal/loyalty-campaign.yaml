@@ -17,11 +17,13 @@ info:
     has no inbound REST trigger. `loyalty.campaign.*` outbound events are documented in
     [`docs/asyncapi/loyalty-campaign.yaml`](../../asyncapi/loyalty-campaign.yaml).
 
-    **Campaign activation is approval-gated:** a Campaign that changes earning
-    multipliers is **economic** — `loyalty-admin-bff` raises a `TIER_CHANGE` / Campaign-activation
-    approval-request rather than calling `PATCH` directly with `status=ACTIVE`.
+    Admin BFF sends status changes directly. The internal service requires a
+    nonblank bepApprovalRef to move a campaign carrying multiplierRule to LIVE.
+    The Admin creation and transition payloads omit those internal fields.
+    Campaign metadata alone does not activate a bonus. Earning applies an
+    independently approved rule. Selection records winners and publishes events.
   contact:
-    name: Loyalty Platform — 
+    name: Loyalty Platform
 
 servers:
   - url: https://loyalty-campaign.loyalty.svc.cluster.local
@@ -114,7 +116,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
-          description: Illegal transition.
+          description: Illegal transition or missing approval reference for a multiplier campaign.
           content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
   /campaigns/{campaignId}/drawings:
@@ -173,8 +175,10 @@ paths:
       summary: 'T-13: record a Member entry into an open Drawing.'
       description: |
         Called by `loyalty-redemption`'s `SweepstakesAdapter` inside the Member's redemption Saga.
-        Idempotent on `idempotencyKey` (derived from the Saga key). Window-gated at the DB layer
-        via conditional INSERT — late entries fail atomically with `409`. See [L3 §3.2](../../c4/level-3-loyalty-campaign.md#32-entry--authoring-path).
+        Campaign locks the drawing before checking entry limits. A new entry
+        counts once regardless of selection weight. A retry with the same key,
+        drawing, member, saga and effective weight returns the recorded entry.
+        See [entry handling](../../c4/level-3-loyalty-campaign.md#32-entry-authoring-path).
       parameters: [ { $ref: '#/components/parameters/DrawingId' } ]
       requestBody:
         required: true
@@ -187,7 +191,7 @@ paths:
                 memberId:       { type: integer, format: int64 }
                 sagaId:         { type: integer, format: int64, description: 'Calling Saga ID (for audit linking).' }
                 idempotencyKey: { type: string, maxLength: 128 }
-                weight:         { type: [integer, 'null'], description: 'Per-entry weight for `WEIGHTED` selection (frozen at entry time).' }
+                weight:         { type: [integer, 'null'], description: 'Selection weight for WEIGHTED. Omitted and nonpositive values become one.' }
       responses:
         '200':
           description: Idempotent replay — same entry recorded.
@@ -198,7 +202,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
-          description: 'Drawing closed, outside entry window, or already drawn.'
+          description: 'DRAWING_CLOSED, ENTRY_BUDGET, MEMBER_ENTRY_LIMIT or IDEMPOTENCY_CONFLICT.'
           content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
   /members/{memberId}/programs/{programId}/drawing-entries:
@@ -321,6 +325,8 @@ components:
         drawAt:            { type: string, format: date-time }
         selectionStrategy: { type: string, enum: [SEEDED_RNG, WEIGHTED, FIRST_N] }
         winnersCount:      { type: integer, default: 1 }
+        entryBudget:       { type: [integer, 'null'] }
+        entriesPerMember:  { type: [integer, 'null'] }
         status:            { type: string, enum: [OPEN, CLOSED, VOID] }
 
     DrawingCreateRequest:
@@ -333,6 +339,9 @@ components:
         drawAt:            { type: string, format: date-time }
         selectionStrategy: { type: string, enum: [SEEDED_RNG, WEIGHTED, FIRST_N], default: SEEDED_RNG }
         winnersCount:      { type: integer, default: 1, minimum: 1 }
+        entryBudget:       { type: integer, minimum: 1, description: Must cover at least winnersCount. }
+        entriesPerMember:  { type: integer, minimum: 1 }
+        allowMultipleEntries: { type: boolean, description: Explicit false sets entriesPerMember to one. }
 
     DrawingEntry:
       type: object

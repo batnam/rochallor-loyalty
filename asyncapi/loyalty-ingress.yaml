@@ -21,7 +21,8 @@ info:
     Bridge validates the event, resolves the customer key through Core and forwards the
     canonical internal message. Invalid ingress is routed to the corresponding DLQ.
     Earning selects memberships by program and event time on bank profiles. Sending a
-    pre-enrollment purchase later or replaying it cannot confer retroactive eligibility.
+    pre-enrollment purchase later preserves the original eligibility check. The default
+    excludes it unless the bank and an approved policy allow a lookback.
     Send only the identifiers required by the selected JSON contract. Exclude PAN, account
     numbers, card digits, names and personal contact data. Do not include internal program or member IDs.
   license:
@@ -148,8 +149,8 @@ channels:
 
       The Bridge applies a **bank-uniform** `paymentType → earn_source` map (Loyalty-owned config):
       `BILL_PAYMENT→BILL_PAYMENT`; `FUND_TRANSFER`/`P2P_TRANSFER`/`QR_PAYMENT`→`FUND_TRANSFER`;
-      `TOPUP→TOPUP`; `OTHER` (and any unmapped canonical value) → `PAYMENT_COMPLETED` (inactive,
-      `EMIT_FALLBACK_AND_ALERT`). The canonical `paymentType` is **preserved on the EarnEvent payload**
+      `TOPUP→TOPUP`; `OTHER` (and any unmapped canonical value) → `PAYMENT_COMPLETED`
+      (no seeded Earn Source). The canonical `paymentType` is **preserved on the EarnEvent payload**
       so DSL rules under `FUND_TRANSFER` can discriminate (e.g. exclude `P2P_TRANSFER` to defend
       against self-transfer farming).
     parameters:
@@ -471,7 +472,7 @@ components:
             native transaction types onto this vocabulary. The Bridge routes it to an `earn_source`
             (bank-uniform map) and preserves it on the EarnEvent payload for DSL discrimination. A
             value outside this enum is a contract violation → DLQ; `OTHER` (and any canonical value not
-            in the routing map) routes to the inactive `PAYMENT_COMPLETED` fallback (EMIT_FALLBACK_AND_ALERT).
+            in the routing map) routes to `PAYMENT_COMPLETED`. The seed migration omits this fallback.
           enum: [BILL_PAYMENT, FUND_TRANSFER, P2P_TRANSFER, QR_PAYMENT, TOPUP, OTHER]
           example: "P2P_TRANSFER"
         billerCategory:

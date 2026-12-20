@@ -256,7 +256,8 @@ paths:
       x-internal: true
       summary: Update Reward status / pointCost / inventory.
       description: |
-        The public Admin PATCH accepts status only. Activation opens a REWARD_CHANGE request.
+        DRAFT pauses the current active revision with expectedVersion and an optional new price.
+        Existing orders retain their quote. Activation opens a REWARD_CHANGE request.
         Core applies the approved revision with its request ID. This internal contract also
         includes gated price changes and operational inventory updates. Archive applies directly.
       parameters: [ { $ref: '#/components/parameters/RewardId' } ]
@@ -267,7 +268,7 @@ paths:
             schema:
               type: object
               properties:
-                status:         { type: string, enum: [ACTIVE, ARCHIVED] }
+                status:         { type: string, enum: [DRAFT, ACTIVE, ARCHIVED] }
                 pointCost:      { type: [integer, 'null'], format: int64 }
                 inventoryTotal: { type: [integer, 'null'], format: int64 }
                 bepApprovalRef: { type: [string, 'null'], description: Reference from Core for the approved change. }
@@ -348,6 +349,7 @@ components:
         accountNumber: { type: [string, 'null'], description: 'Target CASA for a cashback credit (one CIF may own several). Required by the Cashback adapter; null for reward types that do not credit an account.' }
         programId: { type: integer, format: int64 }
         rewardId:  { type: integer, format: int64 }
+        rewardRevision: { type: integer, minimum: 1, default: 1, description: Stale quotes return 409 QUOTE_CHANGED before reservation. Original keys replay their accepted order. }
         externalIdentity: { type: boolean, default: false, description: 'Set by the v2 gateway to require external identity and account verification, including for a numeric CIF.' }
         stepUpToken: { type: [string, 'null'], description: 'Required for cashback with bank IAM enabled. Bound to the order details and caller.' }
 

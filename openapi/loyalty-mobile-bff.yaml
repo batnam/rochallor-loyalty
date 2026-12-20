@@ -62,9 +62,23 @@ paths:
           description: Active enrolment.
           content: { application/json: { schema: { $ref: '#/components/schemas/EnrolledProgram' } } }
         '400': { description: Missing or invalid identity or conflicting numeric ID. }
-        '409': { description: Identity source mismatch. }
+        '409': { description: Identity source mismatch or REVERIFICATION_REQUIRED after closure. }
         '401': { description: Missing or invalid credential when IAM is enabled. }
         '403': { description: 'Customer, scope, account or proof rejected.' }
+  /v2/me/programs/{programId}/opt-out:
+    post:
+      operationId: optOutExternalCustomer
+      summary: Leave an enrolled program using the existing gateway identity.
+      parameters:
+        - { $ref: '#/components/parameters/IdentitySource' }
+        - { $ref: '#/components/parameters/ExternalId' }
+        - { $ref: '#/components/parameters/ProgramId' }
+      responses:
+        '204': { description: Membership opted out. }
+        '401': { description: Missing or invalid credential when IAM is enabled. }
+        '403': { description: Customer or program outside granted scope. }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: A closed account requires reverification. }
   /v2/me/programs/{programId}/balance:
     get:
       operationId: externalCustomerBalance
@@ -122,6 +136,32 @@ paths:
         '403': { description: Credential outside the requested scope. }
         '404': { $ref: '#/components/responses/NotFound' }
         '401': { description: Missing or invalid credential when IAM is enabled. }
+  /v2/me/programs/{programId}/rewards:
+    get:
+      operationId: listExternalCustomerRewards
+      summary: List eligible rewards with the price and revision to confirm.
+      parameters:
+        - { $ref: '#/components/parameters/IdentitySource' }
+        - { $ref: '#/components/parameters/ExternalId' }
+        - { $ref: '#/components/parameters/ProgramId' }
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200':
+          description: Eligible rewards in ascending reward ID order.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/RewardSummary' }
+                  nextCursor: { type: string, nullable: true }
+        '400': { description: Invalid identity or page. }
+        '401': { description: Missing or invalid credential when IAM is enabled. }
+        '403': { description: Wrong identity or program. }
+        '404': { $ref: '#/components/responses/NotFound' }
   /v2/redemptions:
     post:
       operationId: redeemExternalCustomer
@@ -141,6 +181,7 @@ paths:
               properties:
                 programId: { type: integer, format: int64 }
                 rewardId: { type: integer, format: int64 }
+                rewardRevision: { type: integer, minimum: 1, default: 1, description: Revision of the price confirmed by the customer. }
                 accountNumber: { type: string, description: Required for cashback. }
       responses:
         '200':
@@ -151,7 +192,7 @@ paths:
           content: { application/json: { schema: { $ref: '#/components/schemas/RedemptionResult' } } }
         '400': { description: Invalid or conflicting identity. }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { description: Conflicting key or ineligible redemption. }
+        '409': { description: 'Conflicting key, ineligible redemption or QUOTE_CHANGED. Refresh the catalogue and confirm a changed price.' }
         '401': { description: Missing or invalid credential when IAM is enabled. }
         '403': { description: 'Customer, scope, account or proof rejected.' }
   /me/programs:
@@ -199,7 +240,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
-          description: Already enrolled.
+          description: REVERIFICATION_REQUIRED after account closure.
           content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
   /me/programs/{programId}/opt-out:
@@ -383,6 +424,7 @@ paths:
                 accountNumber: { type: string, nullable: true, description: 'Target CASA the customer picked for a cashback credit (one CIF may own several). Required for cashback rewards; null otherwise.' }
                 programId: { type: integer, format: int64 }
                 rewardId: { type: integer, format: int64 }
+                rewardRevision: { type: integer, minimum: 1, default: 1, description: Revision of the price confirmed by the customer. }
       responses:
         '200':
           description: Terminal result. Check status for COMPLETED or FAILED.
@@ -396,7 +438,7 @@ paths:
           description: Forbidden — step-up required or member ineligible / balance negative.
           content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
         '409':
-          description: Idempotency-Key already used with a different request, or inventory exhausted.
+          description: Conflicting key, exhausted inventory or QUOTE_CHANGED. Confirm the current price before a new order.
           content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
   /redemptions/{redemptionId}:
@@ -583,6 +625,7 @@ components:
             name: { type: string }
             rewardTypeCode: { type: string, example: CASHBACK }
             pointCost: { type: integer, format: int64 }
+            rewardRevision: { type: integer, minimum: 1 }
             inventoryRemaining: { type: integer, format: int64, nullable: true }
 
     Reward:

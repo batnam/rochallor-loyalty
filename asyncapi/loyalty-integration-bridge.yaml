@@ -11,15 +11,13 @@ info:
     fraud and fulfillment-resume channels. A `subscribe` operation describes a message
     this application emits (AsyncAPI 2.x client-centric convention).
 
-    The Bridge *consumes* canonical external channels (`paymenthub.*`, `corebank.*`,
-    `customer.closed.v1` — see [`external-consumed.yaml`](external-consumed.yaml); the
-    deployment-actual Kafka topic each channel binds to is configured in the Bridge alias
-    config)
-    plus its
-    own `loyalty.earn.translated.v1` (Velocity Anomaly). It translates `paymenthub.payment_reversed.v1`
-    into the canonical `loyalty.payment.reversed.v1` (no stream-join — clawback is core-driven).
-    The full producer→consumer map is in [Event catalogue](../supporting-artifacts/event-catalogue.md). The Bridge
-    has no RDS and no outbox (consume → translate → produce with an idempotent producer; integration-bridge L3 §5).
+    The Bridge consumes the five v1 channels and the v2 envelope in
+    [loyalty-ingress.yaml](loyalty-ingress.yaml). The bank adapter maps native events.
+    For v2 the Bridge looks up the source and external ID via Core, normalizes money
+    and validates the channel. Inspect `dlq-reason` on `loyalty.ingress.v2.dlq` for
+    INVALID_JSON, INVALID_ENVELOPE, IDENTITY_UNRESOLVED or INVALID_BUSINESS_FIELDS.
+    The Bridge also reads its translated earn stream for velocity detection. It has
+    no business database or outbox. See the [event catalogue](../supporting-artifacts/event-catalogue.md).
   license:
     name: Apache License 2.0
     url: https://github.com/batnam/rochallor-loyalty/blob/main/LICENSE
@@ -39,18 +37,10 @@ servers:
 channels:
   loyalty.earn.translated.v1:
     description: |
-      Canonical EarnEvent — the **vocabulary owned by Loyalty** for "something earnable happened".
-      Produced in v1 by `loyalty-integration-bridge` only, by **validating an Ingress Event**
-      (`loyalty.ingress.*` — see [`loyalty-ingress.yaml`](loyalty-ingress.yaml)) and **stamping the
-      canonical `source`**.
-      Future producers (Mobile BFF for engagement events; `loyalty-earning` scheduler for
-      state-derived synthetic events) will join later. The `source` field is a canonical
-      `earn_source_code` from the `loyalty-earning.earn_source` registry.
-
-      **Customer-scoped**: carries
-      `customerId`, keyed on `customerId`, with **no `memberId` and no `programId`** — the Bridge
-      resolves neither. `loyalty-earning` resolves `customerId → Member(s)` and broadcasts to every
-      enrolled Program.
+      Validated card, payment and deposit events carry a canonical source. The
+      payment fallback PAYMENT_COMPLETED has no seeded earning rule. The Kafka
+      key is customerId. Earning selects eligible memberships at event time in
+      bank profiles and uses current membership in compatibility mode.
     parameters:
       customerId: { $ref: '#/components/parameters/customerId' }
     subscribe:
@@ -60,7 +50,7 @@ channels:
         $ref: '#/components/messages/EarnEvent'
 
   loyalty.member.lifecycle.v1:
-    description: Canonical Member-lifecycle event translated from customer.closed.v1 (and future lifecycle events).
+    description: Customer closure from the customer lifecycle ingress channel.
     parameters:
       customerId: { $ref: '#/components/parameters/customerId' }
     subscribe:
@@ -113,7 +103,7 @@ components:
 
   parameters:
     customerId:
-      description: Partition key. The Bridge emits only customer-scoped events (no Member resolved); customer-scoped output uses the resolved customer key. The v2 ingress identity is the external source and ID.
+      description: Partition key. Customer-scoped output uses the resolved customer key.
       schema: { type: integer, format: int64 }
 
   messages:
@@ -128,7 +118,7 @@ components:
           - type: object
             required: [customerId, source, payload]
             properties:
-              customerId: { type: integer, format: int64, description: 'Bank CIF; passed through from the Ingress Event. Member/program resolution happens in loyalty-earning.' }
+              customerId: { type: integer, format: int64, description: 'Numeric v1 CIF or internal v2 key resolved by Core. Mapped keys can be negative.' }
               source: { type: string, example: CARD_SPEND, description: earn_source_code. }
               payload:
                 type: object
@@ -176,12 +166,25 @@ components:
         allOf:
           - $ref: '#/components/schemas/CustomerScopedEnvelope'
           - type: object
-            required: [jobHandle, status]
+            required: [externalRef, outcome, payload]
             properties:
-              jobHandle: { type: string, description: Matches redemption_saga.job_handle. }
-              voucherCode: { type: string, nullable: true }
-              partnerRef: { type: string, nullable: true }
-              status: { type: string, enum: [READY, FAILED] }
+              eventType: { type: string, enum: [loyalty.fulfillment.resume.v1] }
+              externalRef: { type: string, description: 'Webhook jobHandle and Kafka key. Matches redemption_saga.external_ref.' }
+              outcome: { type: string, enum: [SUCCESS, FAILURE], description: 'READY maps to SUCCESS and FAILED maps to FAILURE.' }
+              payload:
+                type: object
+                properties:
+                  voucherCode: { type: string }
+                  partnerRef: { type: string }
+      examples:
+        - payload:
+            eventId: 'voucher-resume:JOB-123:READY'
+            eventType: loyalty.fulfillment.resume.v1
+            occurredAt: '2026-12-19T08:00:00Z'
+            schemaVersion: 1
+            externalRef: JOB-123
+            outcome: SUCCESS
+            payload: { voucherCode: VOUCHER-123, partnerRef: PARTNER-123 }
 
     ReversalEvent:
       name: ReversalEvent
@@ -194,7 +197,7 @@ components:
           - type: object
             required: [customerId, reversalEventId, originalEventId]
             properties:
-              customerId: { type: integer, format: int64, description: 'Bank CIF. Must match the original payment.' }
+              customerId: { type: integer, format: int64, description: 'Same resolved customer key as the original payment.' }
               reversalEventId: { type: string, description: Reversal event id from the reversal Ingress Event. }
               originalEventId: { type: string, description: 'Exact eventId of the original earn event.' }
               amount: { type: number, nullable: true }
@@ -204,7 +207,6 @@ components:
   schemas:
     EventHeaders:
       type: object
-      required: [traceparent, source]
       properties:
         traceparent: { type: string, description: Propagated from the inbound Ingress Event (single distributed trace across the seam). }
         source: { type: string, example: "hbp-paymenthub", description: Producing-system id, propagated from the Ingress Event. }
@@ -212,13 +214,11 @@ components:
     CustomerScopedEnvelope:
       type: object
       description: |
-        Envelope for **customer-scoped** events the Bridge emits before member/program resolution.
-        Identical to
-        `Envelope` minus `programId` — the Bridge resolves no Program, so it cannot stamp one;
-        `programId` is added downstream by the resolving service (`loyalty-earning`).
+        Common fields on Bridge messages before membership resolution. Resume
+        uses the provider reference instead of a customer key.
       required: [eventId, eventType, occurredAt, schemaVersion]
       properties:
-        eventId: { type: string, description: 'Carried through from the Ingress Event eventId; consumer idempotency key.' }
+        eventId: { type: string, description: 'Source ID for translated ingress or a Bridge-generated ID for alerts and callbacks.' }
         eventType: { type: string }
         occurredAt: { type: string, format: date-time }
         schemaVersion: { type: integer, example: 1 }

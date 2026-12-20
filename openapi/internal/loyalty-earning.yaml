@@ -7,13 +7,13 @@ info:
     Internal routes for trusted services. The isolated lab uses HTTP. A bank deployment
     must protect service identity and restrict direct access to administrative routes.
 
-    This spec documents the surface that `loyalty-earning` exposes per
-    [L3 §6](../../c4/level-3-loyalty-earning.md#6-external-edges-re-exposed-from-l2):
-    the **Earn Source registry** and **Earning Rule** authoring / dry-run / activation operations.
+    Includes the Earn Source registry, v1 rules, v2 policy simulations and
+    decision evidence, fact upgrades and program module grants. Admin BFF
+    checks the employee's scope and supplies the service key for module routes.
 
     The translated customer event drives historical member lookup, target selection and
     POST /ledger/earn-events in Core. For an empty target set, acknowledge the source at
-    POST /ledger/earn-events/no-targets. Only targets with a posted entry emit PointsEarned
+    POST /ledger/earn-events/no-targets. Only non-empty final target receipts emit PointsEarned
     on loyalty.earning.points_earned.v1.
 
     The Admin BFF opens an approval for a draft. Core calls this internal endpoint
@@ -36,6 +36,352 @@ tags:
     description: 'Internal-only. Rule authoring (constrained JSON DSL), dry-run, and status transitions.'
 
 paths:
+  /programs/{programId}/modules:
+    get:
+      operationId: inspectModulesEarning
+      summary: List submitted modules for a manager or checker.
+      parameters:
+        - { $ref: '#/components/parameters/ProgramId' }
+        - { name: X-Service-Key, in: header, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Packages, check results, actors, grants, referenced rules and outstanding decisions.
+          content:
+            application/json:
+              schema: { type: array, items: { type: object } }
+        '403': { description: Missing grant or wrong scope. }
+        '409': { description: Conflicting revision or state. }
+    post:
+      operationId: registerModuleEarning
+      summary: Submit a module for validation under the authenticated author.
+      parameters:
+        - { $ref: '#/components/parameters/ProgramId' }
+        - { name: X-Service-Key, in: header, required: true, schema: { type: string } }
+        - { name: X-Actor-Id, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [artifact, digest]
+              properties:
+                artifact: { type: object, description: Bank Module SDK 0.1.0 manifest including Wasm and test vectors. }
+                digest: { type: string, pattern: '^[a-f0-9]{64}$' }
+      responses:
+        '200':
+          description: Immutable submission or replay.
+          content:
+            application/json:
+              schema: { type: object }
+        '403': { description: Missing grant or wrong scope. }
+        '409': { description: Conflicting revision or state. }
+  /programs/{programId}/modules/catalog:
+    get:
+      operationId: listGrantedModulesEarning
+      summary: Select an approved version granted to this Program.
+      parameters:
+        - { $ref: '#/components/parameters/ProgramId' }
+        - { name: X-Service-Key, in: header, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Only GRANTED versions for this program, including the immutable content digest.
+          content:
+            application/json:
+              schema: { type: array, items: { type: object } }
+        '403': { description: Missing grant or wrong scope. }
+        '409': { description: Conflicting revision or state. }
+  /programs/{programId}/modules/{action}:
+    post:
+      operationId: reviewModuleEarning
+      summary: Approve independently or administer a Program grant.
+      parameters:
+        - { $ref: '#/components/parameters/ProgramId' }
+        - { name: X-Service-Key, in: header, required: true, schema: { type: string } }
+        - { name: X-Actor-Id, in: header, required: true, schema: { type: string } }
+        - { name: action, in: path, required: true, schema: { type: string, enum: [APPROVE, GRANT, RETIRE, REVOKE] } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, version, digest, reason]
+              properties:
+                id: { type: string }
+                version: { type: integer, minimum: 1 }
+                digest: { type: string, pattern: '^[a-f0-9]{64}$' }
+                reason: { type: string, pattern: '^[A-Z][A-Z0-9_]{1,63}$' }
+      responses:
+        '200':
+          description: Updated record with actor and reason code.
+          content:
+            application/json:
+              schema: { type: object }
+        '403': { description: Missing grant or wrong scope. }
+        '409': { description: Conflicting revision or state. }
+  /programs/{programId}/policies/pending:
+    get:
+      operationId: getPolicyQueue
+      summary: Count open policy decisions and pending ledger requests for this program.
+      parameters: [ { $ref: '#/components/parameters/ProgramId' } ]
+      responses:
+        '200':
+          description: |
+            Counts decisions awaiting facts, period close or late review and outstanding final
+            requests. A partial request is included in its waiting decision. The warning uses
+            the configured count and age thresholds.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pending, oldestSeconds, warning]
+                properties:
+                  pending: { type: integer, format: int64 }
+                  oldestSeconds: { type: integer, format: int64 }
+                  warning: { type: boolean }
+  /programs/{programId}/policies/limit-changes:
+    get:
+      operationId: listPolicyLimitChanges
+      summary: List drafts and releases above a new parent limit and any mandatory start date.
+      parameters: [ { $ref: '#/components/parameters/ProgramId' } ]
+      responses:
+        '200':
+          description: One row per affected policy and stricter parent limit.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [ruleId, status, newLimit]
+                  properties:
+                    ruleId: { type: integer, format: int64 }
+                    status: { type: string }
+                    newLimit: { type: integer, format: int64 }
+  /programs/{programId}/policies/dependencies:
+    get:
+      operationId: listFactDependencies
+      summary: Find v2 drafts and releases pinned to a named fact version.
+      parameters:
+        - { $ref: '#/components/parameters/ProgramId' }
+        - { name: fact, in: query, required: true, schema: { type: string } }
+        - { name: version, in: query, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200':
+          description: Matching rule identifiers, versions, statuses and definitions.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [ruleId, version, status, fact]
+                  properties:
+                    ruleId: { type: integer, format: int64 }
+                    version: { type: integer }
+                    status: { type: string, enum: [DRAFT, ACTIVE] }
+                    fact: { type: object }
+  /programs/{programId}/policies/upgrades:
+    parameters:
+      - { $ref: '#/components/parameters/ProgramId' }
+    post:
+      parameters:
+        - { name: X-Actor-Id, in: header, required: true, schema: { type: string } }
+      operationId: proposeFactUpgrade
+      summary: Freeze a set of proposed edits with before and after simulations for the last 30 days.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [previousVersion, replacement, rules]
+              properties:
+                previousVersion: { type: integer, minimum: 1 }
+                replacement:
+                  type: object
+                  required: [name, version, type]
+                  description: Newer typed fact with the same name and type and a formula or allowed source mapping.
+                rules:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items:
+                    type: object
+                    required: [ruleId, version]
+                    properties:
+                      ruleId: { type: integer, format: int64 }
+                      version: { type: integer, minimum: 1 }
+      responses:
+        '201': { description: 'Immutable upgradeId with status DRAFT, selected items and impacts.' }
+        '409': { description: Wrong version or incompatible selection. }
+  /programs/{programId}/policies/upgrades/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/ProgramId' }
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    get:
+      operationId: getFactUpgrade
+      summary: Read the original selection, impact, status and approval receipt.
+      responses:
+        '200': { description: Approved edits create or update drafts. Release each draft separately. }
+        '404': { description: Unknown proposal in this program. }
+  /fact-upgrades/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+    get:
+      operationId: resolveUpgradeTarget
+      summary: Resolve immutable proposal for Core.
+      responses:
+        '200': { description: 'Program, status, version, activationRequestId and proposal.' }
+    patch:
+      operationId: applyFactUpgrade
+      summary: Core applies all approved edits atomically and records its request id.
+      parameters:
+        - { name: X-Actor-Id, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status, bepApprovalRef, approvalRequestId, expectedVersion]
+              properties:
+                status: { const: ACTIVE }
+                bepApprovalRef: { type: string }
+                approvalRequestId: { type: integer, format: int64 }
+                expectedVersion: { const: 1 }
+      responses:
+        '200': { description: Applied upgrade or its original receipt. }
+        '409': { description: Approval or selected dependency is stale. }
+  /programs/{programId}/policies/simulate:
+    post:
+      operationId: simulatePolicy
+      summary: Compare a DSL v2 draft against samples or a program's recorded decisions.
+      description: Requires campaign manager or read access. Uses isolated counters and makes no ledger writes.
+      parameters: [ { $ref: '#/components/parameters/ProgramId' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [policy]
+              oneOf:
+                - required: [samples]
+                  not: { anyOf: [ {required: [from]}, {required: [to]} ] }
+                - required: [from, to]
+                  not: { required: [samples] }
+              properties:
+                policy: { type: object, description: DSL v2 document as used in dslJson. }
+                campaignId: { type: integer, format: int64 }
+                from: { type: string, format: date-time, description: Inclusive purchase time. }
+                to: { type: string, format: date-time, description: Exclusive purchase time. }
+                samples:
+                  type: array
+                  maxItems: 1000
+                  items:
+                    type: object
+                    required: [facts]
+                    properties:
+                      subject: { type: string }
+                      day: { type: string, format: date }
+                      facts: { type: object, additionalProperties: true }
+      responses:
+        '200':
+          description: |
+            Award totals, affected members and up to 100 sample results or changes. Historical
+            previous totals use the saved final evaluation or the last confirmed partial.
+            A row awaiting facts or delivery, or without a recorded baseline, contributes
+            to missing at most once.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [totalQualifying, totalRedeemable, previousQualifying, previousRedeemable, affectedMembers, affectedPoints, missing, evaluated, samples]
+                properties:
+                  totalQualifying: { type: integer, format: int64 }
+                  totalRedeemable: { type: integer, format: int64 }
+                  previousQualifying: { type: integer, format: int64 }
+                  previousRedeemable: { type: integer, format: int64 }
+                  affectedMembers: { type: integer }
+                  affectedPoints: { type: integer, format: int64, description: Sum of maximum absolute changes per event across both balances. }
+                  affectedAmount: { type: [number, 'null'], description: Sum of absolute redeemable changes times configured point value. }
+                  currency: { type: [string, 'null'] }
+                  evaluated: { type: integer }
+                  matched: { type: integer }
+                  missing: { type: integer }
+                  samples: { type: array, items: { type: object } }
+                  changes: { type: array, items: { type: object } }
+                  examples: { type: array, items: { type: object } }
+                  modules: { type: array, items: { type: object }, description: Classifications in sample order. }
+        '400': { description: 'Invalid policy, scope, sample or interval.' }
+        '403': { description: No access to this program. }
+  /programs/{programId}/policies/decisions:
+    get:
+      operationId: getPolicyDecision
+      summary: Inspect a recorded policy decision without customer details or input facts.
+      parameters:
+        - { $ref: '#/components/parameters/ProgramId' }
+        - { name: eventId, in: query, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: |
+            The qualifying and redeemable totals use the saved final evaluation as soon as
+            it exists, even before Core replies. Otherwise they show the last confirmed
+            partial totals or zero. Check the Core receipt for posted Ledger entries.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [eventId, ruleId, epoch, period, state, result, qualifying, redeemable, deliveryPending]
+                properties:
+                  eventId: { type: string }
+                  ruleId: { type: integer, format: int64 }
+                  epoch: { type: integer, format: int64 }
+                  period: { type: string }
+                  state: { type: string }
+                  result: { type: object }
+                  qualifying: { type: integer, format: int64 }
+                  redeemable: { type: integer, format: int64 }
+                  deliveryPending:
+                    type: boolean
+                    description: True while a partial or final request awaits Core confirmation. A decision can still await facts when false.
+                  activationRequestId: { type: [integer, "null"], format: int64 }
+                  occurredAt: { type: [string, "null"], format: date-time }
+                  evidenceMissing: { type: boolean }
+                  module: { type: [object, "null"], description: Saved classification or hold reason with pinned version and digest. }
+                  observations: { type: object, description: Source references and units by fact name. }
+                  retainUntil: { type: [string, "null"], format: date-time, description: Earliest end of the approved decision retention hold. }
+        '404': { description: No v2 decision for this event in the requested program. }
+
+  /programs/{programId}/policies/facts/{source}:
+    post:
+      operationId: recordPolicyObservation
+      summary: Record an observation from an authorized connector.
+      parameters:
+        - { $ref: '#/components/parameters/ProgramId' }
+        - { name: source, in: path, required: true, schema: { type: string } }
+        - { name: X-Service-Key, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [customerId, observedAt, fields]
+              properties:
+                customerId: { type: integer, format: int64 }
+                observedAt: { type: string, format: date-time }
+                reference: { type: string, description: Opaque source receipt required by strict feeds. }
+                units: { type: object, additionalProperties: { type: string }, description: Units by observed field. }
+                fields: { type: object, additionalProperties: true }
+      responses:
+        '200': { description: Stored or identical replay. }
+        '400': { description: Invalid observation or field. }
+        '403': { description: Feed key or program denied. }
+        '409': { description: A different observation already exists at this time. }
+
   /programs/{programId}/earn-sources:
     get:
       tags: [Earn Sources]
@@ -104,9 +450,9 @@ paths:
       x-internal: true
       summary: Replay the rule against historical EarnEvents — no side effects.
       description: |
-        Side-effect-free: same DSL Interpreter as the hot path, but no Cap Counter decrement,
-        no Ledger write, no Idempotency Key write. Dry-run consumes the EarnEvent replay log
-        (post-Bridge translation), so the operator sees exactly the input the live engine would.
+        Admin BFF converts its eventReplayWindow into two instants before calling
+        Earning. V1 evaluates historical payloads with no member context. V2 uses
+        policy history for this program. The simulation writes no grants or live caps.
       parameters:
         - $ref: '#/components/parameters/ProgramId'
         - $ref: '#/components/parameters/RuleId'
@@ -116,10 +462,10 @@ paths:
           application/json:
             schema:
               type: object
+              required: [from, to]
               properties:
-                eventReplayWindow:
-                  type: string
-                  description: 'ISO-8601 duration (e.g. `P30D`) or explicit `from`/`to` date range.'
+                from: { type: string, format: date-time }
+                to: { type: string, format: date-time }
       responses:
         '200':
           description: Simulation result.

@@ -4,12 +4,12 @@ info:
   version: '0.1.0'
   x-api-tier: partner-inbound
   description: |
-    **Partner-facing HTTPS ingress** exposed by `loyalty-integration-bridge`. This is the
-    one synchronous HTTP surface of an otherwise Kafka-only service: a 3rd-party **voucher fulfilment
-    partner** POSTs here to signal that an asynchronous voucher job is `READY` (or `FAILED`). The
-    Bridge verifies the signature, translates the body to the canonical
-    `loyalty.fulfillment.resume.v1` event, and produces it for `loyalty-redemption` to resume the
-    redemption saga. The Bridge writes no Ledger and holds no RDS.
+    A voucher partner calls this HTTPS endpoint with READY or FAILED. The Bridge
+    verifies the signature and publishes `loyalty.fulfillment.resume.v1` keyed by
+    `jobHandle`. The Kafka event carries this handle as `externalRef`, converts
+    `status` to SUCCESS or FAILURE and nests any voucherCode and partnerRef in
+    `payload`. Redemption finds the waiting saga by its provider reference.
+    Separately, the Bridge uses an outbound Core lookup for v2 Kafka ingress.
 
     Resolves open item **X-1** (3rd-Party Voucher Provider webhook spec). See
     [integration-bridge L3 §6](../c4/level-3-loyalty-integration-bridge.md#6-external-edges-re-exposed-from-l2)
@@ -25,7 +25,7 @@ info:
     **Idempotency:** the canonical event's id is deterministic (`voucher-resume:<jobHandle>:<status>`),
     so a partner retry of the same job/status is de-duplicated downstream.
   contact:
-    name: Loyalty Platform — 
+    name: Loyalty Platform
 
 servers:
   - url: https://webhooks.rdb.example/loyalty
@@ -105,7 +105,7 @@ components:
       properties:
         jobHandle:
           type: string
-          description: Matches `redemption_saga.job_handle` — the saga step awaiting fulfilment.
+          description: Provider job reference stored in `redemption_saga.external_ref`.
           example: "JOB-123"
         status:
           type: string

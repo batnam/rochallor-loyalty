@@ -12,12 +12,10 @@ info:
     `loyalty.payment.reversed.v1` (core-driven clawback); consumption is mapped in
     [Event catalogue](../supporting-artifacts/event-catalogue.md).
 
-    These are logical notification contracts. The local relay also uses loyalty.ledger.v1
-    and loyalty.member.v1. Check the deployment routing before subscribing to a dedicated
-    notification. Core consumes loyalty.fraud.alert.v1 to build scoped alert projections.
-
-    Transport: shared MSK (Kafka). **JSON Schema, no schema registry**; backward-compat enforced
-    in CI. Topic naming: `loyalty.<context>.<event_type>.v<n>`.
+    The default outbox publishes to the ledger and member streams and two
+    dedicated refund channels. Channels marked `x-implementation: planned`
+    describe proposed notifications. Core also consumes loyalty.fraud.alert.v1
+    for the Admin projection. Verify topic bindings and compatibility before rollout.
   license:
     name: Apache License 2.0
     url: https://github.com/batnam/rochallor-loyalty/blob/main/LICENSE
@@ -35,66 +33,98 @@ servers:
       - mtls: []
 
 channels:
+  loyalty.ledger.v1:
+    description: |
+      Core publishes individual ledger movements and reservation signals.
+      On ReservationReleased, entryId is the reservation ID, the deltas are
+      zero and sourceRef is reservation-<id>. Redemption consumes the release
+      to reconcile waiting vouchers. This signal creates no ledger row.
+    parameters:
+      memberId: { $ref: '#/components/parameters/memberId' }
+    subscribe:
+      operationId: emitLedgerEvent
+      message:
+        $ref: '#/components/messages/LedgerEvent'
+
+  loyalty.member.v1:
+    description: Membership and terms acceptance changes for a program.
+    parameters:
+      memberId: { $ref: '#/components/parameters/memberId' }
+    subscribe:
+      operationId: emitMemberEvent
+      message:
+        $ref: '#/components/messages/MemberEvent'
+
+  loyalty.ledger.cap_released.v1:
+    description: Recover only the cap amount actually clawed back under the original grant terms.
+    subscribe:
+      operationId: emitCapReleased
+      message:
+        $ref: '#/components/messages/CapReleased'
   loyalty.member.opted_in.v1:
+    x-implementation: planned
     description: A Customer opted into a Program (explicit opt-in or first T&Cs acceptance on an auto-enrolled Program).
     parameters:
       memberId: { $ref: '#/components/parameters/memberId' }
     subscribe:
       operationId: emitMemberOptedIn
-      summary: loyalty-core publishes; notification-service subscribes.
+      summary: Proposed notification feed.
       message:
         $ref: '#/components/messages/MemberOptedIn'
 
   loyalty.member.tier_changed.v1:
+    x-implementation: planned
     description: A Member's tier moved up or down — a qualifying-threshold cross, expiry/clawback lowering qualifying, or a lapsed grace window. Supersedes loyalty.member.tier_upgraded.v1; fires only when current_tier_id actually changes.
     parameters:
       memberId: { $ref: '#/components/parameters/memberId' }
     subscribe:
       operationId: emitTierChanged
-      summary: loyalty-core publishes; notification-service subscribes.
+      summary: Proposed notification feed.
       message:
         $ref: '#/components/messages/TierChanged'
 
   loyalty.member.tier_at_risk.v1:
+    x-implementation: planned
     description: A Member's qualifying balance fell below their current Tier threshold and they entered a grace window. The tier itself is unchanged; carries the re-qualify deadline + shortfall for a "spend X by DATE to keep your tier" nudge.
     parameters:
       memberId: { $ref: '#/components/parameters/memberId' }
     subscribe:
       operationId: emitTierAtRisk
-      summary: loyalty-core publishes; notification-service subscribes.
+      summary: Proposed notification feed.
       message:
         $ref: '#/components/messages/TierAtRisk'
 
   loyalty.ledger.points_expiring_soon.v1:
+    x-implementation: planned
     description: Scheduled 30-/60-day expiry warning for an unconsumed cohort.
     parameters:
       memberId: { $ref: '#/components/parameters/memberId' }
     subscribe:
       operationId: emitPointsExpiringSoon
-      summary: loyalty-core publishes; notification-service subscribes.
+      summary: Proposed notification feed.
       message:
         $ref: '#/components/messages/PointsExpiringSoon'
 
   loyalty.ledger.manual_adjustment_applied.v1:
+    x-implementation: planned
     description: A BEP-approved adjustment was committed to the Ledger (Arch §4.6.6; approval delegated to BEP).
     parameters:
       memberId: { $ref: '#/components/parameters/memberId' }
     subscribe:
       operationId: emitManualAdjustmentApplied
-      summary: loyalty-core publishes; notification-service subscribes (configurable).
+      summary: Proposed notification feed.
       message:
         $ref: '#/components/messages/ManualAdjustmentApplied'
 
   loyalty.ledger.points_clawed_back.v1:
     description: |
-      Emitted after loyalty-core writes the compensating `Reversed` entries for a refund
-      (core-driven clawback) — core consumes `loyalty.payment.reversed.v1` from the
-      Bridge and reverses every ledger entry matching the original event's `source_ref`.
+      Summarizes the new compensating entries for a refund and member. Cumulative
+      refunds can produce further entries as additional grants are posted.
     parameters:
       memberId: { $ref: '#/components/parameters/memberId' }
     subscribe:
       operationId: emitPointsClawedBack
-      summary: loyalty-core publishes; notification-service subscribes.
+      summary: Core publishes the incremental refund result.
       message:
         $ref: '#/components/messages/PointsClawedBack'
 
@@ -110,6 +140,58 @@ components:
       schema: { type: integer, format: int64 }
 
   messages:
+    LedgerEvent:
+      name: LedgerEvent
+      messageId: LedgerEvent
+      headers: { $ref: '#/components/schemas/EventHeaders' }
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            required: [memberId, entryId, ledgerEntryType, qualifyingDelta, redeemableDelta, sourceRef]
+            properties:
+              eventId: { type: string, description: 'ledger-<entryId>. Reservation IDs and ledger IDs can overlap.' }
+              eventType: { type: string, enum: [PointsEarned, PointsRedeemed, PointsExpired, PointsReversed, PointsAdjusted, RedemptionCommitted, ReservationReleased] }
+              memberId: { type: integer, format: int64 }
+              entryId: { type: integer, format: int64 }
+              ledgerEntryType: { type: string, enum: [Earned, Redeemed, Expired, Reversed, Adjusted] }
+              qualifyingDelta: { type: integer, format: int64 }
+              redeemableDelta: { type: integer, format: int64 }
+              sourceRef: { type: string }
+
+    MemberEvent:
+      name: MemberEvent
+      messageId: MemberEvent
+      headers: { $ref: '#/components/schemas/EventHeaders' }
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            required: [memberId, customerId, status]
+            properties:
+              eventId: { type: string, description: '<eventType>-<memberId> can recur across membership cycles.' }
+              eventType: { type: string, enum: [MemberOptedIn, MemberOptedOut, MemberClosed, MemberTcsAccepted, MemberReactivated, MemberSuspendedTcs] }
+              memberId: { type: integer, format: int64 }
+              customerId: { type: integer, format: int64 }
+              status: { type: string, enum: [ACTIVE, OPTED_OUT, CLOSED, SUSPENDED_TCS] }
+              detail: { type: [string, 'null'] }
+
+    CapReleased:
+      name: CapReleased
+      messageId: CapReleased
+      headers: { $ref: '#/components/schemas/EventHeaders' }
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            required: [memberId, originalEventId, sourceRef, points]
+            properties:
+              eventType: { type: string, enum: [CapReleased] }
+              schemaVersion: { type: integer, enum: [1] }
+              memberId: { type: integer, format: int64 }
+              originalEventId: { type: string }
+              sourceRef: { type: string }
+              points: { type: integer, format: int64, minimum: 1 }
     MemberOptedIn:
       name: MemberOptedIn
       messageId: MemberOptedIn
@@ -222,7 +304,6 @@ components:
   schemas:
     EventHeaders:
       type: object
-      required: [traceparent, source]
       properties:
         traceparent: { type: string, description: W3C trace context. }
         source: { type: string, example: loyalty-core }
@@ -232,7 +313,7 @@ components:
       description: Common fields on every loyalty.* domain event (Arch §4.2.4).
       required: [eventId, eventType, occurredAt, programId, schemaVersion]
       properties:
-        eventId: { type: string, description: 'Unique id; consumer idempotency key.' }
+        eventId: { type: string, description: 'Correlation ID. Apply the deduplication rules of the individual stream.' }
         eventType: { type: string }
         occurredAt: { type: string, format: date-time }
         programId: { type: integer, format: int64, description: 'Always present from v1.' }

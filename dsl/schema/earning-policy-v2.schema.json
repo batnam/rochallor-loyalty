@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Rochallor earning policy v2",
+  "description": "Authoring shape. Earning also validates expression types, dependencies, scope, release lineage and approval evidence.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["dslVersion", "earnSource", "groups", "benefits"],
+  "properties": {
+    "dslVersion": {"const": 2},
+    "earnSource": {"$ref": "#/$defs/name"},
+    "amountCurrency": {"type": ["string", "null"], "pattern": "^[A-Z]{3}$"},
+    "module": {
+      "type": ["object", "null"],
+      "description": "Granted CARD_SPEND classifier. Produces moduleGroup as TEXT.",
+      "additionalProperties": false,
+      "required": ["id", "version", "digest"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_.@-]{0,63}$"},
+        "version": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+        "digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      }
+    },
+    "previousRuleId": {"type": ["integer", "null"], "minimum": 1},
+    "shadow": {"type": "boolean", "default": false},
+    "eligibleWhen": {"$ref": "#/$defs/expression", "default": "true"},
+    "facts": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/fact"}},
+    "groups": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 64,
+      "additionalProperties": {"enum": ["STACK", "BEST_OF", "PRIORITY", "EXCLUSIVE"]}
+    },
+    "benefits": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/benefit"}},
+    "window": {"enum": ["DAY", "MONTH", "LIFE"], "default": "DAY"},
+    "limit": {"$ref": "#/$defs/points"},
+    "split": {"enum": ["PRIORITY", "PROPORTIONAL"], "default": "PRIORITY"},
+    "reset": {"type": "boolean", "default": false},
+    "lookbackHours": {"$ref": "#/$defs/hours"},
+    "rejoinHours": {"$ref": "#/$defs/hours"},
+    "waitingHours": {"$ref": "#/$defs/hours"},
+    "enrollmentRate": {"type": "boolean", "default": false},
+    "closeAfterHours": {"$ref": "#/$defs/hours"},
+    "lateHours": {"$ref": "#/$defs/hours"},
+    "restoreCap": {"type": "boolean", "default": false},
+    "floorRedeemable": {"type": "boolean", "default": false},
+    "floorQualifying": {"type": "boolean", "default": false},
+    "maxTokens": {"type": "integer", "minimum": 1, "maximum": 256, "default": 128},
+    "requiredApprovals": {"type": "integer", "minimum": 1, "maximum": 10, "default": 1},
+    "historyDays": {"type": ["integer", "null"], "minimum": 30, "maximum": 36500},
+    "expiryMonths": {"type": ["integer", "null"], "minimum": 1, "maximum": 1200}
+  },
+  "if": {"required": ["window"], "properties": {"window": {"const": "LIFE"}}},
+  "then": {"properties": {"closeAfterHours": {"const": 0}}},
+  "$defs": {
+    "name": {"type": "string", "pattern": "^[a-zA-Z_][a-zA-Z_0-9]{0,63}$", "not": {"enum": ["true", "false"]}},
+    "expression": {"type": "string", "minLength": 1, "maxLength": 2048},
+    "hours": {"type": "integer", "minimum": 0, "maximum": 8760, "default": 0},
+    "points": {"type": ["integer", "null"], "minimum": 0, "maximum": 9223372036854775807},
+    "fact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "type", "version"],
+      "properties": {
+        "name": {"$ref": "#/$defs/name"},
+        "type": {"enum": ["NUMBER", "BOOLEAN", "TEXT"]},
+        "version": {"type": "integer", "minimum": 1},
+        "unit": {"type": ["string", "null"], "pattern": "^[A-Z][A-Z_0-9]{0,31}$"},
+        "expression": {"type": ["string", "null"], "minLength": 1, "maxLength": 2048},
+        "source": {"anyOf": [{"$ref": "#/$defs/name"}, {"type": "null"}]},
+        "field": {"anyOf": [{"$ref": "#/$defs/name"}, {"type": "null"}]},
+        "maxAgeSeconds": {"type": ["integer", "null"], "minimum": 1}
+      },
+      "oneOf": [
+        {
+          "required": ["expression"],
+          "properties": {"expression": {"type": "string"}, "source": {"type": "null"}, "field": {"type": "null"}}
+        },
+        {
+          "required": ["source", "field", "maxAgeSeconds"],
+          "properties": {"source": {"type": "string"}, "field": {"type": "string"}, "maxAgeSeconds": {"type": "integer"}, "expression": {"type": "null"}}
+        }
+      ]
+    },
+    "benefit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "group", "priority", "when", "points", "balance"],
+      "properties": {
+        "key": {"$ref": "#/$defs/name"},
+        "group": {"$ref": "#/$defs/name"},
+        "priority": {"type": "integer", "minimum": 0},
+        "when": {"$ref": "#/$defs/expression"},
+        "points": {"$ref": "#/$defs/expression"},
+        "balance": {"enum": ["QUALIFYING", "REDEEMABLE", "BOTH"]},
+        "cap": {"$ref": "#/$defs/points"},
+        "maxUses": {"type": ["integer", "null"], "minimum": 1},
+        "proportional": {"type": "boolean", "default": false}
+      }
+    }
+  }
+}

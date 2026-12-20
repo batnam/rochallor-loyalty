@@ -2,126 +2,206 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/index.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/USER-GUIDE.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/architecture.html</loc>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/domain-context.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/enterprise-architect.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/asyncapi/INGRESS-CONTRACT.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/c4/level-1-system-context.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/c4/level-2-containers.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/c4/level-3-loyalty-admin-bff.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/c4/level-3-loyalty-campaign.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/c4/level-3-loyalty-core.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/c4/level-3-loyalty-earning.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/c4/level-3-loyalty-integration-bridge.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/c4/level-3-loyalty-mobile-bff.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/c4/level-3-loyalty-redemption.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/deployments/index.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/dsl/business-policies.html</loc>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/guides/bank-module-rollout.html</loc>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/guides/bank-module.html</loc>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/guides/bank-sdks.html</loc>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/guides/customization.html</loc>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/guides/first-transaction.html</loc>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/guides/integration.html</loc>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/guides/maintainer.html</loc>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/guides/operator.html</loc>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/guides/release.html</loc>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/services/loyalty-admin-bff-design.html</loc>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/services/loyalty-admin-bff.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/services/loyalty-campaign-design.html</loc>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/services/loyalty-campaign.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/services/loyalty-core-design.html</loc>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/services/loyalty-core.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/services/loyalty-earning-design.html</loc>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/services/loyalty-earning.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/services/loyalty-integration-bridge-design.html</loc>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/services/loyalty-integration-bridge.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/services/loyalty-mobile-bff-design.html</loc>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/services/loyalty-mobile-bff.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/services/loyalty-redemption-design.html</loc>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/services/loyalty-redemption.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/supporting-artifacts/api-catalogue.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/supporting-artifacts/bep-wireframes.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/supporting-artifacts/customer-journey-maps.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/supporting-artifacts/data-catalogue.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/supporting-artifacts/event-catalogue.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/supporting-artifacts/extension-lab.html</loc>
+         <lastmod>2026-12-20</lastmod>
+    </url>
+    <url>
+         <loc>https://batnam.github.io/rochallor-loyalty/supporting-artifacts/extension-verification.html</loc>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/supporting-artifacts/open-items-v1-earning.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/supporting-artifacts/sample-dsl-library.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/supporting-artifacts/test-strategy.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
     <url>
          <loc>https://batnam.github.io/rochallor-loyalty/supporting-artifacts/threat-model.html</loc>
-         <lastmod>2026-12-19</lastmod>
+         <lastmod>2026-12-20</lastmod>
     </url>
 </urlset>
