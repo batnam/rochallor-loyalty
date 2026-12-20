@@ -1,73 +1,75 @@
-# Kiểm chứng Bank Module SDK và Workflow Engine
+# Bank Module SDK and workflow engine verification
 
-**Quyết định ngày 19/12/2026.** Tiếp tục thử nghiệm trên dữ liệu giả lập. Chưa mở lưu lượng thật. Không có ngân hàng nào đã nghiệm thu. Phạm vi gồm một hàm phân loại thẻ, một nguồn quan sát và một quy trình duyệt kích hoạt rule. Xem [cách chạy và cách dừng](extension-lab.md).
+This historical report predates the packaged Engine deployment. The hashes and counts below describe that experiment. Current deployments use the [GHCR Engine image and Java worker SDK](../guides/workflow-engine.md) and include a separate voucher workflow.
 
-## Phạm vi thử nghiệm
+**Decision on 19 December 2026** — Continue with synthetic data in the lab. Live traffic and bank acceptance remain pending. This run covered one card classifier, one Observation source and one rule activation workflow. See [Lab setup and shutdown](extension-lab.md).
 
-- So sánh với mốc `ad7d5c6`. Hai nhóm có 12 ticket mỗi nhóm. Phiên bản dịch vụ và bằng chứng chạy được ghi ở bảng kết quả.
-- BEP nhúng dùng Chrome, Playwright, hai phiên nhân viên, IAM và trang chứa giả lập. Admin BFF, Earning, Core, Kafka và PostgreSQL là dịch vụ thật trong môi trường kiểm thử.
-- Engine Rochallor `f4f19de` chạy bản Linux ARM64 qua REST. Định nghĩa `loyalty-rule` v1 và v2 dùng WAIT. V3 thêm timer ngắt. BPM thay thế được mô phỏng trong bộ nhớ. Chưa thử gRPC, worker, mất lease, USER_TASK, BPM của ngân hàng thật hay xác thực mTLS ngoài lab.
-- SDK 0.1.0 được đóng gói, giải nén và dựng mẫu từ môi trường sạch. Đã thử luồng kỹ thuật tự phục vụ. Chưa có đội kỹ thuật ngân hàng độc lập xác nhận tài liệu và gói.
-- Mỗi hồ sơ dùng dữ liệu giao dịch giả lập riêng theo tiền tệ. Mỗi lần đo gửi đồng thời sáu đề nghị. Với cỡ mẫu này, p95 theo thứ hạng gần nhất bằng số đo lớn nhất. Phép đo phục vụ kiểm tra hồi quy, chưa xác định công suất hoặc chi phí dịch vụ thực tế.
+## Test scope
 
-Các bài `extension_cases.py` chạy theo thứ tự trong một dự án Docker riêng cho mỗi hồ sơ. OFF và OBSERVE dùng cùng mẫu giao dịch và điều kiện nghiệp vụ. OBSERVE kế tiếp rule đã kích hoạt ở OFF, dùng mã mới và kiểm tra phần tăng của số dư. A kiểm tra một Program. B và C bổ sung chuyển Program, kiểm tra phản hồi đến chậm và từ chối lưu nháp ngoài quyền.
+- The comparison baseline was `ad7d5c6`. Each of the two workstreams had 12 tickets. The build identifiers below apply to this historical run.
+- Chrome and Playwright exercised the embedded Bank Employee Portal (BEP) with two employee sessions, lab IAM and a simulated host page. The tests used running Admin BFF, Earning, Core, Kafka and PostgreSQL services.
+- Rochallor Engine `f4f19de` ran on Linux ARM64 over REST. Versions 1 and 2 of `loyalty-rule` used WAIT. Version 3 added an interrupting timer. The alternative BPM provider ran in memory. The tests excluded gRPC, workers, lease loss, USER_TASK, a live bank BPM and external mTLS.
+- The team packaged SDK 0.1.0, extracted it and built the samples in a clean environment. Independent validation by a bank engineering team remains open.
+- Each profile used separate synthetic transactions in its own currency. With six concurrent submissions per measurement, the nearest-rank p95 is the highest observation. Use these results for regression checks. Capacity and service cost still need representative workloads.
 
-## Kết quả đo
+The team ran `extension_cases.py` in sequence in a dedicated Docker project for each profile. OFF and OBSERVE used equivalent purchases and business conditions. OBSERVE succeeded the rule activated in OFF, used fresh IDs and checked incremental balance changes. A used one Program. B and C also tested switching Programs, late responses and attempts to save drafts outside the employee's scope.
 
-Tổng cộng 72 đề nghị trong 12 lượt đo. Mỗi lượt dùng sáu hồ sơ cùng lúc. Ngưỡng gửi p95 dưới 5.000 ms, nhận điểm trong 20.000 ms và đối chiếu trong 30.000 ms. Chế độ OFF là mốc so sánh. Ở các chế độ còn lại, thử tích điểm khi đã ngắt kết nối bên điều phối. Thời gian đối chiếu tính từ khi khôi phục kết nối đến khi xử lý xong cả sáu quyết định. Cả 12 lượt đều không có chênh lệch đối soát.
+## Measurements
 
-| Hồ sơ | Chế độ | Điều phối | Gửi p95 (ms) | Nhận điểm (ms) | Đối chiếu xong (ms) |
+The 12 runs submitted 72 requests, six at a time. The test thresholds were a submission p95 under 5,000 ms, credit within 20,000 ms and reconciliation within 30,000 ms. OFF supplied the baseline. In the other modes the team tested earning while the coordinator was disconnected. Reconciliation time runs from restoring connectivity until all six decisions have been processed. All 12 runs reconciled.
+
+| Profile | Mode | Coordinator | Submission p95 (ms) | Credit (ms) | Reconciliation (ms) |
 |---|---|---|---:|---:|---:|
 | A | OFF | — | 144 | 1103 | 288 |
 | A | OBSERVE | Rochallor | 89 | 1052 | 1309 |
 | A | COORDINATE | Rochallor | 84 | 1036 | 1322 |
-| A | COORDINATE | BPM mô phỏng | 118 | 1066 | 1370 |
+| A | COORDINATE | Simulated BPM | 118 | 1066 | 1370 |
 | B | OFF | — | 92 | 1049 | 224 |
 | B | OBSERVE | Rochallor | 82 | 1059 | 1317 |
 | B | COORDINATE | Rochallor | 138 | 1054 | 1414 |
-| B | COORDINATE | BPM mô phỏng | 95 | 1085 | 1343 |
+| B | COORDINATE | Simulated BPM | 95 | 1085 | 1343 |
 | C | OFF | — | 393 | 1281 | 1052 |
 | C | OBSERVE | Rochallor | 122 | 1059 | 1317 |
 | C | COORDINATE | Rochallor | 126 | 1079 | 1353 |
-| C | COORDINATE | BPM mô phỏng | 88 | 1066 | 1406 |
+| C | COORDINATE | Simulated BPM | 88 | 1066 | 1406 |
 
-Ngưỡng thực thi module là 500 ms và 10.000 fuel. Cột thời gian chạy lại ghi một lần phân loại thành công sau sự cố. WF-T10 đo thời gian từ khi bỏ lỗi kết nối đến lúc tìm lại được quy trình và đối chiếu quyết định trong lần khởi động lại Core.
+Module execution limits were 500 ms and 10,000 fuel units. The retry column records one successful classification after a failure. WF-T10 measures the time from clearing a connection fault until Core recovered the existing workflow and reconciled the decision during restart.
 
-| Hồ sơ | Program | Gửi BEP OFF / OBSERVE (ms) | Khôi phục WF-T10 (ms) | Chạy lại module (ms) | Fuel đã dùng | Giữ tra soát |
+| Profile | Program | BEP submission OFF / OBSERVE (ms) | WF-T10 recovery (ms) | Module retry (ms) | Fuel used | Held for review |
 |---|---:|---:|---:|---:|---:|---:|
 | A | 1 | 183 / 69 | 3054 | 17 | 6 | 1 |
 | B | 3 | 152 / 69 | 2044 | 1 | 6 | 1 |
 | C | 2 | 639 / 244 | 3085 | 1 | 6 | 1 |
 
-## Hồi quy trên cùng bản dịch vụ
+## Regression results on the same service build
 
-| Bộ kiểm tra | Kết quả |
+| Suite | Result |
 |---|---|
-| Java | 369 đạt trên bảy dịch vụ. Core 115, Earning 94, Admin BFF 16, Mobile BFF 12, Redemption 70, Campaign 37, Integration Bridge 25. |
-| Bộ công cụ | 13 kiểm tra hợp đồng, 15 kiểm tra triển khai và 7 kiểm tra simulator đều đạt. |
-| Bank Integration SDK 1.0.0 | 68 đạt, 16 bỏ qua theo khả năng khai báo. A 27/28, B 20/28, C 21/28. |
-| Bank Module SDK 0.1.0 | 3 bài kiểm thử đạt. Đã dựng gói và kiểm tra hai mẫu từ môi trường Python 3.12 mới. Digest mẫu khớp gói đã dùng trên BEP của B. |
-| E2E mở rộng | 108 đạt, 36 trên mỗi hồ sơ. Chrome bắt buộc, không có ca bị bỏ qua trong bộ này. WF-T08 nằm ngoài bộ chạy. |
-| E2E mặc định | 60 đạt. Đối soát hai lần trùng khớp, không có chênh lệch. |
-| Khôi phục | Sao lưu 0,437 giây. Khôi phục và đối chiếu 3,327 giây. Đã thử bốn cơ sở dữ liệu, loại trừ ShedLock, Kafka offsets và chuyển dịch vụ đang chạy. |
-| Hồ sơ và adapter | 6 đạt, dùng cùng bảy image. |
-| Đa chương trình | 12 đạt trên A, B, C. Giao dịch trước lúc tham gia, dù gửi sau đó, nhận 0 điểm. |
-| Phân quyền, IAM, BEP | 15 đạt trên A, B, C. Cả ba hồ sơ đã chạy Chrome. |
-| Diễn tập tải B | 1 đạt. Hai worker, 212 sự kiện, 318 khoản cấp trên P1 và P2. Không lệch đối soát. |
+| Java | 369 passed across seven services. Core 115, Earning 94, Admin BFF 16, Mobile BFF 12, Redemption 70, Campaign 37 and Integration Bridge 25. |
+| Tooling | 13 contract, 15 deployment and 7 simulator checks passed. |
+| Bank Integration SDK 1.0.0 | 68 passed and 16 skipped according to declared capabilities. A 27/28, B 20/28 and C 21/28. |
+| Bank Module SDK 0.1.0 | 3 passed. Both examples built and ran in a fresh Python 3.12 environment. The sample digest matched the package used in B's BEP. |
+| Extension E2E | 108 passed, 36 per profile. Chrome was required. No cases were skipped in this suite. WF-T08 was outside the run. |
+| Default E2E | 60 passed. Two reconciliation runs agreed and found no differences. |
+| Restore | Backup took 0.437 seconds. Restore and reconciliation took 3.327 seconds. Four databases were covered. ShedLock, Kafka offsets and live cutover were excluded. |
+| Profiles and adapters | 6 passed on the same seven images. |
+| Multiple Programs | 12 passed across A, B and C. A purchase made before enrollment earned zero even when delivered later. |
+| Authorization, IAM and BEP | 15 passed across A, B and C. All three used Chrome. |
+| B load drill | 1 passed. Two workers processed 212 events with 318 grants across P1 and P2. Reconciliation found no differences. |
 
-Bộ mặc định chủ động tạo cảnh báo giữ chỗ quá hạn, cashback cần tra soát, voucher đến trễ và quyết định bị chặn. Bộ đối soát không báo lệch sổ.
+The default suite deliberately raised alerts for overdue reservations, cashback review, late vouchers and blocked decisions. Ledger reconciliation found no discrepancy.
 
-Sáu báo cáo hành trình và phân quyền đã qua đối soát trước khi tạo manifest trong lab. Bộ mở rộng có báo cáo riêng. Khi chạy song song, lần khởi động đầu của bộ phân quyền C trùng cổng với bộ mở rộng C. Đã dừng môi trường tạm và chạy lại trọn bộ phân quyền sau khi cổng được giải phóng.
+Six journey and access reports passed reconciliation before the lab manifest was created. The extension suite has its own reports. Concurrent runs of the C controls and C extensions initially competed for a port. The team stopped the temporary environment and reran the entire controls suite once the port was free.
 
-Bài tải B dùng 100 sự kiện ở mức gửi 100/s rồi 100 sự kiện ở 500/s với một worker bị dừng giữa đợt. Độ trễ p95 lần lượt là 3,622 và 3,898 giây. Đợt khởi động lại Kafka có 10 sự kiện đã xác nhận, p95 là 17,669 giây. Đây là bài riêng với hai khách hàng, hai worker và bộ dữ liệu khác. Có thể dùng làm mốc kiểm tra hồi quy. Chưa đo tải 500/s trên đường gọi module hoặc quy trình duyệt.
+B sent 100 events at 100/s, then 100 at 500/s and stopped one worker during the burst. The respective p95 latencies were 3.622 and 3.898 seconds. The Kafka restart case had 10 acknowledged events and a p95 of 17.669 seconds. This separate regression drill used two customers, two workers and a different dataset. The module and approval paths still need testing at 500/s.
 
-Đã đối chiếu 11 tệp trong manifest và 85 tệp migration, hợp đồng và schema với mã băm đã ghi. Đã xác minh 53 migration có phiên bản và danh mục 62 bảng ứng dụng, gồm khóa chính và thứ tự các cột. Đã kiểm tra tám hợp đồng OpenAPI và khớp 139 thao tác của bảy dịch vụ với danh mục API. Năm thao tác của adapter có hợp đồng riêng.
+The team verified the recorded hashes of 11 manifest files and 85 migration, contract and schema files. Checks covered 53 versioned migrations, the primary keys and column order of 62 application tables, and eight OpenAPI contracts. The API catalogue matched 139 operations across the seven services. The adapter has five additional operations.
 
-### Định danh bản kiểm thử
+### Build identifiers
 
-- Mã dịch vụ `543bd4ae4415ee11be091499966a46da703c63a7`. Các commit `593e542` và `1a708db` bổ sung kiểm thử Java, không sửa mã chạy.
-- SHA-256 của Rochallor Engine `69eec7a77beb7e2aa966f1c3e6c884098527353ef784a99e44c33da0adfeeeab`.
-- SHA-256 của Bank Module SDK 0.1.0 `017d3d6997539ab50d3624c08df9ddf00e271c6c8875fa729a5801b2097a83bc`.
+- Service code `543bd4ae4415ee11be091499966a46da703c63a7`. Commits `593e542` and `1a708db` added Java tests only.
+- Rochallor Engine SHA-256 `69eec7a77beb7e2aa966f1c3e6c884098527353ef784a99e44c33da0adfeeeab`.
+- Bank Module SDK 0.1.0 SHA-256 `017d3d6997539ab50d3624c08df9ddf00e271c6c8875fa729a5801b2097a83bc`.
 
 | Image | SHA-256 |
 |---|---|
@@ -82,85 +84,85 @@ Bài tải B dùng 100 sự kiện ở mức gửi 100/s rồi 100 sự kiện �
 | module-runner B | `b6a83305ab9b58c77f198da4b748b54d12fe1fd5333d12f7fdb4b189aec9d144` |
 | module-runner C | `3c4cec5a8742962ea3d8b5b71ff2fcf685da3b84ce1facf23b02209b64e44f50` |
 
-Bảy image dịch vụ được cố định theo bản build. Runner được dựng riêng cho từng hồ sơ. Ba image có cùng danh sách lớp hệ thống tệp.
+The seven service images stayed fixed. Each profile built its runner separately. All three runner images had the same filesystem layers.
 
-## Kiểm thử module
+## Module cases
 
-| Ca | Ticket | Nội dung đối chiếu trong lab |
+| Case | Tickets | Lab evidence |
 |---|---|---|
-| MOD-BEP-01 | 01, 06 | Chọn gói v1 trên P1, mô phỏng LOCAL được 23 điểm và OTHER được 0. B và C thử cả phản hồi P1 đến muộn sau khi chuyển P2. A chỉ có một Program. |
-| MOD-T01 | 02, 04, 05 | **Đạt phần kỹ thuật, chờ xác nhận độc lập.** Chạy SDK đóng gói, kiểm tra chữ ký hàm, giới hạn, quyền và đầu ra. Nộp ngay gói đã dựng cho dịch vụ đang chạy. |
-| MOD-T02 | 05, 06 | Nộp đồng thời, gửi lại, từ chối thay nội dung cùng mã và phiên bản. Tra được người nộp, checker và người cấp quyền. |
-| MOD-T03 | 06, 07 | Tự duyệt và sai vai trò bị chặn. Tách duyệt gói, cấp quyền, duyệt rule. Kiểm tra Opt-in theo lúc mua, giao dịch 0 điểm và phát lại. |
-| MOD-T04 | 01, 02, 06, 10 | Đổi người dùng, Program, Host Bank và quyền đọc. Chặn tham chiếu của P1 gửi thẳng tới P2. Thử gọi gói đã thu hồi. Số lần phân loại thành công ghi trong log của runner không tăng sau khi thu hồi. |
-| MOD-T05 | 08 | So sánh hai phiên bản cùng hạn mức mô phỏng. Gửi đúng mốc v2, gửi muộn trước mốc 1 microgiây rồi gửi sau mốc. Các khoản 23, 23 và 4 dùng trọn trần 50, giữ nguyên khi phát lại. |
-| MOD-T06 | 02, 03, 09 | Nguồn sai kiểu, quyền, đơn vị, thiếu tham chiếu, quá cũ hoặc ở tương lai. Phục hồi mẫu đúng biên 60 giây. Khi dừng runner, nhóm độc lập nhận 2 điểm, nhóm còn thiếu nhận 11 khi phục hồi. |
-| MOD-T07 | 10, 11 | Tra hai quyết định 7 và 0 điểm trên BEP sau khi thu hồi và tắt runner. Đối chiếu mã hồ sơ và phiên bản. Thử căn cứ nguồn bằng ca quan sát riêng. |
-| MOD-T08 | 08, 10, 12 | Ngừng hỗ trợ chặn nháp và phát hành. Thu hồi khi đang chờ, khởi động lại Earning, duyệt chính sách kế tiếp dùng v1, nhận 9 điểm cho giao dịch mới. |
+| MOD-BEP-01 | 01, 06 | On P1, package v1 returned 23 points for LOCAL and 0 for OTHER. B and C also received a late P1 response after switching to P2. A has one Program. |
+| MOD-T01 | 02, 04, 05 | **Technical checks passed. Independent acceptance pending.** The packaged SDK checked the function signature, limits, permissions and outputs. The team submitted that exact package to the running service. |
+| MOD-T02 | 05, 06 | Concurrent submission, retry and rejection of changed content under the same ID and version. The record identified submitter, checker and grant administrator. |
+| MOD-T03 | 06, 07 | Self-approval and incorrect roles were blocked. Package approval, grants and rule approval were separate. The test checked enrollment at purchase, zero awards and replay. |
+| MOD-T04 | 01, 02, 06, 10 | Changed actor, Program, bank and read permissions. P2 rejected a direct P1 reference. Successful classifications in runner logs did not increase after revocation. |
+| MOD-T05 | 08 | Compared two versions with the same simulated capacity. Submitted exactly at the v2 boundary, then one microsecond before it as a late arrival, then after it. Grants of 23, 23 and 4 exhausted the 50-point cap and stayed unchanged on replay. |
+| MOD-T06 | 02, 03, 09 | Tested wrong types, scope and units, missing references, stale and future evidence. Recovered a sample exactly 60 seconds old. During runner downtime an independent group earned 2 points. Recovery added 11. |
+| MOD-T07 | 10, 11 | Retrieved decisions worth 7 and 0 in the BEP after revocation and runner shutdown. Checked request IDs and versions. A separate Observation case checked source evidence. |
+| MOD-T08 | 08, 10, 12 | Retirement blocked drafts and release. The team revoked access during a pending case, restarted Earning, approved a successor using v1 and earned 9 points on a new purchase. |
 
-**Đối soát sau thu hồi.** Bài cuối giữ lại một giao dịch cần tra soát trên mỗi P1. Bộ đối soát phải báo `unresolved earn source` cho tình huống này. Kiểm tra riêng hàng đợi đúng phiên bản, các khoản đã hoàn tất, số biên nhận và hai số dư. Không xóa hồ sơ chờ hoặc ghi điểm bù để làm sạch báo cáo. Dừng mở rộng khi có chênh lệch khác.
+**Reconciliation after revocation** — The last case deliberately left one transaction for review on each P1. The expected finding is `unresolved earn source`. Check the version-specific queue, completed grants, receipt count and both balances separately. Preserve the open case. Never issue a compensating award merely to clear a report. Stop expansion on any other discrepancy.
 
-## Kiểm thử workflow
+## Workflow cases
 
-| Ca | Ticket | Nội dung đối chiếu trong lab |
+| Case | Tickets | Lab evidence |
 |---|---|---|
-| WF-BEP-01 | 01, 06 | Hai phiên BEP tạo và xác nhận. Luồng tắt tích hợp và luồng quan sát cùng cho 17 điểm. Đối chiếu mã biên nhận trong từng lần chạy. |
-| WF-T01 | 01, 03, 06 | Tự duyệt, chỉ đọc, sai Program, hết hạn, sai phiên bản, quyết định từ chối và phê duyệt hợp lệ. |
-| WF-T02 | 02, 04, 05 | Gửi song song, mất phản hồi BEP, cùng khóa sau tải lại, HTTP 409, mất phản hồi tạo instance và tìm lại cả trường hợp đã kết thúc. |
-| WF-T03 | 06, 07 | Kết quả đến trước WAIT, sai bước, gửi trùng, lỗi 404, 409 và 503 trước khi nhận tín hiệu, mất phản hồi sau khi nhận, timer ngắt và tranh chấp với hủy. Biến của workflow không thay thế quyết định Core. |
-| WF-T04 | 08 | Cắt phản hồi PATCH sau khi Earning áp dụng, khởi động lại Core, thử sai bằng chứng và xác nhận lại quyết định gốc. Sai biên nhận buộc tra soát. |
-| WF-T05 | 03, 04 | Đổi phiên bản định nghĩa giữa hai hồ sơ, lưu trữ nháp và thử yêu cầu hai cấp khi lab chỉ hỗ trợ một cấp. |
-| WF-T06 | 04, 09, 10 | Mất kết nối trong lúc quan sát và điều phối. Giữ yêu cầu ban đầu, cảnh báo quá hạn. Tích điểm theo rule đang hiệu lực tiếp tục. |
-| WF-T07 | 01, 05, 11 | Dùng lại mã tại các môi trường khác nhau, kiểm tra quyền nhân viên và khóa dịch vụ. Kiểm tra các khóa lab và mẫu định danh đã biết trong log và báo cáo. Phép kiểm tra này chưa thay thế đánh giá an toàn thông tin độc lập. |
-| WF-T08 | 12 | **Hoãn theo đặc tả.** Chờ phê duyệt hợp đồng ngoại lệ cashback. Khi triển khai phải tra cùng mã Bank order nếu callback trùng, trễ hoặc chưa rõ. Không phát lệnh mới, không giải phóng Reservation do timeout. |
-| WF-T09 | 09, 11 | Chuyển từ BPM giả lập sang Rochallor. Hồ sơ đã tạo giữ bên điều phối cũ, hồ sơ mới theo tuyến mới. |
-| WF-T10 | 05, 07, 10, 12 | Tạm dừng tiếp nhận, thử khởi động lại hai phía lệch thời điểm. Đối chiếu khóa gốc, lịch sử và kết quả trước khi mở lại. |
+| WF-BEP-01 | 01, 06 | Separate BEP sessions submitted and confirmed a request. OFF and OBSERVE each earned 17 points. Each run checked the receipt ID. |
+| WF-T01 | 01, 03, 06 | Self-approval, read-only access, wrong Program, expiry, stale revision, rejection and valid approval. |
+| WF-T02 | 02, 04, 05 | Parallel submission, lost BEP response, key reuse after reload, HTTP 409, lost instance-creation response and recovery of completed instances. |
+| WF-T03 | 06, 07 | Response before WAIT, wrong step, duplicates, 404/409/503 before signal acceptance, lost responses after acceptance, timer interruption and a cancellation race. Core retained decision authority. |
+| WF-T04 | 08 | Dropped the PATCH response after Earning applied the change, restarted Core, tested incorrect proof and reconfirmed the original decision. A mismatched receipt required review. |
+| WF-T05 | 03, 04 | Changed the definition version between requests, archived a draft and attempted two approval levels in the single-level lab. |
+| WF-T06 | 04, 09, 10 | Lost connectivity in observation and coordination modes. The original request remained open, overdue work raised an alert and active rules continued earning. |
+| WF-T07 | 01, 05, 11 | Reused IDs in separate deployments, checked employee access and service keys, and searched logs and reports for known lab credentials and identity samples. Independent security review remains open. |
+| WF-T08 | 12 | **Deferred by specification.** The cashback exception contract awaits approval. The design calls for lookup by the same Bank order ID for duplicate, late or uncertain callbacks. A timeout alone cannot justify a new order or release of the reservation. |
+| WF-T09 | 09, 11 | Switched from simulated BPM to Rochallor. Existing cases retained their coordinator. New cases followed the new route. |
+| WF-T10 | 05, 07, 10, 12 | Paused intake and staggered restarts on both sides. Checked original keys, history and outcomes before reopening. |
 
-## Kiểm tra bổ sung sau rà soát
+## Follow-up checks
 
-- Lỗi trình duyệt tái hiện khi lần mô phỏng thứ hai trả về sau khi lưu. Admin BFF từ chối đúng với HTTP 403 nhưng phản hồi mô phỏng cũ che mất lỗi. `5d17267` khóa nút lưu và mô phỏng khi đang xử lý. Bài Chrome giữ phản hồi lại, xác nhận nút bị khóa, rồi kiểm tra HTTP 403 và lỗi hiển thị. Đã qua bốn lượt trên image mới.
-- Earning từng trả 403 khi người nộp tự duyệt nhưng thiếu nhật ký từ chối. `543bd4a` ghi mã lý do sau khi giao dịch thất bại đã quay lui. Test xác nhận trạng thái `SUBMITTED`, đúng một bản ghi `ModuleBlocked`, đúng digest và không có ghi chú do người gọi cung cấp.
-- Bài Core tại `593e542` kiểm tra tuyến PAUSED khi khóa bị thiếu. Máy chủ HTTP thử nghiệm trả về trang kết quả rỗng, sai phiên bản, nhiều kết quả, sai lần chờ và sai loại bước. Không có yêu cầu tạo lại instance hoặc gửi tín hiệu. Đây là kiểm tra hợp đồng riêng của relay.
-- Bài Earning tại `1a708db` kiểm tra nguồn siết quyền và nhận dạng module sau khi bị chặn. Giữ thông tin phân loại đã chốt để tra cứu, bỏ quyền dùng nhóm đó cho lần cấp mới.
+- A second simulation response hid a legitimate HTTP 403 after a save. Commit `5d17267` disabled save and simulation during the request. Chrome delayed the response, verified the controls were disabled and checked the displayed 403. Four runs passed on the new image.
+- Earning previously rejected self-approval with 403 without an audit record. Commit `543bd4a` recorded a reason code after rollback. The test found `SUBMITTED` and exactly one `ModuleBlocked` record with the right digest and no caller-supplied note.
+- The Core relay contract test at `593e542` exercised a PAUSED route with a missing key. Its HTTP fixture supplied an empty result page, wrong version, multiple results, wrong wait attempt and wrong step type. The relay neither recreated an instance nor sent a signal.
+- The Earning test at `1a708db` checked stricter source permissions and module identity after a block. It preserved the settled classification for lookup and prevented reuse for a new award.
 
-## Giới hạn nghiệm thu
+## Acceptance limits
 
-- Trong 24 ticket, tiêu chí về đội độc lập ở ticket 04 của SDK (ca MOD-T01) còn chờ xác nhận. Người triển khai đã tự chạy lại từ gói sạch. Các dấu kiểm trong ticket chỉ áp dụng cho phạm vi lab.
-- Về workflow, WF-T08 là quyết định hoãn được lưu tại ticket 12. Việc ghi nhận quyết định này đã hoàn tất. Chưa triển khai hay chạy ca ngoại lệ cashback.
-- Đã kiểm tra cổng quan sát chỉ đọc và kết quả 0 điểm sau thu hồi qua các ca riêng. Chưa thử dữ liệu ngân hàng thật, nhiều bên thuê dùng chung runner hoặc việc chuyển hồ sơ đang xử lý giữa hai BPM.
+- Among 24 tickets, SDK ticket 04 (MOD-T01) still needs an independent team to validate the kit. The implementer reran it from a clean archive. Ticket checkmarks cover lab results only.
+- Workflow ticket 12 recorded the deferral of WF-T08. The cashback exception case has yet to be implemented or run.
+- Separate cases verified the read-only Observation interface and a zero-point outcome after revocation. Live bank data, a shared multi-tenant runner and transfer of active cases between BPM providers remain outside the evidence.
 
-## Điều kiện mở rộng
+## Conditions for expanding the trial
 
-| Phạm vi | Quyết định | Phụ trách và phê duyệt |
+| Scope | Decision | Responsible parties |
 |---|---|---|
-| A/P1, B/P1, C/P1 | Tiếp tục lab, cách ly v2 trong diễn tập. Giữ OFF bên ngoài lab. Xử lý hồ sơ chờ trước khi đề nghị mở. | Đội Loyalty và vận hành chuẩn bị bằng chứng. Chủ Program, an toàn thông tin và QA ngân hàng phê duyệt. |
-| B/P2, B/P3 và C/P2 | Giữ nguyên cấu hình. Kiểm thử phân quyền chưa thay thế nghiệm thu nghiệp vụ độc lập của từng Program. | Chủ Program tương ứng duyệt phạm vi và nguồn dữ kiện. |
-| BPM riêng, worker, ngoại lệ chi tiền | Hoãn đến khi có hợp đồng và kế hoạch xử lý sự cố được duyệt. | Đội tích hợp ngân hàng cùng vận hành thanh toán và kiểm soát rủi ro. |
+| A/P1, B/P1, C/P1 | Continue in the lab, isolate v2 during drills and keep OFF elsewhere. Resolve open cases before requesting expansion. | Loyalty and Operations prepare evidence. Program owners, security and bank QA approve. |
+| B/P2, B/P3, C/P2 | Keep current settings. Each Program needs independent business acceptance in addition to authorization tests. | Each Program owner approves scope and data sources. |
+| Bank BPM, workers, payment exceptions | Defer until contracts and incident procedures are approved. | Bank integration, payments operations and risk control. |
 
-Chỉ thử một Program tại một thời điểm. Xác minh nguồn gốc mã, giới hạn tài nguyên, xác thực dịch vụ, bảo toàn lịch sử, thử tải theo số liệu ngân hàng và có người duyệt rõ tên. Đối chiếu tuần tự các chế độ OFF, OBSERVE và COORDINATE. Nếu sai quyền, mất liên kết hoặc lệch sổ, dừng tiếp nhận mới, giữ hồ sơ cũ đúng bên xử lý và đối soát trước khi thử lại. Chưa có phê duyệt cho một đợt triển khai ngoài lab.
+Trial one Program at a time. Verify code provenance, resource bounds, service authentication, history retention, representative load and named approvers. Compare OFF, OBSERVE and COORDINATE in order. On scope errors, broken links or ledger discrepancies, pause new intake, preserve routing for existing cases and reconcile before retrying. No rollout beyond the lab has been approved.
 
 ## Standards
 
-Rà soát từ `ad7d5c6` đến `6f46452`. Các thay đổi ở `a02673d` xử lý sáu điểm sai hợp đồng và hai nhận xét thiết kế.
+The review covered `ad7d5c6` through `6f46452`. Commit `a02673d` addressed six contract defects and two design comments.
 
-1. `RuleWorkflows.enqueue` từng bỏ qua tuyến đã lưu khi mất khóa. Kiểm tra PAUSED và COORDINATE diễn ra cả khi khóa bị thiếu.
-2. `PolicyEvaluator` từng nhập lại quan sát cũ thiếu tham chiếu sau khi nguồn siết quyền. `PolicyFacts.restore` đối chiếu lại phạm vi, kiểu, đơn vị và yêu cầu tham chiếu.
-3. `BankModules.populate` từng ghi đè phân loại đã có khi thu hồi. Giữ nguyên nhóm, lý do và chi phí đã lưu. Tách nguyên nhân dừng sang `blockedReason`.
-4. `DryRunService` dùng giao dịch chỉ đọc, không thể khóa chia sẻ quyền module trên PostgreSQL. Đã sửa biên giao dịch và kiểm thử cả hai đường mô phỏng.
-5. `_module` từng trùng tên dữ kiện hợp lệ. Khóa nội bộ `_module.evidence` nằm ngoài cú pháp tên dữ kiện.
-6. OpenAPI từng bỏ sót giá trị null của trường mở rộng cho hồ sơ cũ. Đã chỉnh hợp đồng Admin BFF, Core và Earning.
-7. Hai chỗ xác minh WAIT khác nhau. Dùng chung `atWait` để xác nhận loại bước, mã thực thi và số lần thử.
-8. Bỏ tham số boolean luôn bằng false ở hàm mô phỏng.
+1. `RuleWorkflows.enqueue` previously bypassed a saved route when a key disappeared. It now checks PAUSED and COORDINATE even without the key.
+2. `PolicyEvaluator` could restore an Observation without a reference after access tightened. The reviewed implementation of `PolicyFacts.restore` rechecked scope, type, unit and reference requirements.
+3. `BankModules.populate` could overwrite a saved classification on revocation. It retained the original group, reason and cost and separated the blocking cause into `blockedReason`.
+4. A read-only `DryRunService` transaction prevented PostgreSQL from taking a shared lock on module access. The fix changed the transaction boundary and tested both simulation paths.
+5. `_module` conflicted with a valid fact name. The internal `_module.evidence` key falls outside the fact name grammar.
+6. The Admin BFF, Core and Earning OpenAPI contracts now allow null extension fields on earlier records.
+7. Two WAIT checks now share `atWait` to verify step type, execution ID and attempt.
+8. Removed a simulation boolean argument that was always false.
 
-**Tổng cộng 8 phát hiện.** Rủi ro lớn nhất là bỏ qua tuyến đang tạm dừng sau khi mất khóa.
+**Eight findings.** The greatest risk was bypassing a paused route after losing the key.
 
 ## Spec
 
-1. WF yêu cầu đúng biên nhận của Earning. Core từng bỏ qua nội dung phản hồi PATCH. Đã đối chiếu rule, Program và mã hồ sơ trước APPLIED. Biên nhận sai chuyển REVIEW.
-2. WF yêu cầu giới hạn quyền theo dịch vụ. Tách khóa quản trị Core, khóa Rochallor, khóa BPM và khóa mô phỏng. Thử gọi chéo bằng từng khóa.
-3. WF yêu cầu giữ khóa qua các lần gửi lại. Studio từng mất khóa khi tải lại. Giữ UUID của lần gửi chưa nhận phản hồi trong phiên tab theo Program, rule và phiên bản. Thử hủy phản hồi sau khi máy chủ đã ghi.
-4. WF yêu cầu tín hiệu sau timer và tranh chấp với hủy. Đã thêm định nghĩa có timer và thử hai lệnh đồng thời trên engine thật.
-5. MOD yêu cầu giữ kết quả đã chốt khi thu hồi. Đã tách lý do dừng khỏi phân loại được lưu.
-6. MOD yêu cầu kiểm tra quyền trên mọi đường mô phỏng. Đã sửa giao dịch của đường chạy theo mã rule và thử lại bằng tài khoản chỉ đọc.
+1. Core now matches the rule, Program and request ID in Earning's PATCH receipt before marking APPLIED. Incorrect receipts enter REVIEW.
+2. Core administration, Rochallor, BPM and simulator credentials were separated and tested across services.
+3. Studio retains the unanswered submission UUID across reloads in the same tab, scoped by Program, rule and version. The test dropped the response after persistence.
+4. A timer definition and two concurrent commands exercised signals after a timer and a cancellation race on the running engine.
+5. The module block reason is stored separately from the settled classification after revocation.
+6. The simulation path by rule ID now checks permissions with a corrected transaction boundary. A read-only user exercised the path.
 
-**Tổng cộng 6 phát hiện.** Rủi ro lớn nhất là ghi APPLIED trước khi đối chiếu biên nhận. Hai mục về bảo toàn bằng chứng và mô phỏng cũng xuất hiện ở nhóm Standards.
+**Six findings.** Prematurely marking APPLIED before checking the receipt was the greatest risk. The evidence and simulation findings also appear under Standards.

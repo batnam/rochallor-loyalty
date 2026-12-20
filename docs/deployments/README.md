@@ -4,6 +4,19 @@ Each deployment serves one bank. Its databases, Kafka, identities and operating 
 The three sample profiles use synthetic data in a lab. A valid profile describes the requested
 configuration. Connector certification, identity checks and production credentials require separate evidence.
 
+## Workflow infrastructure
+
+Each bank runs its own [Rochallor Engine and database](../guides/workflow-engine.md).
+The base Compose file declares `workflow-db`, the pinned GHCR image and the one-shot
+`workflow-init` publisher. Verify all three definitions before accepting new orders.
+Use a dedicated database, private network and authenticated ingress per bank. Store
+the Engine database backup alongside the recovery plan for the four application databases.
+
+Bank profiles set `BANK_WORKFLOW_OBSERVE_PROGRAM=0`. Select a rule route explicitly
+after configuring the protected Admin BFF. The profile leaves the independent Redemption
+worker enabled for new third-party vouchers. Payment and partner endpoints still need
+bank configuration.
+
 ## Configuration inventory
 
 Paths start in `src/loyalty-<service>`. Each service reads `src/main/resources/application.yml`.
@@ -19,13 +32,27 @@ use `KAFKA_BOOTSTRAP_SERVERS`. The BFFs call internal HTTP endpoints.
 | Redemption | Payments Operations | `CORE_BASE_URL`, `CAMPAIGN_BASE_URL`, `PAYMENT_HUB_BASE_URL`, `VOUCHER_PARTNER_BASE_URL` are URLs. Reservation TTL is seconds. Cashback key is a secret. Retry delay is an ISO duration and max checks is an integer. | Default program ID 1. `CashbackProcessor` uses VND if v1 omits currency. `CashbackRecovery` defaults to 10 checks 30 seconds apart. Missing account key blocks new cashback. Compose supplies a local test key. |
 | Campaign | Campaign Operations | `campaign.default-program-code` is copied to new campaigns by `CampaignService`. Drawing uses a cron string and a secret from `SELECTION_HMAC_SECRET`. | Defaults 1 and `RDB_REWARDS`. V3 aligns the sample program code. Campaigns persist scheduled instants. Do not change the secret for a drawing in progress. |
 | Integration Bridge | Integration | `bridge.topics` contains topic strings. `bridge.payment` maps provider types to earn sources. Velocity limits are integers. Voucher authentication uses `VOUCHER_WEBHOOK_HMAC_SECRET`. | v1 schemas accept numeric customer IDs. Card spend and payments allow USD and VND. Check each source contract before enabling a currency or connector. |
-| Mobile BFF | Mobile and IAM | `CORE_BASE_URL`, `REDEMPTION_BASE_URL`, `CAMPAIGN_BASE_URL` route HTTP calls. `SERVER_PORT` is an integer, default 8090. | The local fixture accepts numeric CIF. With IAM enabled use the five v2 operations, bearer and matching identity headers. Resolve ownership and scope separately from the payout account. |
+| Mobile BFF | Mobile and IAM | `CORE_BASE_URL`, `REDEMPTION_BASE_URL`, `CAMPAIGN_BASE_URL` route HTTP calls. `SERVER_PORT` is an integer, default 8090. | The local fixture accepts numeric CIF. With IAM enabled use the seven v2 operations, bearer and matching identity headers. Resolve ownership and scope separately from the payout account. |
 | Admin BFF | Operations and IAM | Same backend URLs plus `EARNING_BASE_URL`. Port defaults to 8091. Admin operations take program or resource IDs and actor context. | IAM supplies actor, roles and programs. Supplying actor or role query parameters in protected mode is forbidden. A live rollout needs bank identity and proof verification. |
 
 The base Compose file sets service DNS names. The E2E overlay overrides TTL, polling, velocity
 and two caps. `e2e/config.py` reserves program 1 and customer 90001 for the v1 journey.
 Use those values only to check backwards compatibility. Keep the numeric customer ID distinct
 from the generated membership ID. Never use a payout account as a customer key.
+
+### Upgrade and access checks
+
+Compare Flyway history against the [data catalogue](../supporting-artifacts/data-catalogue.md) in each database. The current versions are Core V25, Earning V16, Redemption V9 and Campaign V4. Verify existing grants, partially delivered targets, reward prices and open approvals before enabling new writes.
+
+| Boundary | Deployment check |
+|---|---|
+| Protected Mobile | Test opt-in, opt-out, balance, transactions, eligible rewards, placement and order status with the same verified identity. Bind step-up to the accepted quote and account. |
+| Protected Admin | Check the actor, role and program independently. Expose Policy Studio through the authenticated gateway. Confirm a rule submission retry returns its original request. |
+| Trusted Core evidence | Configure separate `bank.expiry.notice-key` and `bank.identity.reverification-key` values for the notice and identity providers. Verify the receipt against the original cohort or closure. |
+| Optional modules | Admin and Earning share `bank.modules.key`. Only Earning calls the private runner using `bank.modules.runner-key`. Verify the selected program grant, version and digest. |
+| Rule workflow route | Admin and Core share `bank.workflow.key`. Configure independent provider credentials and observe a matched approval before coordination. Preserve the route on open requests. |
+
+The [extension lab](../supporting-artifacts/extension-lab.md) adds the module runner, protected routes and a workflow fault proxy. Never include service credentials in browser requests or reports.
 
 ## Validate and render a lab profile
 
@@ -138,6 +165,15 @@ B and C the matrix expects a rejection before any payout. Successful local synch
 with USD and THB in the unrestricted test harness only verify money handling.
 
 ## Run the isolated bank labs
+
+Keep the following Kafka loopback ports free for the selected profile. The harness
+sets the advertised listener and test client together. The base stack keeps port 29092.
+
+| Profile | Journey and simulator runs | Controls and extensions |
+|---|---:|---:|
+| Bank A | 20092 | 21092 |
+| Bank B | 25092 | 26092 |
+| Bank C | 30092 | 31092 |
 
 Use a clean checkout, Python 3.12 in a virtual environment, JDK 25, Docker and Compose with
 `!override` support. Run from the repository root. Use a fresh reports directory for each build.

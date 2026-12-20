@@ -14,8 +14,11 @@ public interface IdempotencyRepository extends JpaRepository<IdempotencyKey, Ide
     int lockEvent(@Param("event") String event);
 
     @Modifying
-    @Query("update IdempotencyKey k set k.pendingRequest=null, k.nextAttempt=null where k.eventId=:event and k.programId=:program and k.pendingRequest is not null")
-    int delivered(@Param("event") String event, @Param("program") long program);
+    @Query("""
+            update IdempotencyKey k set k.pendingRequest=null, k.nextAttempt=null
+             where k.eventId=:event and k.programId=:program and k.pendingRequest=:request
+            """)
+    int delivered(@Param("event") String event, @Param("program") long program, @Param("request") String request);
 
     @Query(value = """
             update idempotency_key set next_attempt=now()+:seconds * interval '1 second'

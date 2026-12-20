@@ -1,6 +1,5 @@
 package io.github.batnam.loyalty.redemption.saga;
 
-import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -36,7 +35,6 @@ public class CashbackRecovery {
     }
 
     @Scheduled(fixedDelayString = "${redemption.cashback.poll:PT5S}")
-    @SchedulerLock(name = "cashbackRecovery", lockAtMostFor = "PT5M")
     public void reconcile() {
         for (long id : sagas.dueCashback(Instant.now(), Limit.of(20))) {
             try {
@@ -48,6 +46,7 @@ public class CashbackRecovery {
         }
     }
 
+    // The row lock and persisted next check arbitrate replicas. A dead worker can delay only its order.
     private RedemptionSaga claim(long id) {
         RedemptionSaga saga = sagas.findBySagaId(id).orElseThrow();
         CashbackOrder order = saga.getCashback();

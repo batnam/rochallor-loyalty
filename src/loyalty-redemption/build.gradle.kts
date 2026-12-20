@@ -1,5 +1,5 @@
 // loyalty-redemption — two-phase redemption Saga (C4 L3 loyalty-redemption).
-// Stack: Java 25 (LTS) · Spring Boot 4.x · Spring Data JPA + PostgreSQL · Flyway · ShedLock
+// Stack: Java 25 (LTS) · Spring Boot 4.x · Spring Data JPA + PostgreSQL · Flyway
 //        · Spring Kafka · Gradle Kotlin DSL — synced with loyalty-core / loyalty-earning.
 // Same outbound-HTTP profile as earning (it calls loyalty-core's Reservation API), plus three more
 // external dependencies fulfilled by the adapters (Payment Hub, 3rd-Party Voucher provider,
@@ -13,7 +13,7 @@ plugins {
 }
 
 group = "io.github.batnam.loyalty"
-version = "0.1.0"
+version = "1.0.0"
 
 java {
     toolchain {
@@ -24,8 +24,6 @@ java {
 repositories {
     mavenCentral()
 }
-
-extra["shedlockVersion"] = "5.16.0"
 
 dependencies {
     // Onion rings: app → infra → domain.
@@ -43,10 +41,6 @@ dependencies {
     implementation("org.springframework.boot:spring-boot-flyway")
     implementation("org.flywaydb:flyway-database-postgresql")
     runtimeOnly("org.postgresql:postgresql")
-
-    // Distributed lock for multi-pod @Scheduled jobs (Outbox Relay) — L3 §4.
-    implementation("net.javacrumbs.shedlock:shedlock-spring:${property("shedlockVersion")}")
-    implementation("net.javacrumbs.shedlock:shedlock-provider-jdbc-template:${property("shedlockVersion")}")
 
     // Spring Boot 4 defaults to Jackson 3 (tools.jackson); we pin Jackson 2 (com.fasterxml) +
     // JSR-310 so outbox / Kafka payloads serialize the same way core + earning emit them.

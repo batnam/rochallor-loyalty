@@ -1,0 +1,20 @@
+{
+  "id": "loyalty-voucher",
+  "name": "Settle a third-party voucher reservation",
+  "steps": [
+    {"id": "outcome", "name": "Wait for verified delivery or hold expiry", "type": "WAIT", "nextStep": "settle"},
+    {
+      "id": "settle",
+      "name": "Choose the settlement action",
+      "type": "DECISION",
+      "conditionalNextSteps": {
+        "#result == 'ISSUED'": "commit",
+        "#result == 'DECLINED'": "release",
+        "#result == 'EXPIRED'": "done"
+      }
+    },
+    {"id": "commit", "name": "Commit held points", "type": "SERVICE_TASK", "jobType": "loyalty.voucher.commit", "retryCount": 3, "nextStep": "done"},
+    {"id": "release", "name": "Release points and restore inventory", "type": "SERVICE_TASK", "jobType": "loyalty.voucher.release", "retryCount": 3, "nextStep": "done"},
+    {"id": "done", "name": "Settlement complete", "type": "END"}
+  ]
+}

@@ -125,7 +125,9 @@ public class PolicyEvaluator {
         return earlier ? "WAITING_CLOSE" : "APPLIED";
     }
 
-    private Awards.Result prior(EarnEvent event, long program, Policy policy, Map<String,Object> values) {
+    private record Prior(Map<String,Object> facts, Awards.Result result) {}
+
+    private Prior prior(EarnEvent event, long program) {
         return db.query("""
                 select facts::text,result::text from policy_decision
                  where event_id=? and program_id=? and state in ('WAITING_FACTS','WAITING_CLOSE')
@@ -134,8 +136,7 @@ public class PolicyEvaluator {
             try {
                 Map<String,Object> saved = mapper.readValue(rs.getString(1),
                         new com.fasterxml.jackson.core.type.TypeReference<>() {});
-                inputs.restore(program, policy, saved, values);
-                return mapper.readValue(rs.getString(2), Awards.Result.class);
+                return new Prior(saved, mapper.readValue(rs.getString(2), Awards.Result.class));
             } catch (JsonProcessingException ex) {
                 throw new IllegalStateException("invalid waiting decision", ex);
             }
@@ -179,7 +180,8 @@ public class PolicyEvaluator {
         }, program, id, rule.epoch(), period, event.eventId(), policy.shadow() ? "SHADOW" : "APPLIED", !policy.shadow());
         long spent = consumed.entrySet().stream().filter(e -> !e.getKey().endsWith(".uses"))
                 .mapToLong(Map.Entry::getValue).reduce(0L, Math::addExact);
-        var values = facts(event, member);
+        var saved = policy.shadow() ? null : prior(event, program);
+        var values = saved == null ? facts(event, member) : saved.facts();
         var revision = rules.findById(rule.ruleId())
                 .filter(r -> r.getProgramId() == program && r.getStatus() == RuleStatus.ACTIVE
                         && r.getVersion() == rule.version() && rule.epoch().equals(r.getPolicyEpoch())
@@ -194,17 +196,18 @@ public class PolicyEvaluator {
                 .filter(limit -> limit.mandatoryFrom() != null && !event.occurredAt().isBefore(limit.mandatoryFrom()))
                 .mapToLong(limit -> Math.max(0, limit.maxPoints() - spent)).min().orElse(Long.MAX_VALUE);
         try {
-            inputs.populate(program, event, policy, values);
+            inputs.resolve(program, event.customerId(), event.occurredAt(), policy,
+                    saved == null ? List.of() : policy.facts(), values);
         } catch (IllegalArgumentException invalid) {
             if (!policy.shadow()) throw invalid;
             record(event, member, rule, period, values, new Awards.Result(Map.of(), java.util.Set.of()), "SHADOW_ERROR");
             return null;
         }
-        if (member.tierCode() != null && member.activeSince() != null && member.activeSince().isAfter(event.occurredAt())) {
+        if (saved == null && member.tierCode() != null && member.activeSince() != null
+                && member.activeSince().isAfter(event.occurredAt())) {
             values.put("tier", member.tierCode());
             values.put("multiplier", member.earnMultiplier());
         }
-        var prior = policy.shadow() ? null : prior(event, program, policy, values);
         if (policy.module() != null) modules.populate(program, policy.module(), values);
         if (policy.shadow()) {
             try {
@@ -223,6 +226,7 @@ public class PolicyEvaluator {
             record(event, member, rule, period, values, result, state);
             return null;
         }
+        var prior = saved == null ? null : saved.result();
         if (prior != null && !prior.waiting().isEmpty() && policy.limit() == null && ceiling == Long.MAX_VALUE && source.isEmpty()) {
             // A previously settled group, even one worth zero, cannot compete again after a refund.
             var combined = new HashMap<>(prior.grants());
@@ -268,23 +272,8 @@ public class PolicyEvaluator {
                     benefit.balance() == Policy.Balance.QUALIFYING ? 0 : points, benefit.proportional(), recovery, policy.expiryMonths()));
         }
         Object amount = event.payload().get("amount");
-        var request = new LedgerEarnRequest(event.eventId(), event.customerId(), id, program, event.source(),
+        return new LedgerEarnRequest(event.eventId(), event.customerId(), id, program, event.source(),
                 amount == null ? null : new BigDecimal(amount.toString()), (String) values.get("currency"),
                 event.occurredAt(), grants, targets, partial ? true : null);
-        if (partial) {
-            String snapshot = json(request);
-            if (db.update("""
-                    update policy_decision set partial_request=?::jsonb where event_id=? and program_id=?
-                      and delivered_partial is distinct from ?::jsonb
-                    """,snapshot,event.eventId(),program,snapshot) == 0) return null;
-        }
-        return request;
-    }
-
-    public void confirmPartial(LedgerEarnRequest request) {
-        db.update("""
-                update policy_decision set delivered_partial=partial_request
-                 where event_id=? and program_id=? and partial_request=?::jsonb
-                """,request.eventId(), request.programId(),json(request));
     }
 }

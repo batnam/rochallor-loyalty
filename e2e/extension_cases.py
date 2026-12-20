@@ -269,15 +269,15 @@ def gateway(http, path, body=None):
 @pytest.fixture(scope="module", autouse=True)
 def definitions(http):
     poll(lambda: gateway(http, "/readyz").status_code, lambda n: n == 200, timeout_s=40, what="Rochallor")
-    for i in (1, 2, 3):
-        if gateway(http, f"/v1/definitions/loyalty-rule/versions/{i}").status_code != 200:
-            wait = {"id": "decision", "name": "Verified decision", "type": "WAIT", "nextStep": "done"}
-            if i == 3:
-                wait["boundaryEvents"] = [dict(type="TIMER", duration="PT4S", interrupting=True, targetStepId="done")]
-            response = gateway(http, "/v1/definitions", {"id": "loyalty-rule", "name": f"Rule review {i}", "steps": [
-                wait,
-                {"id": "done", "name": "End", "type": "END"}]})
-            assert response.status_code == 201, response.text
+    for i in (1, 2):
+        expected = json.loads((config.REPO_ROOT / "workflows/rule-activation" / f"v{i}.json").read_text())
+        assert gateway(http, f"/v1/definitions/loyalty-rule/versions/{i}").json() == dict(expected, version=i)
+    # The fault lab alone adds an interrupting timer to exercise unexpected completion.
+    if gateway(http, "/v1/definitions/loyalty-rule/versions/3").status_code == 404:
+        expected["name"] = "Rule review 3"
+        expected["steps"][0]["boundaryEvents"] = [
+            dict(type="TIMER", duration="PT4S", interrupting=True, targetStepId="done")]
+        assert gateway(http, "/v1/definitions", expected).status_code == 201
 
 
 def fault(http, action, owner="rochallor"):
@@ -576,7 +576,7 @@ def test_workflow_split_restart(http, browser):
     trace = workflow(http, other, "WAITING")
     token = proof(http, other, item["version"], "REJECTED")
     route(http, "PAUSED")
-    compose("stop", "-t", "1", "rochallor")
+    compose("stop", "-t", "1", "rochallor-engine")
     try:
         confirm(http, other, token, "REJECTED", expected=409)
         page, checker = embed(browser, employee(http, "checker", [CHECKER]))
@@ -586,7 +586,7 @@ def test_workflow_split_restart(http, browser):
         expect(checker.locator("#flowDetail")).to_contain_text("UNAVAILABLE")
         page.close()
     finally:
-        compose("start", "rochallor")
+        compose("start", "rochallor-engine")
     poll(lambda: gateway(http, "/readyz").status_code, lambda n: n == 200, timeout_s=30, what="engine recovery")
     assert confirm(http, other, token, "REJECTED")["status"] == "REJECTED"
     assert workflow(http, other, "MATCHED")["instanceId"] == trace["instanceId"]
@@ -1106,7 +1106,7 @@ def test_lab_logs_and_evidence_exclude_sensitive_values():
     import re
 
     logs = compose("logs", "--no-color", "loyalty-admin-bff", "loyalty-core", "loyalty-earning",
-                   "module-runner", "workflow-gateway", "rochallor")
+                   "module-runner", "workflow-gateway", "rochallor-engine")
     evidence = Path(os.environ["EXTENSION_EVIDENCE"]).read_text()
     markers = [os.environ[key] for key in ("LAB_IAM_FIXTURE", "LAB_IAM_SERVICE", "LAB_WORKFLOW_SERVICE",
                "LAB_ROCHALLOR_KEY", "LAB_BPM_KEY", "LAB_WORKFLOW_FIXTURE", "LAB_MODULE_RUNNER",

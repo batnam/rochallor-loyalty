@@ -1,7 +1,7 @@
 package io.github.batnam.loyalty.earning.api;
 
 import io.github.batnam.loyalty.earning.policy.PolicyPreview;
-import io.github.batnam.loyalty.earning.config.EarningProperties;
+import io.github.batnam.loyalty.earning.policy.PolicyDelivery;
 import io.github.batnam.loyalty.earning.source.EarnSourceRegistry;
 import io.github.batnam.loyalty.earning.policy.PolicyFacts;
 import org.springframework.web.bind.annotation.*;
@@ -15,18 +15,18 @@ public class PolicyController {
 
     private final EarnSourceRegistry registry;
 
-    private final EarningProperties.Recovery recovery;
+    private final PolicyDelivery delivery;
 
-    public PolicyController(PolicyPreview preview, PolicyFacts facts, EarnSourceRegistry registry, EarningProperties props) {
-        this.recovery = props.recovery();
+    public PolicyController(PolicyPreview preview, PolicyFacts facts, EarnSourceRegistry registry, PolicyDelivery delivery) {
+        this.delivery = delivery;
         this.registry = registry;
         this.facts = facts;
         this.preview = preview;
     }
 
     @GetMapping("/pending")
-    public PolicyPreview.Queue pending(@PathVariable long programId) {
-        return preview.queue(programId, recovery);
+    public PolicyDelivery.Queue pending(@PathVariable long programId) {
+        return delivery.queue(programId);
     }
 
     @GetMapping("/limit-changes")
@@ -42,8 +42,8 @@ public class PolicyController {
     }
 
     @GetMapping("/decisions")
-    public PolicyPreview.Decision decision(@PathVariable long programId, @RequestParam String eventId) {
-        return preview.decision(programId, eventId);
+    public PolicyDelivery.Decision decision(@PathVariable long programId, @RequestParam String eventId) {
+        return delivery.decision(programId, eventId);
     }
 
     @PostMapping("/simulate")

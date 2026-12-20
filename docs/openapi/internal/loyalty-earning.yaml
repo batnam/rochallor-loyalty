@@ -7,13 +7,13 @@ info:
     Internal routes for trusted services. The isolated lab uses HTTP. A bank deployment
     must protect service identity and restrict direct access to administrative routes.
 
-    This spec documents the surface that `loyalty-earning` exposes per
-    [L3 §6](../../c4/level-3-loyalty-earning.md#6-external-edges-re-exposed-from-l2):
-    the **Earn Source registry** and **Earning Rule** authoring / dry-run / activation operations.
+    Includes the Earn Source registry, v1 rules, v2 policy simulations and
+    decision evidence, fact upgrades and program module grants. Admin BFF
+    checks the employee's scope and supplies the service key for module routes.
 
     The translated customer event drives historical member lookup, target selection and
     POST /ledger/earn-events in Core. For an empty target set, acknowledge the source at
-    POST /ledger/earn-events/no-targets. Only targets with a posted entry emit PointsEarned
+    POST /ledger/earn-events/no-targets. Only non-empty final target receipts emit PointsEarned
     on loyalty.earning.points_earned.v1.
 
     The Admin BFF opens an approval for a draft. Core calls this internal endpoint
@@ -85,7 +85,7 @@ paths:
         - { name: X-Service-Key, in: header, required: true, schema: { type: string } }
       responses:
         '200':
-          description: Usable module references including immutable content digest.
+          description: Only GRANTED versions for this program, including the immutable content digest.
           content:
             application/json:
               schema: { type: array, items: { type: object } }
@@ -127,7 +127,10 @@ paths:
       parameters: [ { $ref: '#/components/parameters/ProgramId' } ]
       responses:
         '200':
-          description: Queue size and age against the configured warning thresholds.
+          description: |
+            Counts decisions awaiting facts, period close or late review and outstanding final
+            requests. A partial request is included in its waiting decision. The warning uses
+            the configured count and age thresholds.
           content:
             application/json:
               schema:
@@ -286,7 +289,11 @@ paths:
                       facts: { type: object, additionalProperties: true }
       responses:
         '200':
-          description: Award totals, previous totals, affected members, missing inputs and up to 100 sample results or changes.
+          description: |
+            Award totals, affected members and up to 100 sample results or changes. Historical
+            previous totals use the saved final evaluation or the last confirmed partial.
+            A row awaiting facts or delivery, or without a recorded baseline, contributes
+            to missing at most once.
           content:
             application/json:
               schema:
@@ -319,7 +326,10 @@ paths:
         - { name: eventId, in: query, required: true, schema: { type: string } }
       responses:
         '200':
-          description: State, rule, period, grant breakdown, live totals and delivery state.
+          description: |
+            The qualifying and redeemable totals use the saved final evaluation as soon as
+            it exists, even before Core replies. Otherwise they show the last confirmed
+            partial totals or zero. Check the Core receipt for posted Ledger entries.
           content:
             application/json:
               schema:
@@ -334,7 +344,9 @@ paths:
                   result: { type: object }
                   qualifying: { type: integer, format: int64 }
                   redeemable: { type: integer, format: int64 }
-                  deliveryPending: { type: boolean }
+                  deliveryPending:
+                    type: boolean
+                    description: True while a partial or final request awaits Core confirmation. A decision can still await facts when false.
                   activationRequestId: { type: [integer, "null"], format: int64 }
                   occurredAt: { type: [string, "null"], format: date-time }
                   evidenceMissing: { type: boolean }
@@ -438,9 +450,9 @@ paths:
       x-internal: true
       summary: Replay the rule against historical EarnEvents — no side effects.
       description: |
-        Side-effect-free: same DSL Interpreter as the hot path, but no Cap Counter decrement,
-        no Ledger write, no Idempotency Key write. Dry-run consumes the EarnEvent replay log
-        (post-Bridge translation), so the operator sees exactly the input the live engine would.
+        Admin BFF converts its eventReplayWindow into two instants before calling
+        Earning. V1 evaluates historical payloads with no member context. V2 uses
+        policy history for this program. The simulation writes no grants or live caps.
       parameters:
         - $ref: '#/components/parameters/ProgramId'
         - $ref: '#/components/parameters/RuleId'
@@ -450,10 +462,10 @@ paths:
           application/json:
             schema:
               type: object
+              required: [from, to]
               properties:
-                eventReplayWindow:
-                  type: string
-                  description: 'ISO-8601 duration (e.g. `P30D`) or explicit `from`/`to` date range.'
+                from: { type: string, format: date-time }
+                to: { type: string, format: date-time }
       responses:
         '200':
           description: Simulation result.

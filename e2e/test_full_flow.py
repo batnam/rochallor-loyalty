@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -17,6 +18,7 @@ import pytest
 import requests
 
 import config
+from database import psql
 
 
 def timestamp(days=0, seconds=0):
@@ -82,6 +84,11 @@ def test_01_author_and_activate_card_spend_rule(http, journey):
     assert decide(http, pending, "APPROVED")["appliedRef"] == rule_id
     rules = admin(http, "GET", f"/programs/{config.PROGRAM_ID}/rules")
     assert next(rule for rule in rules if rule["ruleId"] == rule_id)["status"] == "ACTIVE"
+    request_id = int(pending["requestId"])
+    poll(lambda: psql("core", f"""
+        SELECT state FROM rule_workflow WHERE request_id={request_id} AND mode='OBSERVE'
+          AND owner='ROCHALLOR' AND definition_version=1 AND instance_id IS NOT NULL
+    """), lambda state: state == "MATCHED", timeout_s=25, what="observed rule activation")
     journey["rule_id"] = rule_id
 
 
@@ -254,9 +261,9 @@ def _sign_webhook(body_str: str, timestamp: int) -> str:
     return mac.hexdigest()
 
 
-def send_voucher_ready(voucher_code):
+def send_voucher_ready(voucher_code, *, handle=config.VOUCHER_EXTERNAL_REF, status="READY"):
     body = json.dumps(
-        {"jobHandle": config.VOUCHER_EXTERNAL_REF, "status": "READY",
+        {"jobHandle": handle, "status": status,
          "voucherCode": voucher_code, "partnerRef": f"PRT-{RUN}"}
     )
     ts = int(time.time())
@@ -268,6 +275,26 @@ def send_voucher_ready(voucher_code):
         timeout=10,
     )
     assert resp.status_code == 202, f"bridge rejected webhook: {resp.status_code} {resp.text}"
+
+
+def verify_voucher_workflow(saga, branch):
+    def completed():
+        ref = psql("redemption", f"SELECT instance_id FROM voucher_workflow WHERE saga_id={int(saga)}")
+        if not ref:
+            return []
+        assert ref.isalnum()
+        query = f"""
+            SELECT s.step_id FROM workflow_instance i JOIN step_execution s ON i.id=s.instance_id
+            WHERE i.id='{ref}' AND i.definition_id='loyalty-voucher' AND i.definition_version=1
+              AND i.status='COMPLETED' AND s.status='COMPLETED'
+              AND (i.variables - 'reference' - 'result')='{{}}'::jsonb
+        """
+        return sorted(subprocess.check_output(config.compose_cmd(
+            "exec", "-T", "workflow-db", "psql", "-U", "workflow", "-d", "workflow", "-Atc", query),
+            text=True, env=config.compose_env(), timeout=10).splitlines())
+
+    expected = sorted(["outcome", "settle", "done"] + ([branch] if branch else []))
+    poll(completed, lambda steps: steps == expected, timeout_s=25, what=f"Rochallor voucher steps {expected}")
 
 
 def test_07_voucher_redemption_resumes_via_webhook_and_commits(http, journey):
@@ -309,6 +336,7 @@ def test_07_voucher_redemption_resumes_via_webhook_and_commits(http, journey):
         what="voucher redemption commits after the resume webhook",
     )
     assert final["externalRef"] == voucher_code, final
+    verify_voucher_workflow(redemption_id, "commit")
 
     after = poll(lambda: _balance(http),
                  predicate=lambda b: b == before - reward["pointCost"],
@@ -412,6 +440,18 @@ def redeem(http, rid, key, expected=200):
     return r.json()
 
 
+def test_engine_compensates_declined_voucher_once(http):
+    rid = active_reward(http, "THIRD_PARTY_VOUCHER", {"sku": "E2E-DECLINED"}, inventory=1)
+    before = _balance(http)
+    sid = redeem(http, rid, "declined", expected=202)["redemptionId"]
+    for _ in range(2):
+        send_voucher_ready(None, handle="VPREF-DECLINED", status="FAILED")
+    verify_voucher_workflow(sid, "release")
+    assert http.get(f"{config.MOBILE_BFF}/redemptions/{sid}").json()["status"] == "FAILED"
+    assert http.get(f"{config.MOBILE_BFF}/rewards/{rid}").json()["inventoryRemaining"] == 1
+    assert _balance(http) == before
+
+
 def test_voucher_timeout_returns_inventory_and_releases_points(http, bus):
     rid = active_reward(http, "THIRD_PARTY_VOUCHER", {"sku": "COFFEE-REGULAR"}, inventory=1)
     before = _balance(http)
@@ -422,6 +462,7 @@ def test_voucher_timeout_returns_inventory_and_releases_points(http, bus):
     failure = bus.await_message("loyalty.redemption.failed.v1", lambda e: e.get("redemptionId") == sid,
                                 timeout_s=35)
     assert failure["reason"] == "RESERVATION_TTL_EXPIRED"
+    verify_voucher_workflow(sid, None)
     assert http.get(f"{config.MOBILE_BFF}/redemptions/{sid}").json()["status"] == "FAILED"
     assert http.get(f"{config.MOBILE_BFF}/rewards/{rid}").json()["inventoryRemaining"] == 1
     send_voucher_ready(f"LATE-{RUN}")

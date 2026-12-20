@@ -6,13 +6,14 @@ events: [`asyncapi/loyalty-campaign.yaml`](../../docs/asyncapi/loyalty-campaign.
 
 Co-locates two bounded contexts:
 
-- **Campaign** — per-Program, time-bounded earning multipliers. Authored in BEP (`DRAFT → SCHEDULED →
-  LIVE → ENDED → ARCHIVED`); the LIVE transition is **approval-gated** when the Campaign is economic
-  (carries a multiplier). The multiplier rule is *exposed* to `loyalty-earning`, never evaluated here.
+- **Campaign** stores the program, dates and optional targeting metadata. Admin BFF
+  forwards status changes. An internal campaign carrying `multiplierRule` needs a
+  nonblank `bepApprovalRef` to go LIVE. The public Admin DTOs omit both fields.
+  Publish the actual bonus through an approved rule in Earning.
 - **Drawing** — sweepstakes. Members enter via `loyalty-redemption`'s SweepstakesAdapter (the **T-13**
   surface); when a Drawing reaches its `draw_at`, the in-pod **Drawing Scheduler** fires **Winner
   Selection**, which picks K winners without replacement, records immutable winner rows, and emits
-  `loyalty.campaign.*`. Prize fulfilment is delegated back to `loyalty-redemption`.
+  `loyalty.campaign.*`. Selection records winners. Automatic prize redemption is outside this build.
 
 ## Bank profiles
 
@@ -38,26 +39,17 @@ separate campaign approval workflow.
 - **Tamper-evident audit** — every BEP write is SHA-256 hash-chained + DB-immutable.
 - **No PII** — entries reference `memberId` only.
 
-## Slice status
+## Verification
 
-| Slice | What | Tests |
-|---|---|---|
-| 1 | `CampaignStatus` / `DrawingStatus` transition matrices | `CampaignStatusTest` (7), `DrawingStatusTest` (4) |
-| 2 | Winner Selection algorithm (SEEDED_RNG / WEIGHTED / FIRST_N) | `WinnerSelectionTest` (9) |
-| 3 | Entities + repositories | (compile) |
-| 4 | Campaign CRUD + LIVE approval gate | `CampaignServiceTest` (6) |
-| 5 | Entry Service + Winner Selection Service + Drawing Scheduler | covered by IT |
-| 6 | Outbox + audit + events | covered by IT |
-| 7 | REST API + DTOs + ProblemAdvice | covered by IT |
-| 8 | Integration test | `CampaignIntegrationTest` (7) |
-
-**33 tests** — 26 unit (TDD, tests-first for pure logic) + 7 Testcontainers IT (Postgres + Kafka). No
-WireMock: campaign has no synchronous downstream dependency.
+Unit tests cover campaign and drawing transitions, winner selection and the economic
+campaign gate. `CampaignIntegrationTest` exercises the V4 limits, replay conflicts,
+concurrent entries, scheduled selection, outbox and audit against PostgreSQL and Kafka.
+Campaign has no synchronous downstream service dependency.
 
 ## Build & run
 
 ```bash
-./gradlew test          # 26 unit + 7 Testcontainers IT (Postgres + Kafka)
+./gradlew test          # unit and Testcontainers integration tests (Postgres + Kafka)
 ./gradlew bootRun       # needs Postgres + Kafka
 ```
 

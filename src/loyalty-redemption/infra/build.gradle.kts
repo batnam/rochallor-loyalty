@@ -10,7 +10,7 @@ plugins {
 }
 
 group = "io.github.batnam.loyalty"
-version = "0.1.0"
+version = "1.0.0"
 
 java {
     toolchain {
@@ -34,6 +34,7 @@ dependencies {
     api("org.springframework.boot:spring-boot-starter-json")
     // RestClient for the ledger / Payment Hub / voucher / campaign clients (no servlet container needed).
     api("org.springframework:spring-web")
+    implementation("io.github.batnam:workflow-sdk-java:1.1.2")
     // OutboxRelay stages + drains via KafkaTemplate.
     api("org.springframework.kafka:spring-kafka")
     // Jackson 2 (com.fasterxml) for outbox payloads — Spring Boot 4's starter-json is Jackson 3.

@@ -29,6 +29,7 @@ import org.springframework.web.client.RestClientResponseException;
 
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 
 /**
  * Redemption Orchestrator (L3 §3.2 / §3.3) — the two-phase Saga. {@link #submit} gates Eligibility,
@@ -41,7 +42,7 @@ import java.util.Optional;
  * their existing in-process transaction.
  */
 @Service
-public class RedemptionOrchestrator {
+public class RedemptionOrchestrator implements VoucherSettlement {
 
     private static final Logger log = LoggerFactory.getLogger(RedemptionOrchestrator.class);
     private static final ObjectMapper PARAMS = new ObjectMapper();
@@ -49,6 +50,7 @@ public class RedemptionOrchestrator {
 
     private final TransactionOperations transactions;
     private final CashbackProcessor cashback;
+    private final VoucherWorkflows workflows;
     private final Rewards rewards;
     private final EligibilityEngine eligibility;
     private final LedgerClient ledger;
@@ -62,7 +64,8 @@ public class RedemptionOrchestrator {
                                   LedgerClient ledger, AdapterRegistry adapters, SagaRepository sagas,
                                   RedemptionIdempotencyRepository idempotency, OutboxRelay outbox,
                                   RedemptionProperties props, TransactionOperations transactions,
-                                  CashbackProcessor cashback) {
+                                  CashbackProcessor cashback, VoucherWorkflows workflows) {
+        this.workflows = workflows;
         this.transactions = transactions;
         this.cashback = cashback;
         this.rewards = rewards;
@@ -206,6 +209,7 @@ public class RedemptionOrchestrator {
         if (type == RewardType.THIRD_PARTY_VOUCHER) {
             // This reference and the request key must be visible before the first partner POST.
             saga.awaitResume("saga-" + saga.getSagaId());
+            workflows.open(saga.getSagaId());
             return new Started(RedemptionResult.of(saga, false), ctx);
         }
         applyResult(saga, adapters.resolve(type).fulfil(ctx));
@@ -213,7 +217,7 @@ public class RedemptionOrchestrator {
     }
 
     private void applyResult(RedemptionSaga saga, FulfilmentResult result) {
-        switch (SagaDecider.onFulfilment(result, null)) {
+        switch (SagaDecider.onFulfilment(result, saga.getExternalRef())) {
             case SagaAction.Commit c -> {
                 Long entryId = ledger.commit(saga.getReservationId(), c.outcomeRef(), result.qualifyingDelta());
                 saga.commit(entryId, c.outcomeRef());
@@ -258,22 +262,27 @@ public class RedemptionOrchestrator {
         }
 
         FulfilmentResult result = resumed.get();
-        // Correlation ref is the parked externalRef; the decider prefers a fresh adapter ref over it.
-        switch (SagaDecider.onFulfilment(result, externalRef)) {
-            case SagaAction.Commit c -> {
-                Long entryId = ledger.commit(saga.getReservationId(), c.outcomeRef(), result.qualifyingDelta());
-                saga.commit(entryId, c.outcomeRef());
-                emitCompleted(saga);
-            }
-            case SagaAction.Release r -> {
-                ledger.release(saga.getReservationId(), r.ledgerDetail());
-                rewards.restoreInventory(saga.getRewardId());
-                saga.fail(r.failureReason());
-                emitFailed(saga, r.failureReason());
-            }
-            case SagaAction.Park p -> saga.awaitResume(p.externalRef());   // partner still pending on resume
-        }
+        if (workflows.record(saga.getSagaId(), result)) return;
+        // Orders opened before the Engine deployment retain their original settlement path.
+        applyResult(saga, result);
         sagas.save(saga);
+    }
+
+    @Override
+    @Transactional
+    public void settleVoucher(UUID reference, String instanceId, boolean commit) {
+        var evidence = workflows.verify(reference, instanceId, commit);
+        var saga = sagas.findBySagaId(evidence.sagaId()).orElseThrow();
+        if (saga.getStatus().isTerminal()) {
+            if (commit) saga.recordLateDelivery();
+            return;
+        }
+        if (saga.getStatus() != SagaStatus.FULFILLING
+                || !RewardType.THIRD_PARTY_VOUCHER.name().equals(saga.getRewardTypeCode())) {
+            throw new IllegalStateException("Unexpected voucher state");
+        }
+        applyResult(saga, commit ? FulfilmentResult.success(evidence.code())
+                : FulfilmentResult.failure("partner reported provisioning failure"));
     }
 
     /** Core already returned the points. Serialise with webhook handling before returning stock. */
@@ -282,6 +291,7 @@ public class RedemptionOrchestrator {
         sagas.findByReservationId(reservationId).ifPresent(saga -> {
             if (saga.getStatus() != SagaStatus.FULFILLING) return;
             saga.release("RESERVATION_TTL_EXPIRED");
+            if (workflows.expire(saga.getSagaId())) saga.recordLateDelivery();
             rewards.restoreInventory(saga.getRewardId());
             emitFailed(saga, saga.getFailureReason());
         });

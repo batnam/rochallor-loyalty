@@ -46,14 +46,18 @@ def isolate_ports(path, offset, adapter):
              "kafka": 29092}
     if adapter:
         ports["bank-adapter"] = 9303
+    # Keep the six lab listeners below the Linux runner's ephemeral port range.
+    kafka_host = 10092 + offset
     lines = ["services:", "  postgres:", "    ports: !override []"]
     for name, port in ports.items():
         target = 8080 if 9300 <= port <= 9303 else port
-        lines.extend([f"  {name}:", f'    ports: !override ["127.0.0.1:{port + offset}:{target}"]'])
+        host = kafka_host if name == "kafka" else port + offset
+        lines.extend([f"  {name}:", f'    ports: !override ["127.0.0.1:{host}:{target}"]'])
         if name == "kafka":
             lines.extend(["    environment:",
-                          f"      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:{port + offset}"])
+                          f"      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:{kafka_host}"])
     path.write_text("\n".join(lines) + "\n")
+    return kafka_host
 
 
 def program_overlay(overlay, root, count):
@@ -160,7 +164,7 @@ def run_matrix(banks, with_sdk=False, simulate=False, reports=None, multiple=Fal
             if controls:
                 offset += 1000
             ports = Path(tmp) / "ports.yml"
-            isolate_ports(ports, offset, simulate and not relay)
+            kafka_host = isolate_ports(ports, offset, simulate and not relay)
             env = config.compose_env()
             if controls:
                 controls_overlay(overlay, env, offset)
@@ -177,7 +181,7 @@ def run_matrix(banks, with_sdk=False, simulate=False, reports=None, multiple=Fal
             if reference is not None:
                 pin_images(expected_services, reference, project, cleanup)
             override.write_text(json.dumps(overlay))
-            env.update(E2E_HOST="127.0.0.1", E2E_KAFKA_BOOTSTRAP=f"127.0.0.1:{29092 + offset}",
+            env.update(E2E_HOST="127.0.0.1", E2E_KAFKA_BOOTSTRAP=f"127.0.0.1:{kafka_host}",
                        NO_PROXY="localhost,127.0.0.1", no_proxy="localhost,127.0.0.1")
             env.update(E2E_PROJECT=project, E2E_PORT_OFFSET=str(offset), E2E_PORTS_OVERLAY=str(ports))
             env.update(E2E_ASSUME_RUNNING="1", E2E_BANK_PROFILE=str(profile))
@@ -224,7 +228,7 @@ def run_matrix(banks, with_sdk=False, simulate=False, reports=None, multiple=Fal
                 if extensions:
                     report.update(suite="extensions", programs=len(doc["programs"]),
                                   moduleSdkSha256=sha256(archive.read_bytes()).hexdigest(),
-                                  engineSha256=sha256(Path(env["LAB_ENGINE_BINARY"]).read_bytes()).hexdigest(),
+                                  engineImage=next(i["ID"] for i in images if i["ContainerName"] == project + "-rochallor-engine-1"),
                                   evidence=[json.loads(line) for line in Path(env["EXTENSION_EVIDENCE"]).read_text().splitlines()])
                 if simulate:
                     report.update(json.loads(Path(env["E2E_SIMULATOR_REPORT"]).read_text()))

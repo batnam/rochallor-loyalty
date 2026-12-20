@@ -27,11 +27,17 @@ Assign a new positive version for every change. The digest covers all manifest
 fields, binary, test vectors and output codes. It identifies content. The
 authenticated submission binds the author. Never put customer data in test vectors.
 
-In Policy Studio, select the Program, open **Gói module của ngân hàng**, paste the
+In Policy Studio, select the Program, open the bank module panel (`#packages`), paste the
 JSON and submit. A different checker reviews the package, including code, tests and
 permissions. An administrator then grants the Program access. Each further Program
 requires a separate submission, check and grant. Use the selected version in a rule
 with `moduleGroup == 'LOCAL'`, simulate and request an independent rule approval.
+
+The program catalogue exposes GRANTED versions. RETIRE removes the version from
+new selections while existing rules can finish with it. REVOKE stops execution for
+that program. Record a reason, check affected rules and pending cases, and keep the
+original digest and saved decision evidence for review. Publish a successor through
+the same approval process when replacing a version.
 
 One invocation gets a new store with 10,000 fuel, no memory, no tables, no
 imports or WASI. Only binary Wasm up to 16 KiB is accepted. A failed test, import,

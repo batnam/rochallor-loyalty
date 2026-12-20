@@ -42,8 +42,12 @@ B has three and C has two. Each bank delivers a purchase from the previous day a
 interrupts P2, the test sends a refund and restarts Earning. Only P2 resumes and P3 receives nothing.
 The original profiles and base E2E stack are unchanged. The fixtures use synthetic lab identity headers.
 
+The quote test keeps the original 300-point order at revision 1 after the reward
+is repriced to 450 points. A new order quoting revision 1 must return HTTP 409
+`QUOTE_CHANGED`. Refresh the catalogue and confirm revision 2 before retrying.
+
 Use `--controls` for a separate run with synthetic IAM, independent account ownership checks,
-maker/checker decisions, recovery after a lost activation response and bank-day settlement.
+quote-bound step-up, maker/checker decisions, recovery after a lost activation response and bank-day settlement.
 `--ops-smoke` runs a short Bank B load exercise with a worker failure and broker restart.
 Rebuild the SDK after changing packaged contracts. Pass `--image-lock` with a previous report from the same clean commit to keep all seven
 service images fixed. See the [lab runbook](../docs/deployments/README.md) for commands,

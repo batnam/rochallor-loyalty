@@ -36,7 +36,7 @@ The archive includes the Mobile and bank adapter OpenAPI 3.0.3 files and the int
 
 ## Map a purchase
 
-Preserve the transaction time and original event ID on initial send, retry and replay. A purchase that predates enrollment earns no points in that bank program even when delivered later. Never replace the purchase time with the file arrival time. Keep the external ID as text and the payout account separate.
+Preserve the transaction time and original event ID on initial send, retry and replay. The sample bank profiles exclude purchases before enrollment, even on late delivery. An exception requires both bank permission and an approved policy effective at purchase time. The adapter must preserve the event in either case. Never replace the purchase time with the file arrival time. Keep the external ID as text and the payout account separate.
 
 In a separate terminal run the packaged adapter. The last two arguments select the synthetic
 upstream hub and the local port. The kit will serve its fixture at port 19081 when invoked below.

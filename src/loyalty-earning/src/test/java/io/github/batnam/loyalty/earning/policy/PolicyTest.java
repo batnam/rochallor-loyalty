@@ -2,10 +2,13 @@ package io.github.batnam.loyalty.earning.policy;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.mock;
 
 class PolicyTest {
     static final String EXAMPLE = """
@@ -57,17 +60,22 @@ class PolicyTest {
         var source = new PolicySettings.Source(Set.of(1L), Map.of("score", Expression.Type.NUMBER),
                 "fixture", null, null, Map.of(), true);
         var settings = new PolicySettings(null, null, null, Map.of("scores", source), null);
-        var facts = new PolicyFacts(settings, null, new ObjectMapper());
+        var facts = new PolicyFacts(settings, mock(JdbcTemplate.class), new ObjectMapper());
         var raw = new HashMap<String,Object>();
         raw.put("rating", 1);
         raw.put("_source.rating", Map.of("source", "scores"));
-        var restored = new HashMap<String,Object>();
-        facts.restore(1, policy, new HashMap<>(raw), restored);
+        var restored = new HashMap<>(raw);
+        facts.resolve(1, 10, Instant.EPOCH, policy, policy.facts(), restored);
         assertThat(restored).isEmpty();
         raw.put("_source.rating", Map.of("source", "scores", "reference", "OLD"));
-        facts.restore(2, policy, new HashMap<>(raw), restored);
+        restored.putAll(raw);
+        facts.resolve(2, 10, Instant.EPOCH, policy, policy.facts(), restored);
         assertThat(restored).isEmpty();
-        facts.restore(1, policy, new HashMap<>(raw), restored);
+        restored.putAll(raw);
+        facts.resolve(1, 10, Instant.EPOCH, policy, policy.facts(), restored);
         assertThat(restored).isEqualTo(raw);
+        restored.put("rating", "1");
+        facts.resolve(1, 10, Instant.EPOCH, policy, policy.facts(), restored);
+        assertThat(restored).isEmpty();
     }
 }

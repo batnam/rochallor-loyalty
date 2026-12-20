@@ -28,7 +28,7 @@ reserves against it, both BFFs read balance/tier/ledger from it, and it consumes
 
 ## Payment reversals
 
-Use the full Core migration chain through V22 for this release. V9 added the legacy lookup index. Drain legacy writers before accepting amount-bearing refunds.
+Use the full Core migration chain through V25 for this release. V9 added the legacy lookup index. Drain legacy writers before accepting amount-bearing refunds.
 An event ID identifies one source event across its targets. Earning submits grants after caps to `POST /ledger/earn-events`.
 A final receipt proves the evaluation finished, even for zero grants. A partial receipt
 can only gain additional grants. An incoming refund covers posted grants immediately.
@@ -53,6 +53,20 @@ against the bank statement. `REVIEW` covers partial refunds with missing evidenc
 or amount thresholds, and refunds involving already expired points. Preserve the original rows.
 Do not send an amountless reversal to clear a disputed partial refund.
 
+## Rule approval and coordination
+
+V23–V25 add submission keys, frozen rule requirements and the workflow outbox.
+A keyed retry resolves the original case within the bank. Reusing the key for another
+actor, rule or expected revision returns `409 SUBMISSION_CONFLICT`. Core checks the
+approved revision and content, then matches Earning's receipt to the rule, program
+and approval request before marking it `APPLIED`.
+
+[Rochallor Engine](../../docs/guides/workflow-engine.md) observes `RULE_ACTIVATION`
+for Program 1 in base Compose. Bank profiles require explicit routing. Core uses
+`WorkflowEngine` and its REST adapter for instance operations. Compare
+the Core decision with the separate workflow state. Pause new proposals on ambiguous
+history. Keep open cases with their original owner across cutovers and restarts.
+
 ## Slice status
 
 | Slice | Status |
@@ -65,7 +79,7 @@ Do not send an amountless reversal to clear a disputed partial refund.
 | Outbox Relay (`@Scheduled` drain → MSK) | Implemented |
 | Expiry Job (nightly with ShedLock and program lock, on re-enrollment with member lock) | Implemented |
 | Reservation TTL Sweeper (60s, ShedLock) | Implemented |
-| Approval Request Store + Adjusted entry (4-eyes delegated to BEP) + hash-chained Audit Log | Implemented |
+| Approval requests, independent checker verification, owner receipts and audit trail | Implemented |
 
 ## Bank deployments
 
@@ -75,9 +89,9 @@ expiry live here. On a bank profile, `GET /members/earn-targets` returns the pro
 active at `occurredAt`. Missing pre-migration history returns a conflict by default.
 With `includeGaps=true`, only the affected program returns `HISTORY_UNKNOWN`.
 A closed identity requires fresh bank evidence at `POST /members/reverification` followed
-by explicit enrollment. Rejoining triggers a tier review.
+by explicit enrollment. Rejoining processes overdue cohorts and reevaluates the tier under the member lock.
 An event with no eligible membership gets a durable no-target receipt. A later enrollment
-cannot make it eligible on replay.
+cannot make it eligible on replay. An approved pre-enrollment exception must be eligible at the time of purchase and allowed by the bank.
 
 Protected cashback holds remain in available-balance calculations beyond the normal TTL.
 Only the matching order can settle them. Check the independent bank outcome before release.

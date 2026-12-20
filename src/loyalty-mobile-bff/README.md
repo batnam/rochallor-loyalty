@@ -4,8 +4,8 @@ The **customer-facing edge API** — turns the RDB Mobile App's calls into compo
 the loyalty backend ([C4 L2 BFFs](../../docs/c4/level-2-containers.md);
 [`loyalty-mobile-bff.yaml`](../../docs/openapi/loyalty-mobile-bff.yaml)).
 
-Behind AWS API Gateway (route `/api/loyalty/mobile/*`) it **aggregates only** — it owns no datastore and
-produces/consumes no Kafka. It fans out over REST to:
+Compose exposes the API directly on port 8090. A bank gateway can mount it under
+`/api/loyalty/mobile`. The BFF owns no database or Kafka topics. It calls these services over REST.
 
 | Upstream | What the BFF uses it for |
 |---|---|
@@ -22,7 +22,7 @@ produces/consumes no Kafka. It fans out over REST to:
 - **Identity.** Local v1 uses the numeric CIF in a query or request body. V2 requires
   `X-Identity-Source` and `X-External-Customer-Id`. Resolve the external pair through Core,
   then look up the membership for the requested program. Member IDs are independent of CIFs.
-- **Protected mode.** With bank IAM configured, only v2 customer routes are authorized.
+- **Protected mode.** With bank IAM configured, only seven v2 routes are authorized. These cover opt-in, opt-out, balance, transactions, eligible rewards, redemption submission and status.
   Verify the Bearer credential, match both identity headers and enforce program scope.
   Check ownership when retrieving a redemption. The local compatibility mode cannot
   establish a real customer's authority.
@@ -39,7 +39,9 @@ produces/consumes no Kafka. It fans out over REST to:
   for a release. A 202 response calls for status lookup with the same identity and program.
   The bank receives a verified external identity or a legacy CIF, never a loyalty member ID.
 
-## Slice status
+## Compatibility routes
+
+The local v1 API also exposes the following operations. Tier details, expiring cohorts, terms re-acceptance and campaign views have no protected v2 equivalent.
 
 | Slice | Status |
 |---|---|
@@ -61,7 +63,7 @@ Stack: **Java 25** · **Spring Boot 4.x** · **Spring MVC (RestClient)** · **Gr
 synced with the backend services. No JPA / Flyway / Kafka (aggregation only).
 
 ```bash
-./gradlew test     # 7 WireMock-backed integration tests (all three upstreams stubbed) — no Docker needed
+./gradlew test     # unit tests and WireMock integration tests — no Docker needed
 ./gradlew bootRun  # needs core ($CORE_BASE_URL), redemption ($REDEMPTION_BASE_URL), campaign ($CAMPAIGN_BASE_URL)
 ```
 

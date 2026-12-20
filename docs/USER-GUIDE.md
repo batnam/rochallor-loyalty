@@ -1,14 +1,36 @@
-# Rochallor Loyalty Platform — Operator User Guide
+# Rochallor Loyalty Platform user guide
 
-**Audience:** Bank Employee Portal (BEP) operators — loyalty program managers, customer-service staff,
-fraud-ops, and admins who **configure and run** a loyalty Program day-to-day.
+## Choose your starting point
 
-**Scope:** how to *set up and operate* the platform — Programs, tiers, earning rules, rewards,
-redemption, campaigns, members, approvals. **Out of scope:** deployment, infrastructure, CI/CD, and
-service internals (those live in [`enterprise-architect.md`](enterprise-architect.md), the
-[C4 views](https://github.com/batnam/rochallor-loyalty/tree/main/docs/c4), and each service's `DETAILED-DESIGN.md`).
+For a map of the services, data and business flows, start with [How Rochallor Loyalty works](architecture.md).
 
-Use the Admin BFF for staff operations and the Mobile BFF for customer actions. The gateway prefixes below are examples. Set the service base URLs for your environment. All BEP and mobile screens in this guide are proposed wireframes. Use the [API catalogue](supporting-artifacts/api-catalogue.md) for available routes and the [deployment guide](deployments/README.md) for bank profiles. The lab uses synthetic credentials and accounts.
+| Your role | Start here | What you should be able to verify |
+|---|---|---|
+| First-time user | [Run your first transaction](guides/first-transaction.md) | A purchase earns 50 points once, including after a replay. |
+| Operator, customer service or checker | [Operate a Program](guides/operator.md) | Identify the owner of a pending case, reconcile the ledger and approve a reviewed change. |
+| Maintainer or deployment engineer | [Deploy and recover services](guides/maintainer.md) | Render the intended bank profile, inspect service health and migrations, and investigate interrupted delivery. |
+| Integration engineer | [Connect a bank](guides/integration.md) | Map a bank customer and a settled purchase, then confirm a partial refund and check the external payment contract. |
+| Product configurator or extension developer | [Customize a deployment](guides/customization.md) | Choose the correct configuration layer, prove the effect of a change and prepare a rollback. |
+| Bank developer or module reviewer | [Choose an SDK](guides/bank-sdks.md), [build a classifier](guides/bank-module.md) and [test a rollout](guides/bank-module-rollout.md) | Verify the classifier, inspect an award and roll back a version while preserving the member’s limit. |
+
+### How the examples fit together
+
+1. In a fresh base lab, follow the first transaction through the approval queue and ledger. Keep that Bash session open.
+2. Run the operator's read-only lookup and the customization exercise. Simulations preserve the original credit.
+3. Run the integration guide's refund exercise. A refund of 20,000 VND on the original 50,000 VND purchase reduces each balance from 50 to 30. Replay the refund to check that it applies once.
+4. Stop the lab before launching the E2E suite on the same host ports. Choose the [bank profile lab](deployments/README.md) to test event-time enrollment, multiple Programs or IAM.
+
+### Select the correct environment
+
+| Environment | Identity | Appropriate use |
+|---|---|---|
+| Base Compose | Synthetic employees via query parameters, local customer fixtures | Learn the APIs and trace points in a private lab. |
+| Managed E2E or bank simulation | Test users, synthetic transactions, provider simulators and optional IAM controls | Exercise payment, recovery and deployment scenarios. The harness owns and resets its data. |
+| Protected bank environment | Verified employee or customer context and bank-issued proofs | Use approved gateway addresses, Program scope and the bank's operating procedures. Omit fixture identity parameters. |
+
+## Operator reference
+
+Use Admin BFF for employee operations in the Bank Employee Portal (BEP) and Mobile BFF for customer actions. The gateway prefixes and numeric IDs below are examples. Replace them with the approved URLs and returned IDs from your own session. [Policy Studio](dsl/business-policies.md) is a working editor. The other screen drawings illustrate proposed portal and mobile layouts. Check the [API catalogue](supporting-artifacts/api-catalogue.md) for implemented routes and [service architecture](c4/level-2-containers.md) for ownership.
 
 ---
 
@@ -55,70 +77,39 @@ And one time-bounded overlay:
 - **Campaign** — a date-bounded promotion *within* a Program (e.g. "Dining Double Points May"), optionally
   with a **Drawing** (sweepstakes) (§9).
 
-**Economic changes.** Manual adjustments, rule activation and reward activation need an
-independent checker. Tier changes require a migration. To offer a new price through Admin,
-create a new reward draft and follow §3.
+**Economic changes.** Adjustments, rule and reward activation, shared fact upgrades and
+cohort expiry changes require an independent checker. Tier changes require a Core migration.
+To reprice an active reward, pause it and submit the new revision for approval (§7.4).
 
 **How the concepts fit together:**
 
-<p align="center">
-  <img src="images/user-guide-concept-map.svg" alt="Loyalty domain concept map">
-</p>
 
-```plantuml
-@startuml user-guide-concept-map
-title How the concepts fit together
-
-skinparam shadowing false
-skinparam defaultTextAlignment center
-skinparam ranksep 30
-skinparam nodesep 24
-skinparam rectangle {
-  BackgroundColor #0b4884
-  FontColor #ffffff
-  BorderColor #073661
-  roundCorner 12
-}
-skinparam rectangle<<cfg>> {
-  BackgroundColor #00897b
-  BorderColor #00695c
-}
-skinparam rectangle<<flow>> {
-  BackgroundColor #5d7a99
-  BorderColor #3d5470
-}
-
-rectangle "Customer\n(bank account holder)" as cust
-rectangle "Program\n(scheme: rules + tiers + rewards)" as prog
-rectangle "Member\n(= Customer opted into a Program)" as mem
-rectangle "Point Ledger\n(append-only; Redeemable + Qualifying)" as ledger
-rectangle "Tier\n(Bronze / Silver / Gold)" as tier
-
-rectangle "Earning Rules\n(DSL)" <<cfg>> as rules
-rectangle "Reward catalogue" <<cfg>> as rewards
-rectangle "Campaign + Drawing" <<cfg>> as camp
-
-rectangle "EARNING\nevent -> Rule Engine -> Earned" <<flow>> as earn
-rectangle "REDEMPTION\nreserve -> commit (Redeemed)" <<flow>> as redeem
-
-cust --> mem : opt-in (accept T&Cs)
-prog --> mem : defines roster
-mem --> ledger : owns
-ledger --> tier : Qualifying balance\ncrosses threshold
-
-prog .down.> rules : you configure
-prog .down.> rewards : you configure
-prog .down.> camp : you configure
-
-rules --> earn : drive
-earn --> ledger : writes Earned (Redeemable & Qualifying)
-mem --> redeem : spends on a Reward
-rewards --> redeem : priced in points
-redeem --> ledger : writes Redeemed
-camp --> earn : bonus points (linked rule)
-camp --> redeem : sweepstakes entry
-
-@enduml
+```mermaid
+flowchart TB
+    n_cust["Customer<br/>(bank account holder)"]
+    n_prog["Program<br/>(scheme: rules + tiers + rewards)"]
+    n_mem["Member<br/>(= Customer opted into a Program)"]
+    n_ledger["Point Ledger<br/>(append-only, Redeemable + Qualifying)"]
+    n_tier["Tier<br/>(Bronze / Silver / Gold)"]
+    n_rules["Earning Rules<br/>(DSL)"]
+    n_rewards["Reward catalogue"]
+    n_camp["Campaign + Drawing"]
+    n_earn["EARNING<br/>event → Rule Engine → Earned"]
+    n_redeem["REDEMPTION<br/>reserve → commit (Redeemed)"]
+    n_cust -->|"opt-in (accept T&Cs)"| n_mem
+    n_prog -->|"defines roster"| n_mem
+    n_mem -->|"owns"| n_ledger
+    n_ledger -->|"Qualifying balance<br/>crosses threshold"| n_tier
+    n_prog -.->|"you configure"| n_rules
+    n_prog -.->|"you configure"| n_rewards
+    n_prog -.->|"you configure"| n_camp
+    n_rules -->|"drive"| n_earn
+    n_earn -->|"writes Earned (Redeemable &<br/>Qualifying)"| n_ledger
+    n_mem -->|"spends on a Reward"| n_redeem
+    n_rewards -->|"priced in points"| n_redeem
+    n_redeem -->|"writes Redeemed"| n_ledger
+    n_camp -->|"bonus points (linked rule)"| n_earn
+    n_camp -->|"sweepstakes entry"| n_redeem
 ```
 
 ---
@@ -130,13 +121,15 @@ In a deployment with bank IAM enabled, Admin verifies the employee bearer throug
 | Role | Can do |
 |---|---|
 | `loyalty-readonly` | Permitted reads within the assigned scope. |
-| `loyalty-cs-maker` | Member lookup/ledger; **raise** adjustments and other approval requests. |
+| `loyalty-cs-maker` | Read the scoped ledger and request adjustments. |
 | `loyalty-cs-checker` | Read permitted records and confirm or reject another operator’s request. |
 | `loyalty-campaign-manager` | Author earning rules, rewards, campaigns, drawings (create/dry-run/transition). |
 | `loyalty-fraud-ops` | View fraud alerts. |
-| `loyalty-admin` | **Wildcard** — passes every role gate. Use sparingly (break-glass / platform admin). |
+| `loyalty-admin` | Passes role checks within the granted programs. Manages module access and workflow routes. Maker/checker separation still applies. |
 
-A missing/invalid token → `401`. Authenticated but lacking the role → `403`.
+Missing or invalid credentials return `401`. Missing roles, forbidden identity overrides and out-of-scope requests return `403`. With IAM, global member search, external lookup, unscoped member detail and the global reward-type list also return `403`. Use the program-scoped ledger and reward catalogue.
+
+Open `/policy-studio/index.html` through the employee gateway or the protected BEP lab. A bare development stack serves the page but needs the fixture identity on every API call. The [browser harness](https://github.com/batnam/rochallor-loyalty/blob/main/e2e/policy_studio.cjs) injects a read-only identity for local tests.
 
 ### Conventions used in every example
 
@@ -152,13 +145,9 @@ export MOBILE="https://api.rdb.example/api/loyalty/mobile"  # Mobile BFF base UR
 Send the employee bearer in the `Authorization` header. Set the content type to JSON when writing.
 
 ```bash
-# Read (GET):
-curl -s -H "Authorization: Bearer $TOKEN" "$ADMIN/programs/1/rules"
-
-# Request activation of an existing draft as the campaign manager.
-curl -s -X PATCH "$ADMIN/rules/31" -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" -d '{"status":"ACTIVE"}'
-# → 202 with requestId and status PENDING
+# Read the reviewed version before requesting activation (§6.5).
+curl -s -H "Authorization: Bearer $TOKEN" "$ADMIN/programs/1/rules" | \
+  jq '.[] | select(.ruleId == 31) | {ruleId, version, status}'
 ```
 
 | Token | Meaning |
@@ -173,38 +162,15 @@ The bank’s credential format is provider-specific. The lab uses opaque tokens.
 **BEP screen — Loyalty Admin shell** (role-gated left nav; the Program selector sits in the top bar of
 every screen; greyed items need a role you don't hold):
 
-<p align="center">
-  <img src="images/user-guide-ui-shell.svg" alt="BEP Loyalty Admin shell mockup">
-</p>
 
-```plantuml
-@startsalt user-guide-ui-shell
-{
-  {* Bank Employee Portal | Loyalty Admin | Program: ^RDB_REWARDS^ | (.) j.doe — campaign-manager | [ Sign out ] }
-  .
-  {
-    {T
-     + Loyalty Admin
-     ++ Members
-     ++ Approvals
-     ++ Earning Rules
-     ++ Rewards
-     ++ Campaigns
-     ++ Fraud Alerts
-    } |
-    {
-      "Welcome, j.doe"
-      .
-      "Roles:  loyalty-campaign-manager"
-      "Program scope:  RDB_REWARDS"
-      ==
-      .
-      "Pick a section on the left."
-      "Sections needing a role you don't hold are greyed out (403 on access)."
-    }
-  }
-}
-@endsalt
+```mermaid
+flowchart TD
+    S0["BEP · Loyalty Admin / RDB_REWARDS"]
+    S0 --> S1["Verify employee and Program grants"]
+    S1 --> S2["Select an authorized section"]
+    S2 --> S3["Members or approvals"]
+    S3 --> S4["Earning rules, rewards or campaigns"]
+    S4 --> S5["Fraud alerts"]
 ```
 
 > **Program scope.** Access to program A grants no rights to program B. This applies even to a user with `loyalty-admin`. When a resource has no program in its route, Admin resolves its owner or denies access. Global member lookup, member detail and reward-type listing return 403 in protected mode.
@@ -230,6 +196,8 @@ The bank routes work to the checker. Core records the maker and checks that the 
 | `ADJUSTMENT` | Manual goodwill / correction credit or debit | Writes an `Adjusted` ledger entry (§10.3) |
 | `RULE_ACTIVATION` | Turning an Earning Rule **ACTIVE** | Activates the rule (§6.5) |
 | `REWARD_CHANGE` | Activating a draft reward | Activates the approved revision (§7.4) |
+| `FACT_UPGRADE` | Submitting a reviewed fact upgrade | Updates the selected drafts together. Each release still needs activation. |
+| `EXPIRY_CHANGE` | Proposing an earlier expiry for one cohort | Authorizes the change subject to notice and grace (§12). |
 
 **Raise an adjustment.** With IAM enabled this is the only type accepted by direct `POST /approval-requests`. For a draft rule or reward use the PATCH routes in §§6–7. Other direct request types return 403 under IAM. The compatibility fixture also accepts direct activation requests.
 
@@ -238,12 +206,12 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -X
   "type": "ADJUSTMENT",
   "payload": { "memberId": 42, "programId": 1,
                "qualifyingDelta": 0, "redeemableDelta": 1000,
-"reason": "Goodwill — case CS-2026-8841" }
+               "reason": "Goodwill — case CS-2026-8841" }
 }'
 # → 201 { "requestId": 900, "status": "PENDING", ... }
 ```
 
-**List what you've raised** (the bank's workflow is the authoritative inbox; this is Loyalty's copy):
+**Review the program queue.** Admin returns requests in your allowed programs. The default filter is `PENDING`. Query `APPLYING` and `REVIEW` explicitly when investigating an interrupted activation.
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" "$ADMIN/approval-requests?status=PENDING"
@@ -259,47 +227,25 @@ jq -n '{decision:"APPROVED", bepApprovalRef:env.APPROVAL_PROOF}' | \
 # → 200 with status APPLIED and public bepApprovalRef "approval-900" on success
 ```
 
-**BEP screen — Approvals** (raise on the left; the list shows requests Loyalty has raised — the bank's
-workflow is the authoritative inbox):
+**BEP screen — Approvals** (proposed layout). Core records the decision. If a rule has a linked workflow, its progress is visible separately in §6.6.
 
-<p align="center">
-  <img src="images/user-guide-ui-approval.svg" alt="BEP Approvals screen mockup">
-</p>
 
-```plantuml
-@startsalt user-guide-ui-approval
-{
-  {* Program: ^RDB_REWARDS^ | Loyalty Admin > Approvals }
-  .
-  {/ Raise request | Raised by Loyalty }
-  .
-  {
-    Type        | ^ADJUSTMENT^
-    .
-    "Payload"
-    {
-      Member        | "42"
-      Program       | "1"
-      d Redeemable  | "+1000"
-      d Qualifying  | "0"
-      Reason        | "Goodwill — dropped call"
-      Case ref      | "CS-2026-8841"
-    }
-  }
-  ~~
-  "Submit -> POST /approval-requests. BEP's workflow approves (4-eyes, caps); Loyalty applies on confirm."
-  ==
-  {#
-   id  | Type           | Status   | Raised by | Created
-   900 | ADJUSTMENT     | PENDING  | cs-1      | 2026-05-31
-   901 | REWARD_CHANGE  | PENDING  | mgr-1     | 2026-05-31
-   898 | RULE_ACTIVATION| APPLIED  | mgr-1     | 2026-05-30
-  }
-  .
-  [ Submit for approval ] | [ Refresh ]
-}
-@endsalt
+```mermaid
+flowchart TD
+    S0["BEP · RDB_REWARDS · Member 42"]
+    S0 --> S1["CS maker requests ADJUSTMENT"]
+    S1 --> S2["Redeemable +1,000 · qualifying 0"]
+    S2 --> S3["Goodwill · case CS-2026-8841"]
+    S3 --> S4["Submit and track the request ID"]
+    S4 --> S5["Separate checker confirms or rejects"]
+    S5 --> S6["Review the resulting ledger entry"]
 ```
+
+| id | Type | Status | Raised by | Created |
+| --- | --- | --- | --- | --- |
+| 900 | ADJUSTMENT | PENDING | cs-1 | 2026-05-31 |
+| 901 | REWARD_CHANGE | PENDING | mgr-1 | 2026-05-31 |
+| 898 | RULE_ACTIVATION | APPLIED | mgr-1 | 2026-05-30 |
 
 > **Activation.** An Admin PATCH to `ACTIVE` opens an approval and returns HTTP 202. The resource stays in draft until the checker approves it and the owner applies the expected version. An archive request applies directly. Never put a decision credential in a draft.
 
@@ -311,34 +257,18 @@ Program IDs, codes, activation dates, currency, time zone and the identity mappi
 
 **Setup sequence**
 
-<p align="center">
-  <img src="images/user-guide-setup-flow.svg" alt="New-Program setup sequence">
-</p>
 
-```plantuml
-@startuml user-guide-setup-flow
-title Standing up a new Program — setup sequence
-
-skinparam shadowing false
-skinparam activity {
-  BackgroundColor #0b4884
-  FontColor #ffffff
-  BorderColor #073661
-  DiamondBackgroundColor #5d7a99
-  DiamondFontColor #ffffff
-}
-
-start
-:**§4.1** Migration —\ninsert Program + Tier ladder\n(NOT a BEP operation);
-note right: chooses qualifying metric\n+ default expiry
-:**§4.2** Confirm Earn Source catalogue\n(GET /programs/{id}/earn-sources);
-:**§4.3** Author Earning Rule(s)\nDRAFT -> dry-run -> activate\n(RULE_ACTIVATION approval);
-:**§7** Author Reward catalogue\nDRAFT -> activate\n(REWARD_CHANGE approval);
-:**§11** Publish T&Cs v1 to the app;
-:**§9** (optional) configure launch Campaign;
-:**§4.4** Enable opt-in in the mobile app;
-stop
-@enduml
+```mermaid
+flowchart TD
+    A["4.1 · Insert Program and tiers by migration<br/>Choose the tier metric and default expiry"]
+    A --> B["4.2 · Confirm earn sources"]
+    B --> C["4.3 · Draft, simulate and approve rules"]
+    C --> D["7 · Draft and approve rewards"]
+    D --> E["11 · Publish terms in the app"]
+    E --> F{"Launch campaign?"}
+    F -->|Yes| G["9 · Configure campaign"]
+    F -->|No| H["4.4 · Enable mobile opt-in"]
+    G --> H
 ```
 
 ### 4.1 Create the Program + tier ladder (migration)
@@ -351,8 +281,8 @@ stop
 
 | Value | Behaviour |
 |---|---|
-| `LIFETIME` | Cumulative forever — tier is sticky. |
-| `ROLLING_12_MONTHS` | Trailing 12-month window — re-evaluated on each member's anniversary. **(v1 default)** |
+| `LIFETIME` | Cumulative qualifying balance, including corrections. |
+| `ROLLING_12_MONTHS` | Trailing 12-month window, reevaluated on qualifying changes, on return and by the scheduled job. **Local default.** |
 | `CALENDAR_YEAR` | Annual reset. |
 
 ### 4.2 Confirm the Earn Source catalogue
@@ -364,9 +294,7 @@ shared across Programs; confirm what's available before authoring rules:
 curl -s -H "Authorization: Bearer $TOKEN" "$ADMIN/programs/2/earn-sources"
 ```
 
-Seeded v1 sources: `CARD_SPEND`, `BILL_PAYMENT`, `FUND_TRANSFER`, `TOPUP`, `TERM_DEPOSIT_OPENED`
-(plus `MANUAL_ADJUSTMENT`, which is the maker-checker path, not event-driven). Adding a *brand-new* source
-is an engineering task (it needs an inbound event channel); activating an existing one is config.
+The five seeded sources are `CARD_SPEND`, `BILL_PAYMENT`, `FUND_TRANSFER`, `TOPUP` and `TERM_DEPOSIT_OPENED`. Adjustments use the checker flow. A source outside the current vocabulary needs a supported event translation and registry entry.
 
 ### 4.3 Author → dry-run → activate the earning rules
 
@@ -388,27 +316,14 @@ curl -s -H "Authorization: Bearer $CUSTOMER_TOKEN" -H "Content-Type: application
 
 **Mobile screen — Join the Program** (customer-facing; T&Cs acceptance is mandatory to opt in):
 
-<p align="center">
-  <img src="images/user-guide-ui-optin.svg" alt="Mobile opt-in screen mockup">
-</p>
 
-```plantuml
-@startsalt user-guide-ui-optin
-{+
-  "HBP Mobile   ·   Rewards"
-  ==
-  "Join RDB Core Rewards"
-  .
-  "Earn points on card spend, bill payments and more."
-  "Redeem for cashback, vouchers and prize draws."
-  ~~
-  [X] "I accept the Terms & Conditions (v1)"
-  .
-  [        Join now        ]
-  ==
-  "After joining: you're a BRONZE member with 0 points."
-}
-@endsalt
+```mermaid
+flowchart TD
+    S0["Mobile · Join RDB Core Rewards"]
+    S0 --> S1["Read earn and redemption terms"]
+    S1 --> S2["Accept terms v1"]
+    S2 --> S3["Join the Program"]
+    S3 --> S4["BRONZE · 0 points"]
 ```
 
 ### 4.5 Add rewards and (optionally) campaigns
@@ -444,33 +359,21 @@ it (only expiry and earn reversals reduce qualifying balance).
 
 **Proposed tier screen.** The edit controls below describe a future workflow.
 
-<p align="center">
-  <img src="images/user-guide-ui-tier.svg" alt="BEP Tier ladder screen mockup">
-</p>
 
-```plantuml
-@startsalt user-guide-ui-tier
-{
-  {* Program: ^RDB_REWARDS^ | Loyalty Admin > Tier Ladder }
-  .
-  {#
-   Tier   | Ordinal | Qualifying threshold | Expiry override
-   BRONZE | 1       | 0                    | (inherits 24 mo)
-   SILVER | 2       | 50000                | 36 months
-   GOLD   | 3       | 200000               | 60 months
-  }
-  ~~
-  "Threshold / benefit changes are economic — Submit raises a TIER_CHANGE approval."
-  ==
-  Edit tier ^SILVER^
-  .
-  Qualifying threshold | "40000"
-  Expiry override (mo) | "36"
-  .
-  [ Submit for approval (TIER_CHANGE) ] | [ Cancel ]
-}
-@endsalt
+```mermaid
+flowchart TD
+    S0["BEP · Tier ladder"]
+    S0 --> S1["Inspect current thresholds and<br/>expiry"]
+    S1 --> S2["Propose SILVER at 40,000 points"]
+    S2 --> S3["Review 36-month expiry override"]
+    S3 --> S4["Check migration and bank approval<br/>requirements"]
 ```
+
+| Tier | Ordinal | Qualifying threshold | Expiry override |
+| --- | --- | --- | --- |
+| BRONZE | 1 | 0 | (inherits 24 mo) |
+| SILVER | 2 | 50000 | 36 months |
+| GOLD | 3 | 200000 | 60 months |
 
 > **Adding a tier** is config (a new ordinal + threshold). **Removing a tier that has active members**
 > requires a documented migration plan — members must be re-mapped. **Tier Expiry Override** lets a higher
@@ -594,9 +497,7 @@ tier; redeemable is spendable.
   ] }
 ```
 
-> **Multiple rules, same source.** Allowed (e.g. base rate + a campaign bonus). Each matching rule fires
-> independently and writes its own ledger entry (`Rule Conflict` is resolved by **summing**), so awards
-> are individually auditable and reversible.
+> **Multiple rules, same source.** Matching v1 rules can stack within the applicable caps. A v2 policy selects benefits according to its group rules and split settings. Check the resulting ledger entries and grant references when reconciling a refund.
 
 ### 6.3 Create a rule (always starts as DRAFT)
 
@@ -617,8 +518,9 @@ The DSL is **schema-validated on save** — a malformed rule returns `400 DSL_IN
 
 ### 6.4 Dry-run before you activate
 
-Dry-run replays the rule against **historical events** using the *same interpreter* the live engine uses —
-no points are awarded, no side effects. Use it to sanity-check reach and cost:
+Send `eventReplayWindow` to Admin BFF as a positive duration or two ISO instants separated by `/`. Admin forwards `from` and `to` to Earning. A missing or reversed interval returns `400 INVALID_WINDOW`.
+
+V1 estimates the award from historical payloads without member context or live cap usage. V2 uses the program's policy history and simulation counters. Neither path posts points. Compare the result with a representative customer journey before release.
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -X POST "$ADMIN/programs/1/rules/31/dry-run" -d '{ "eventReplayWindow": "P30D" }'
@@ -629,59 +531,51 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -X
 Raw JSON tab is the power-user escape hatch; Validate runs the same schema check as save; Dry-run replays
 history with no side effects):
 
-<p align="center">
-  <img src="images/user-guide-ui-rule.svg" alt="BEP Earning-Rule editor mockup">
-</p>
 
-```plantuml
-@startsalt user-guide-ui-rule
-{
-  {* Program: ^RDB_REWARDS^ | Loyalty Admin > Earning Rules > Card-spend tiered }
-  .
-  {
-    Rule name   | "Card-spend tiered MCC                          "
-    Earn source | ^CARD_SPEND^
-    Status      | "DRAFT · v1                                     "
-  }
-  ==
-  Hit policy ^FIRST^    Rounding ^FLOOR^    [X] Apply tier multiplier
-  .
-  {#
-   row | when mcc        | when currency | when amount | earn | per | points
-   1   | in [5812,5813]  | = USD         | *           | RATE | 1   | 3
-   2   | in [5411,5422]  | = USD         | *           | RATE | 1   | 2
-   3   | *               | = USD         | >= 1        | RATE | 1   | 1
-  }
-  .
-  [ + Add row ] | [ - Remove ] | [ Move up ] | [ Move down ]
-  ==
-  Caps     perEventMax | "500"    perMemberPerDay | "1000"
-  .
-  {/ Decision table | Raw JSON (advanced) }
-  .
-  [ Validate against schema ] | "schema: OK — 0 errors"
-  ~~
-  Dry-run replay ^last 30 days^   [ Run dry-run ]
-  .
-  Matched events | "12,403"     Points | "1.84M"     Est. cost | "$1,840"
-  ==
-  [ Save draft ] | [ Submit for approval (RULE_ACTIVATION) ] | [ Archive ]
-}
-@endsalt
+```mermaid
+flowchart TD
+    S0["BEP · CARD_SPEND draft"]
+    S0 --> S1["FIRST · FLOOR · apply tier<br/>multiplier"]
+    S1 --> S2["Add, reorder or remove rows"]
+    S2 --> S3["Set cap of 500 per event and 1,000<br/>per day"]
+    S3 --> S4["Validate JSON and replay 30 days"]
+    S4 --> S5["Review 12,403 matches and estimated<br/>cost"]
+    S5 --> S6["Save draft and request<br/>RULE_ACTIVATION"]
 ```
+
+| row | when mcc | when currency | when amount | earn | per | points |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | in [5812,5813] | = USD | * | RATE | 1 | 3 |
+| 2 | in [5411,5422] | = USD | * | RATE | 1 | 2 |
+| 3 | * | = USD | >= 1 | RATE | 1 | 1 |
 
 ### 6.5 Activate (approval-gated) or archive
 
-Submit the activation request and follow §3. Archive only when retiring the rule.
+Select the saved draft and check its version, effective time and simulation. Generate one key for this proposal. The example assumes rule 31 is still at version 1. Retain the same key and version if the response is lost.
 
 ```bash
+export RULE_KEY="$(uuidgen)"   # run once for this proposal
 curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -X PATCH "$ADMIN/rules/31" -d '{"status":"ACTIVE"}'
-# → 202 with a pending RULE_ACTIVATION request
-# To retire a rule, use the same route with {"status":"ARCHIVED"}.
+  -H "Idempotency-Key: $RULE_KEY" -X PATCH "$ADMIN/rules/31" \
+  -d '{"status":"ACTIVE","expectedVersion":1}'
 ```
 
-**Rule lifecycle:** `DRAFT → ACTIVE → ARCHIVED`. You cannot go back to `DRAFT`.
+A fresh request returns HTTP 202 and a `PENDING` case. Follow §3. A matching retry can return the original decision, including a rejection. Studio retains an unanswered submission key in the current tab across reloads. A different proposal needs a fresh key. A changed draft returns `409 STALE_VERSION`. Reusing a key with a different maker, rule or expected version returns `409 SUBMISSION_CONFLICT`.
+
+For v1, archive with `{"status":"ARCHIVED"}`. Replace a published v2 policy with an approved successor referencing `previousRuleId`. Verify the cutover using event times on both sides of the effective boundary.
+
+### 6.6 Inspect a rule workflow or blocked award
+
+[Rochallor Engine](guides/workflow-engine.md) observes Program 1 rule activations in base Compose. Bank profiles require an explicit route. An explicit `OFF` keeps approval in Core. The protected [extension lab](supporting-artifacts/extension-lab.md) exercises route changes and recovery. For a linked request compare `decision` (Core) and `state` (workflow) using `GET /programs/{programId}/workflows/{requestId}`.
+
+| Observation | Next action |
+|---|---|
+| `QUEUED` or `STARTING` | Restore connectivity. Keep the business key and provider. An unknown start must be located before any new attempt. |
+| `WAITING` | In `COORDINATE` the checker needs a verified live WAIT. In `OBSERVE` Core can decide during an outage. |
+| `MATCHED` | Check the recorded Core decision. Both rejection and successful activation can reconcile. |
+| `REVIEW` or overdue | Compare the original instance history, checker decision and Earning receipt. Pause new submissions if evidence conflicts. A timeout grants no approval. |
+
+For an earn query, select the original program and event. Use `GET /programs/{programId}/policies/decisions?eventId=…` and `GET /programs/{programId}/policies/pending`. A missing observation or disabled module can hold one group while independent benefits post. Check the stored grant references and Core receipt before any adjustment. Revocation preserves prior classifications. It does not authorize re-execution.
 
 ---
 
@@ -700,9 +594,9 @@ The global `GET /reward-types` catalogue is available in the compatibility fixtu
 | `BILL_PAYMENT_VOUCHER` | Bill-payment voucher artifact | Synchronous | `{ "billerCode": "...", "faceValue": 50000 }` |
 | `THIRD_PARTY_VOUCHER` | Partner voucher code (e.g. coffee) | **Async** (partner — returns later) | `{ "sku": "COFFEE-REGULAR" }` |
 | `SWEEPSTAKES` | A sweepstakes entry into a Drawing | Synchronous (writes a Drawing Entry) | `{ "drawingId": 7 }` |
+| `TIER_BOOST` | Qualifying points | Posted by Core with the redemption debit | `{ "qualifyingDelta": 1000 }` |
 
-> The broader catalogue (`MATERIAL_GOODS`, `CHARITY_DONATION`, `TIER_BOOST`, …) is defined in
-> [`CONTEXT.md`](domain-context.md) and enabled per deployment; the four above are wired in v1.
+`MATERIAL_GOODS` and `CHARITY_DONATION` appear in the registry but have no connected provider. Their adapters fail and the saga restores points and inventory.
 
 ### 7.2 Create a Reward (starts as DRAFT)
 
@@ -725,52 +619,15 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -X
 **BEP screen — Reward catalogue editor** (the Fulfillment-params panel is driven by the selected Reward
 Type's parameter schema; Eligibility maps 1:1 to the reward's gates; Limited stock binds to inventory):
 
-<p align="center">
-  <img src="images/user-guide-ui-reward.svg" alt="BEP Reward editor mockup">
-</p>
 
-```plantuml
-@startsalt user-guide-ui-reward
-{
-  {* Program: ^RDB_REWARDS^ | Loyalty Admin > Rewards }
-  .
-  {
-    {T
-     + Rewards
-     ++ USD 5 Cashback     (DRAFT)
-     ++ Coffee Voucher     (ACTIVE)
-     ++ Sweepstakes Entry  (ACTIVE)
-    } |
-    {
-      Reward name | "USD 5 Cashback                         "
-      Reward type | ^CASHBACK^
-      Status      | "DRAFT · rev 1                          "
-      Point cost  | "5000                                   "
-      ==
-      "Fulfillment params (CASHBACK)"
-      {
-        amount   | "5.00                                   "
-        currency | ^USD^
-      }
-      --
-      "Eligibility gates"
-      {
-        Min tier       | ^SILVER^
-        Per-member cap | "2 / month                         "
-        Validity       | "2026-06-01 .. 2026-12-31           "
-      }
-      --
-      "Inventory"
-      {
-        [X] Limited stock
-        Total | "1000"   Remaining | "1000"
-      }
-      ==
-      [ Save draft ] | [ Submit for approval (REWARD_CHANGE) ] | [ Archive ]
-    }
-  }
-}
-@endsalt
+```mermaid
+flowchart TD
+    S0["BEP · Reward catalogue"]
+    S0 --> S1["USD 5 cashback · DRAFT"]
+    S1 --> S2["Price 5,000 points · SILVER minimum"]
+    S2 --> S3["2 per month · June to December 2026"]
+    S3 --> S4["Check inventory · 1,000 available"]
+    S4 --> S5["Submit REWARD_CHANGE for approval"]
 ```
 
 ### 7.3 List the catalogue (all statuses)
@@ -816,34 +673,20 @@ curl -s -H "Authorization: Bearer $CUSTOMER_TOKEN" \
 - A status GET returns HTTP 200 even while pending. Read `status` before showing a result.
 - The submission POST can return HTTP 202 with `PENDING` for cashback or `FULFILLING` for a voucher. Poll the same program and order. Reuse the original key and facts after a lost response.
 - While bank payment is uncertain, Core retains the protected hold beyond its ordinary TTL. Record the order for reconciliation. Never pay again or release points based on elapsed time.
+- For third-party vouchers, Redemption records the partner result and a Rochallor Engine job selects commit or release. Check the [workflow and reservation](guides/workflow-engine.md#third-party-voucher-settlement) before escalating. A hold can expire independently.
 - A verified payment commits the hold. A confirmed decline or cancellation before dispatch allows release. A voucher arriving after timeout goes to separate review.
 
 **Mobile screen — Redeem a reward**
 
-<p align="center">
-  <img src="images/user-guide-ui-redeem.svg" alt="Mobile redeem screen mockup">
-</p>
 
-```plantuml
-@startsalt user-guide-ui-redeem
-{+
-  "HBP Mobile   ·   Rewards"
-  ==
-  "USD 5 Cashback"
-  "Cost:  5,000 pts"
-  .
-  "Your redeemable balance:  12,000 pts"
-  "Tier:  Gold"
-  ~~
-  "High-value redemption — confirm with transaction PIN"
-  PIN | "* * * *"
-  .
-  [          Redeem now          ]
-  ==
-  "Status:  COMPLETED   (ref PH-TXN-1182)"
-  "USD 5.00 credited to your CASA"
-}
-@endsalt
+```mermaid
+flowchart TD
+    S0["Mobile · USD 5 cashback · GOLD"]
+    S0 --> S1["Check price 5,000 against 12,000<br/>points"]
+    S1 --> S2["Verify the payout account and obtain<br/>step-up proof"]
+    S2 --> S3["Submit once with an idempotency key"]
+    S3 --> S4["Read status until terminal"]
+    S4 --> S5["COMPLETED · PH-TXN-1182"]
 ```
 
 **Step-up.** All IAM-protected cashback requires account ownership and proof for the exact customer, account, program, reward, revision, points, currency and amount. A proof cannot authorize a second order. Changing the quote requires fresh authorization.
@@ -880,41 +723,20 @@ fire.
 
 **BEP screen — Campaign editor** (tabs for the campaign, its drawing, and the winners audit):
 
-<p align="center">
-  <img src="images/user-guide-ui-campaign.svg" alt="BEP Campaign editor mockup">
-</p>
 
-```plantuml
-@startsalt user-guide-ui-campaign
-{
-  {* Program: ^RDB_REWARDS^ | Loyalty Admin > Campaigns }
-  .
-  {/ Campaign | Drawing | Winners }
-  .
-  {
-    Campaign name | "Dining Double Points May                      "
-    Window from   | "2026-05-01                                    "
-    Window to     | "2026-05-31                                    "
-    Status        | ^DRAFT^
-    Linked rule   | ^Dining 2x bonus (COLLECT)^ | [ Open rule ]
-  }
-  ==
-  "Drawing (sweepstakes)"
-  {
-    Scheduled draw | "2026-06-01 12:00                             "
-    Selection      | ^SEEDED_RNG^
-    Prize          | ^USD 1,000 Cashback x 3 winners^
-    [X] One entry per member
-  }
-  ==
-  [ Save draft ] | [ Schedule ] | [ Activate ] | [ End ]
-}
-@endsalt
+```mermaid
+flowchart TD
+    S0["BEP · Dining Double Points May"]
+    S0 --> S1["Set the May campaign window and link<br/>the bonus rule"]
+    S1 --> S2["Configure the June 1 drawing ·<br/>SEEDED_RNG"]
+    S2 --> S3["Review three prizes and entry limits"]
+    S3 --> S4["Save draft, schedule or activate"]
+    S4 --> S5["End the campaign and check winners"]
 ```
 
 ### 9.2 Transition a campaign
 
-`DRAFT → SCHEDULED → LIVE → ENDED → ARCHIVED`:
+For a campaign created through Admin BFF, a manager can move through `DRAFT → SCHEDULED → LIVE → ENDED → ARCHIVED`. Publish the bonus rule separately. The internal service also accepts campaign multiplier metadata. Such a campaign requires an approval reference to go live, which this Admin operation cannot supply.
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -X PATCH "$ADMIN/campaigns/10" -d '{ "status": "SCHEDULED" }'
@@ -930,14 +752,16 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -X
   "prize":            { "prizeRewardId": 1, "label": "USD 1,000 Cashback" },
   "entryWindowStart": "2026-05-01T00:00:00Z",
   "entryWindowEnd":   "2026-05-31T23:59:59Z",
+  "entryBudget": 1000,
+  "winnersCount": 1,
   "allowMultipleEntries": false
 }'
 # → 201 { "drawingId": 7, "status": "OPEN", ... }
 ```
 
-Members **enter** a drawing by redeeming a `SWEEPSTAKES` reward (§7) — not via this API. At `scheduledAt`
-the platform selects winners with an **auditable seeded RNG** (the seed + winner index are recorded so a
-draw is fully replayable).
+Use a future drawing time and an open entry window when exercising the example. If supplied, `entryBudget` must cover at least `winnersCount`. A member enters by redeeming a `SWEEPSTAKES` reward (§7). The example allows 1,000 entries overall and one per member. For multiple entries set `allowMultipleEntries` to true and provide `entriesPerMember`. Each entry counts once regardless of its selection weight. A matching retry returns the original entry. A changed payload under the same key conflicts.
+
+At `scheduledAt` the scheduler records winners and publishes the outcome. A drawing with no entries becomes `VOID`. Check prize delivery separately. The current services do not issue prizes automatically.
 
 ### 9.4 Review winners
 
@@ -949,30 +773,21 @@ curl -s -H "Authorization: Bearer $TOKEN" "$ADMIN/drawings/7/winners"
 **BEP screen — Winners (audit, read-only)** — the seed + winner indices are stored so a draw is fully
 replayable:
 
-<p align="center">
-  <img src="images/user-guide-ui-winners.svg" alt="BEP Drawing winners audit mockup">
-</p>
 
-```plantuml
-@startsalt user-guide-ui-winners
-{
-  {* Program: ^RDB_REWARDS^ | Campaigns > Dining Double Points May > Winners }
-  .
-  Drawing | "#7"     Status | "COMPLETED"     Drawn at | "2026-06-01 12:00"
-  ==
-  {#
-   rank | Member | Winner index | Seed (hex) | Prize            | Fulfilled
-   1    | 100482 | 38211        | a3f1…9c    | USD 1,000 Cash   | yes
-   2    | 100777 | 11904        | a3f1…9c    | USD 1,000 Cash   | yes
-   3    | 101559 | 70233        | a3f1…9c    | USD 1,000 Cash   | pending
-  }
-  ~~
-  "Re-verify: seed a3f1…9c + HMAC secret deterministically reproduces these indices."
-  ==
-  [ Export audit ] | [ Re-verify selection ]
-}
-@endsalt
+```mermaid
+flowchart TD
+    S0["BEP · Drawing 7 · June 1"]
+    S0 --> S1["Read the stored selection and<br/>ordered entries"]
+    S1 --> S2["Check winner indices against<br/>selection evidence"]
+    S2 --> S3["Export the audit record"]
+    S3 --> S4["Track prize delivery separately"]
 ```
+
+| rank | Member | Winner index | Seed (hex) | Prize | Fulfilled |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 100482 | 38211 | a3f1…9c | USD 1,000 Cash | yes |
+| 2 | 100777 | 11904 | a3f1…9c | USD 1,000 Cash | yes |
+| 3 | 101559 | 70233 | a3f1…9c | USD 1,000 Cash | pending |
 
 ---
 
@@ -985,8 +800,10 @@ In protected mode use the member and program from the authorized case to read th
 ```bash
 curl -s -H "Content-Type: application/json" -X POST \
   "$ADMIN/v2/members/lookup?userId=fixture&roles=loyalty-readonly" \
-  -d '{"source":"BANK_A","externalId":"00123"}'
+  -d '{"source":"CIF","externalId":"00123"}'
 ```
+
+Use the exact source and external ID from enrollment. The compatibility result lists `memberId`, `customerId` and `createdAt`. If a customer has several memberships, check the Program in the member detail before selecting a ledger. Do not assume the first result belongs to the requested Program.
 
 ### 10.2 Member detail (enrolled programs, balances, tier)
 
@@ -1000,12 +817,13 @@ curl -s "$ADMIN/members/42?userId=fixture&roles=loyalty-readonly"  # compatibili
 
 ### 10.3 Audit the Point Ledger
 
-The ledger is **append-only** — corrections are new compensating entries, never edits. The audit view shows
-every movement with its `entryType`, deltas, source, and (for adjustments) maker/checker:
+The ledger is **append-only**. Corrections create compensating entries. The scoped audit view includes movement type, deltas, source reference and, for adjustments, maker and checker. Mobile activity omits the internal source reference.
+
+For a scoped purchase, read `eventId:programId.memberId.ruleId` with an additional zero-based benefit index for multi-benefit policies. A legacy single-Program reference can read `eventId:ruleId`. Compare the complete reference to distinguish independent grants.
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" "$ADMIN/members/42/programs/1/ledger?limit=50"
-# → { "items": [ { "entryType": "Earned",   "redeemableDelta": 120, "sourceRef": "evt-…:rule-31", ... },
+# → { "items": [ { "entryType": "Earned",   "redeemableDelta": 120, "sourceRef": "evt-123:1.42.31", ... },
 #                { "entryType": "Redeemed", "redeemableDelta": -5000, "sourceRef": "redemption-…", ... },
 #                { "entryType": "Adjusted", "redeemableDelta": 1000, "makerUserId": "cs-1",
 #                  "checkerUserId": "cs-sup-3", "reason": "Goodwill", ... } ],
@@ -1018,34 +836,21 @@ Entry-type effects: `Earned`(+qualifying,+redeemable), `Redeemed`(0,−), `Expir
 **BEP screen — Member detail** (balances + tier header, the append-only Ledger tab, and an Adjust tab that
 raises an `ADJUSTMENT` approval):
 
-<p align="center">
-  <img src="images/user-guide-ui-member.svg" alt="BEP Member detail + ledger mockup">
-</p>
 
-```plantuml
-@startsalt user-guide-ui-member
-{
-  {* Program: ^RDB_REWARDS^ | Loyalty Admin > Members > 42 }
-  .
-  Member 42 | "customer 1001 · ACTIVE · Tier: GOLD"
-  .
-  Redeemable | "12,000 pts"     Qualifying | "80,000 pts"     T&Cs accepted | "v1"
-  ==
-  {/ Ledger | Adjust }
-  .
-  {#
-   Type     | qDelta | rDelta | Source         | When
-   Earned   | 120    | 120    | evt-…:rule-31  | 2026-05-20
-   Redeemed | 0      | -5000  | redemption-7781| 2026-05-22
-   Adjusted | 0      | +1000  | CS-2026-8841   | 2026-05-26
-  }
-  ~~
-  "Ledger is append-only. The Adjust tab raises an ADJUSTMENT approval (maker-checker via BEP)."
-  ==
-  [ Raise adjustment ] | [ Export ledger ]
-}
-@endsalt
+```mermaid
+flowchart TD
+    S0["BEP · Member 42 · ACTIVE · GOLD"]
+    S0 --> S1["Review 12,000 redeemable and 80,000<br/>qualifying"]
+    S1 --> S2["Open ledger and match source<br/>references"]
+    S2 --> S3["Export ledger or request adjustment"]
+    S3 --> S4["Track maker-checker approval"]
 ```
+
+| Type | qDelta | rDelta | Source | When |
+| --- | --- | --- | --- | --- |
+| Earned | 120 | 120 | evt-…:rule-31 | 2026-05-20 |
+| Redeemed | 0 | -5000 | redemption-7781 | 2026-05-22 |
+| Adjusted | 0 | +1000 | CS-2026-8841 | 2026-05-26 |
 
 ### 10.4 Manual adjustment (goodwill / correction)
 
@@ -1066,110 +871,65 @@ The protected v2 surface accepts consent on opt-in. It has no separate re-accept
 
 **Proposed terms screen.** Publication and approval controls below are design examples.
 
-<p align="center">
-  <img src="images/user-guide-ui-tcs.svg" alt="BEP T&Cs version publish mockup">
-</p>
 
-```plantuml
-@startsalt user-guide-ui-tcs
-{
-  {* Program: ^RDB_REWARDS^ | Loyalty Admin > Terms & Conditions }
-  .
-  Current version | "v1   (published 2025-11-01)"
-  .
-  {#
-   Version | Published   | Members on this version
-   v1      | 2025-11-01  | 248,910
-  }
-  ==
-  "Publish new version"
-  {
-    New version    | "2"
-    Effective from | "2026-07-01"
-    Grace window   | "30 days  (earn allowed, redeem blocked)"
-    Document       | "tcs-v2-en.pdf  ·  tcs-v2-km.pdf" | [ Upload ]
-  }
-  ~~
-  "Submit raises a TCS_VERSION approval. On apply, members are flagged for re-acceptance."
-  ==
-  [ Submit for approval (TCS_VERSION) ] | [ Cancel ]
-}
-@endsalt
+```mermaid
+flowchart TD
+    S0["BEP · Terms and conditions"]
+    S0 --> S1["Review v1 · 248,910 members"]
+    S1 --> S2["Prepare v2 documents and July 1<br/>effective date"]
+    S2 --> S3["Verify the 30-day grace period"]
+    S3 --> S4["Review the proposed terms change"]
+    S4 --> S5["Flag members for re-acceptance"]
 ```
+
+| Version | Published | Members on this version |
+| --- | --- | --- |
+| v1 | 2025-11-01 | 248,910 |
 
 **Mobile screen — Re-accept updated T&Cs** (shown during the grace window; redemption stays blocked until
 accepted):
 
-<p align="center">
-  <img src="images/user-guide-ui-tcs-accept.svg" alt="Mobile T&Cs re-acceptance mockup">
-</p>
 
-```plantuml
-@startsalt user-guide-ui-tcs-accept
-{+
-  "HBP Mobile   ·   Rewards"
-  ==
-  "Updated Terms & Conditions (v2)"
-  .
-  "We've updated the Rewards terms."
-  "You can keep earning for 23 more days,"
-  "but redemption is paused until you accept."
-  ~~
-  [ View full terms (PDF) ]
-  .
-  [X] "I accept the updated Terms & Conditions (v2)"
-  .
-  [        Accept & continue        ]
-  ==
-  "After accepting: redemption is unlocked again."
-}
-@endsalt
+```mermaid
+flowchart TD
+    S0["Mobile · Updated terms"]
+    S0 --> S1["23 days of earning grace left ·<br/>redemption paused"]
+    S1 --> S2["Read the new terms"]
+    S2 --> S3["Accept version 2"]
+    S3 --> S4["Check redemption eligibility again"]
 ```
 
 ---
 
 ## 12. Point expiry
 
-Expiry is **fixed-from-earn-date with FIFO consumption**:
+Core records the expiry of each earn cohort when it posts. A grant can specify `expiryMonths`. Otherwise Core applies the applicable tier or program duration (§5). Redemptions consume eligible cohorts in FIFO order. The scheduled job and re-enrollment process overdue cohorts while protecting held points.
 
-- Each `Earned` entry carries `expires_at = earned_at + programExpiryMonths` (v1 default **24 months**).
-- The value is **snapshotted at earn time** — later changes to Program/tier config never retroactively
-  re-date already-earned points.
-- Redemptions consume the **oldest** cohorts first (FIFO).
-- A nightly per-Program job writes `Expired` ledger entries for unconsumed expired cohorts.
-- **Tier Expiry Override** (§5) can lengthen or disable expiry for a tier (e.g. Gold = no expiry).
+**Shortening a cohort's expiry requires a separate approval.**
 
-Members see soonest-expiring cohorts in the app via `GET /me/programs/{id}/expiring-points`; there is no
-operator action required for normal expiry — it is automatic.
+1. Submit `POST /programs/{programId}/expiry-conversions` with `cohortId`, `months` and `graceDays`. Read the plan at `GET /programs/{programId}/expiry-conversions/{id}`. Verify remaining points, original expiry and proposed date.
+2. A different checker handles the `EXPIRY_CHANGE` case. If the cohort changed during review, inspect the current balance before proposing another change.
+3. After approval the trusted notifier records delivery at Core's internal `POST /programs/{programId}/expiry-conversions/{id}/notice`. Follow the [notice contract](openapi/internal/loyalty-core.yaml). The effective expiry cannot precede either the proposal or the end of calendar grace. The original ledger entry stays intact.
+
+The `GET /me/programs/{id}/expiring-points` screen below uses the compatibility API.
 
 **Mobile screen — Points expiring soon** (customer-facing; soonest cohort first, so members can redeem
 before they lose value):
 
-<p align="center">
-  <img src="images/user-guide-ui-expiring.svg" alt="Mobile expiring-points screen mockup">
-</p>
 
-```plantuml
-@startsalt user-guide-ui-expiring
-{+
-  "HBP Mobile   ·   Points expiring"
-  ==
-  "Redeemable balance:  12,000 pts"
-  "Tier:  Gold  (expiry extended to 60 months)"
-  ~~
-  {#
-   Amount      | Expires on
-   2,000 pts   | 2026-07-31
-   3,500 pts   | 2026-09-30
-   6,500 pts   | 2027-01-15
-  }
-  .
-  "Points are used oldest-first when you redeem (FIFO)."
-  ==
-  [        Browse rewards        ]
-}
-@endsalt
+```mermaid
+flowchart TD
+    S0["Mobile · GOLD"]
+    S0 --> S1["Review expiring cohorts by date"]
+    S1 --> S2["Oldest available points are used<br/>first"]
+    S2 --> S3["Browse rewards"]
 ```
+
+| Amount | Expires on |
+| --- | --- |
+| 2,000 pts | 2026-07-31 |
+| 3,500 pts | 2026-09-30 |
+| 6,500 pts | 2027-01-15 |
 
 ---
 
@@ -1187,29 +947,20 @@ curl -s -H "Authorization: Bearer $TOKEN" "$ADMIN/fraud/alerts?programId=1&limit
 
 **BEP screen — Fraud alerts** (Fraud-Ops only; click through to the member to action):
 
-<p align="center">
-  <img src="images/user-guide-ui-fraud.svg" alt="BEP Fraud alerts screen mockup">
-</p>
 
-```plantuml
-@startsalt user-guide-ui-fraud
-{
-  {* Program: ^RDB_REWARDS^ | Loyalty Admin > Fraud Alerts | role: fraud-ops }
-  .
-  Filter program ^RDB_REWARDS^   [ Refresh ]
-  .
-  {#
-   Member | Anomaly             | Observed | Threshold | Detected
-   42     | EARN_VELOCITY_SPIKE | 12.5 /h  | 5.0 /h    | 2026-05-31 09:14
-   1188   | EARN_VELOCITY_SPIKE | 7.2 /h   | 5.0 /h    | 2026-05-31 08:50
-  }
-  ~~
-  "Degraded-availability feature — alerts may lag during a bridge restart."
-  ==
-  [ Open member ] | [ Export ]
-}
-@endsalt
+```mermaid
+flowchart TD
+    S0["BEP · Fraud Ops · RDB_REWARDS"]
+    S0 --> S1["Refresh alerts and check the<br/>detection time"]
+    S1 --> S2["Compare observed and configured<br/>velocity"]
+    S2 --> S3["Open the member or export evidence"]
+    S3 --> S4["Investigate before taking action"]
 ```
+
+| Member | Anomaly | Observed | Threshold | Detected |
+| --- | --- | --- | --- | --- |
+| 42 | EARN_VELOCITY_SPIKE | 12.5 /h | 5.0 /h | 2026-05-31 09:14 |
+| 1188 | EARN_VELOCITY_SPIKE | 7.2 /h | 5.0 /h | 2026-05-31 08:50 |
 
 Follow-up (suspend earning, claw back via adjustment, escalate) is handled through member servicing (§10)
 and the bank's case-management process. Fraud detection is a *degraded-availability* feature — alerts may
@@ -1232,30 +983,21 @@ lag during a restart; the earning/ledger hot path is unaffected.
 **BEP screen — Audit log viewer** (read-only; filter by actor/action/entity; each row shows the before/after
 and the approval reference — the operational trail, distinct from the customer Point Ledger):
 
-<p align="center">
-  <img src="images/user-guide-ui-audit.svg" alt="BEP Audit log viewer mockup">
-</p>
 
-```plantuml
-@startsalt user-guide-ui-audit
-{
-  {* Program: ^RDB_REWARDS^ | Loyalty Admin > Audit Log }
-  .
-  Actor ^all^   Action ^all^   Entity ^all^   From "2026-05-01"   To "2026-05-31"   [ Search ]
-  ==
-  {#
-   When             | Actor      | Action            | Entity        | Approval ref | Before -> After
-   2026-05-31 09:14 | mgr-1      | RuleStatus:ACTIVE | rule 31       | approval-898 | DRAFT -> ACTIVE
-   2026-05-30 16:02 | mgr-1      | RewardCreated     | reward 88     | —            | (null) -> DRAFT
-   2026-05-26 11:48 | cs-1/cs-3  | Adjusted          | member 42     | approval-899 | +1000 redeemable
-  }
-  ~~
-  "Hash-chained + DB-immutable · retained >= 7 years · maker/checker recorded for adjustments."
-  ==
-  [ View row detail (before/after JSON) ] | [ Export (WORM archive) ]
-}
-@endsalt
+```mermaid
+flowchart TD
+    S0["BEP · Audit viewer"]
+    S0 --> S1["Filter actor, action, entity and<br/>time interval"]
+    S1 --> S2["Select a change and match approval<br/>reference"]
+    S2 --> S3["Compare before and after values"]
+    S3 --> S4["Export the approved record"]
 ```
+
+| When | Actor | Action | Entity | Approval ref | Before -> After |
+| --- | --- | --- | --- | --- | --- |
+| 2026-05-31 09:14 | mgr-1 | RuleStatus:ACTIVE | rule 31 | approval-898 | DRAFT -> ACTIVE |
+| 2026-05-30 16:02 | mgr-1 | RewardCreated | reward 88 | — | (null) -> DRAFT |
+| 2026-05-26 11:48 | cs-1/cs-3 | Adjusted | member 42 | approval-899 | +1000 redeemable |
 
 ---
 
@@ -1277,14 +1019,14 @@ At day close compare the bank statement with orders, holds and ledger entries us
 | | `GET /approval-requests?status=&type=` | cs / campaign-manager / readonly | List |
 | | `POST /approval-requests/{id}/confirm` | cs-checker | Apply or reject with decision proof |
 | Earning | `GET /programs/{id}/earn-sources` | campaign-manager / readonly | |
-| | `GET /programs/{id}/rules` | campaign-manager / readonly | |
+| | `GET /programs/{id}/rules` | campaign-manager / readonly / cs-checker | |
 | | `POST /programs/{id}/rules` | campaign-manager | Create DRAFT |
 | | `POST /programs/{id}/rules/{ruleId}/dry-run` | campaign-manager / readonly | Side-effect-free |
-| | `PATCH /rules/{ruleId}` | campaign-manager | ACTIVE = approval-gated; ARCHIVED direct |
+| | `PATCH /rules/{ruleId}` | campaign-manager | ACTIVE opens approval. Publish a successor to replace active v2. |
 | Rewards | `GET /reward-types` | campaign-manager / readonly | Compatibility catalogue |
 | | `GET /programs/{id}/rewards` | campaign-manager / readonly | All statuses |
 | | `POST /programs/{id}/rewards` | campaign-manager | Create DRAFT |
-| | `PATCH /rewards/{rewardId}` | campaign-manager | ACTIVE opens approval, ARCHIVED retires |
+| | `PATCH /rewards/{rewardId}` | campaign-manager | DRAFT pauses and reprices, ACTIVE requests approval, ARCHIVED retires |
 | Campaigns | `GET /programs/{id}/campaigns` | campaign-manager / readonly | |
 | | `POST /programs/{id}/campaigns` | campaign-manager | Create DRAFT |
 | | `PATCH /campaigns/{campaignId}` | campaign-manager | Transition |
@@ -1292,21 +1034,38 @@ At day close compare the bank statement with orders, holds and ledger entries us
 | | `GET /drawings/{drawingId}/winners` | campaign-manager / readonly | |
 | Fraud | `GET /fraud/alerts?programId=1` | fraud-ops | Program required with IAM |
 
+### Additional program operations
+
+Prefix every path below with `/programs/{programId}`. **Reviewers** here means campaign-manager, cs-checker and readonly. Admin also passes the role checks in its authorized programs. See the [API catalogue](supporting-artifacts/api-catalogue.md#32-loyalty-admin-bff-38-operations) for all routes.
+
+| Operation | Role | Purpose |
+|---|---|---|
+| `POST /policies/simulate` | campaign-manager / readonly | Preview samples or history |
+| `GET /policies/pending`, `GET /policies/limit-changes` | Reviewers | Check unresolved work and bank limits |
+| `GET /policies/decisions`, `GET /policies/dependencies` | Reviewers | Inspect a decision or identify affected rules |
+| `POST /policies/upgrades`, `POST /policies/upgrades/{id}/submit` | campaign-manager | Create an upgrade and submit it as its maker |
+| `GET /policies/upgrades/{id}` | Reviewers | Inspect changes and receipt |
+| `POST /expiry-conversions`, `GET /expiry-conversions/{id}` | campaign-manager creates, reviewers read | Review an earlier expiry |
+| `GET /modules/catalog` | Reviewers | List granted versions |
+| `POST /modules`, `GET /modules` | campaign-manager submits, manager and checker inspect | Register and review the package |
+| `POST /modules/{action}` | cs-checker for `APPROVE`, admin for `GRANT`, `RETIRE`, `REVOKE` | Record a decision on one program grant |
+| `PUT /workflows`, `GET /workflows/{requestId}` | admin configures, reviewers inspect | Route new proposals or reconcile an existing case |
+
 ### Approval types
 
-`ADJUSTMENT` · `RULE_ACTIVATION` · `REWARD_CHANGE`
+`ADJUSTMENT` · `RULE_ACTIVATION` · `REWARD_CHANGE` · `FACT_UPGRADE` · `EXPIRY_CHANGE`
 
 ### Earn Sources (v1)
 
-`CARD_SPEND` · `BILL_PAYMENT` · `FUND_TRANSFER` · `TOPUP` · `TERM_DEPOSIT_OPENED` · (`MANUAL_ADJUSTMENT`)
+`CARD_SPEND` · `BILL_PAYMENT` · `FUND_TRANSFER` · `TOPUP` · `TERM_DEPOSIT_OPENED`
 
-### Reward Types (v1 wired)
+### Supported reward flows
 
-`CASHBACK` · `BILL_PAYMENT_VOUCHER` · `THIRD_PARTY_VOUCHER` (async) · `SWEEPSTAKES`
+`CASHBACK` · `BILL_PAYMENT_VOUCHER` · `THIRD_PARTY_VOUCHER` · `SWEEPSTAKES` · `TIER_BOOST`
 
 ### Lifecycles
 
-- **Earning Rule** follows `DRAFT → ACTIVE → ARCHIVED`
+- **Earning Rule** follows `DRAFT → ACTIVE → ARCHIVED` for v1. An active v2 policy changes by successor.
 - **Reward** follows `DRAFT → ACTIVE → ARCHIVED` with an optional pause to a new draft and reapproval before retirement
 - **Campaign:** `DRAFT → SCHEDULED → LIVE → ENDED → ARCHIVED`
 - **Redemption** — `RESERVED` enters `FULFILLING` or `RECONCILING`. Terminal states are `COMMITTED`, `RELEASED` and `FAILED`.

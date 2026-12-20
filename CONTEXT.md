@@ -1,15 +1,15 @@
 # Rochallor Loyalty Platform
 
-Domain glossary for a digital loyalty platform deployed as a satellite to a **Host Bank Platform (HBP)**. The platform is built once and deployed per host bank — per-deployment identity (legal name, country, central bank, core banking vendor, IAM vendor, mobile app brand, seed Program name) lives in `/deployments/<bank>/DEPLOYMENT.md`, not here. This file is a vocabulary, not a spec — implementation details live elsewhere (the EA document, code).
+Domain glossary for the Loyalty services deployed alongside a **Host Bank Platform (HBP)**. Each deployment has one bank identity and its own [program registry and integration settings](docs/deployments/README.md).
 
 ## Language
 
 **Host Bank Platform (HBP)**:
-The host bank's existing digital banking platform that Loyalty is deployed as a satellite to: core banking system, Payment Hub, Mobile Banking App, Customer Service, Authentication Service, notification service, and the supporting cloud infrastructure. The Loyalty platform reuses HBP capabilities and never duplicates them. "HBP" is a **role, not a brand name** — every deployment binds HBP to a specific institution's platform (see `/deployments/<bank>/DEPLOYMENT.md` for the v1 deployment).
+The bank systems that Loyalty connects to, including customer identity, core banking, payments, the mobile app and employee portal. Each [deployment profile](docs/deployments/README.md) selects the bank identity, currency, calendar and adapter capabilities.
 _Avoid_: using "HBP" as a synonym for the institution's name; using vendor names (e.g. "T24", "Keycloak") in domain prose — those are deployment-specific.
 
 **Host Bank**:
-The institution that owns the HBP this Loyalty deployment runs against. Used as the subject when the institution's identity is irrelevant ("a Host Bank Customer"). Each deployment's `DEPLOYMENT.md` supplies the concrete institution name.
+The institution that owns the HBP this Loyalty deployment runs against. Used as the subject when the institution's identity is irrelevant ("a Host Bank Customer"). The [bank profile](docs/deployments/README.md) defines the deployment identity.
 _Avoid_: "the Bank" (ambiguous), "the client" (implies vendor relationship), institution-specific names in domain prose.
 
 **Program**:
@@ -25,20 +25,20 @@ A Customer who has opted into a specific Program. One Member exists per `{custom
 _Avoid_: "loyalty customer", "subscriber", "participant".
 
 **Target snapshot**:
-The frozen program and member set, resolved tier multiplier, rule definitions and source caps for one earn event. A retry resumes pending targets. No eligible membership and an eligible target with zero points are separate recorded outcomes.
+The frozen program and member set, resolved tier multiplier, rule definitions and source caps for one earn event. On retry, Earning skips confirmed Programs and resends saved final requests. Only unresolved targets may need another membership lookup. No eligible membership and an eligible target with zero points are separate recorded outcomes.
 
 **Bank order**:
 A stable cashback instruction created before dispatch. Lookup reuses its ID. Approval credentials, account values and step-up proofs must stay out of logs and reports.
 
 **Payment refund**:
-A reversal linked to the original event and a separate refund ID. Core calculates cumulative grant-by-grant clawback, including qualifying points, and records only the outstanding difference. Unclear evidence goes to review. A refund does not restore capacity used by an earning cap.
+A reversal linked to the original event and a separate refund ID. Core calculates cumulative grant-by-grant clawback, including qualifying points, and records only the outstanding difference. Unclear evidence goes to review. By default the cap remains spent. With `restoreCap`, Earning restores only the amount recovered, once, against the original usage. A recovery floor can leave a recorded shortfall.
 
 **Aggregate Root**:
-The consistency boundary loaded, mutated, and saved as one unit inside a single transaction. **Member is the aggregate root of the points-posting boundary**: it owns its `redeemable_balance` / `qualifying_balance` / `currentTierCode` projections and its open Point Cohorts, it is the only thing that produces new Point Ledger Entries (preserving invariant P5 and Ledger immutability), and it records Domain Events for the outbox rather than publishing them itself. The posting root holds *current state plus the entries appended in this transaction* — never the full Ledger history (which is unbounded; balance and cohorts are projections, not a replay). **Reservation is a separate aggregate** (its own lock and TTL lifecycle); the bridge between them is the **Redeemable Balance** calculation, expressed as a pure function of `redeemable_balance` minus the active-HELD total.
+The consistency boundary loaded, mutated, and saved as one unit inside a single transaction. **Member is the aggregate root of the points-posting boundary**: it owns its `redeemable_balance` / `qualifying_balance` / `currentTierCode` projections and its open Point Cohorts, it is the only thing that produces new Point Ledger Entries (preserving invariant P5 and Ledger immutability), and it records Domain Events for the outbox rather than publishing them itself. The posting root holds *current state plus the entries appended in this transaction* — never the full Ledger history (which is unbounded; balance and cohorts are projections, not a replay). **Reservation is a separate aggregate** (its own lock and TTL lifecycle); the bridge between them is the **Redeemable Balance** calculation, expressed as a pure function of `redeemable_balance` minus both `HELD` and protected `RECONCILING` amounts.
 _Avoid_: treating a Reservation as part of the Member aggregate; loading the whole Point Ledger to mutate a Member.
 
 **Opt-in**:
-An explicit enrollment for one program with acceptance of its current terms. A bank profile evaluates membership at the transaction’s occurredAt instant. Later enrollment cannot qualify an earlier purchase. An unknown historical state needs review.
+Explicit enrollment and acceptance of a Program's current terms. A bank profile evaluates membership at `occurredAt`. An earlier purchase normally earns zero. A pre-enrollment exception requires a deployment allowance and an approved policy covering the purchase. Missing history is an unresolved target. After closure, Core requires fresh identity evidence before a new opt-in.
 
 **Eligibility Status**:
 A per-Member-per-Program field reserved as an extension point for future BI-driven eligibility evaluation. Defaults to `ELIGIBLE` for all Members in v1. If BI integration is added later (v1.x+), the field will be driven by a batch-fed eligibility feed; ineligible Members may be restricted from earning new points by Program policy, but existing Redeemable Balance and Tier are never affected. Not active in v1.
@@ -61,14 +61,14 @@ One immutable row in the Point Ledger. Carries: `memberId`, `programId`, `qualif
 The sum of posted redeemable deltas on one member’s ledger. The effective spendable balance subtracts active reservations, including protected cashback holds.
 
 **Qualifying Balance**:
-A Member's Tier-progress counter: `SUM(qualifying_delta)` over their Ledger Entries within the Program's configured Qualifying Window (lifetime / rolling 12 months / calendar year). Redemptions never reduce it; expiry and earn reversals do. Maintained either as a denormalized column or via a windowed query depending on the Qualifying Metric — implementation decision deferred.
+A Member's tier progress under the Program's qualifying metric. Core projects it from qualifying deltas. A reversal or expiry uses the original award's qualifying window. A tier boost can add qualifying points in the redemption transaction.
 
 **Tier**:
-A ranked level within a Program (e.g. Bronze, Silver, Gold) that a Member occupies based on their Qualifying Balance crossing configured thresholds. Tiers carry per-tier benefits (e.g. earn multiplier, exclusive Rewards, fee waivers). The Tier ladder is a Program-scoped configurable list, *not* a hardcoded enum. The v1 seed Program has 3 tiers (see `DEPLOYMENT.md` for seed values).
+A level reached by meeting a qualifying threshold. The local `RDB_REWARDS` ladder contains Bronze, Silver and Gold. A bank profile supplies the Program registry. Core owns tier thresholds and multipliers.
 _Avoid_: "level", "rank", "status" (last one is overloaded with member opt-in status).
 
 **Qualifying Metric**:
-The Program-scoped configuration that decides how Qualifying Balance is computed over time. One of `LIFETIME` (cumulative forever — tier is sticky), `ROLLING_12_MONTHS` (trailing 12-month window — tier re-evaluated on each Member's anniversary), or `CALENDAR_YEAR` (annual reset). Default for v1: `ROLLING_12_MONTHS`.
+The Program's qualifying window. Core supports `LIFETIME`, `ROLLING_12_MONTHS` (the local seed) and `CALENDAR_YEAR`. A membership return triggers tier reassessment.
 
 **Tier Ladder**:
 The ordered tiers, thresholds and benefits for a program. Apply a reviewed Core migration when changing the ladder. The Admin API has no tier-edit workflow.
@@ -78,7 +78,10 @@ A Program-scoped configurable item that a Member can exchange Points for, author
 _Avoid_: "offer" (overloaded with marketing offers), "perk", "benefit" (Tier benefits ≠ Rewards).
 
 **Reward Type**:
-A registry entry representing a *category* of Reward identified by a `rewardTypeCode`. Each Reward Type is bound to one Fulfillment Adapter and declares the parameter shape Rewards of that type must supply. The platform ships v1 with the following Reward Types: `CASHBACK_TO_CASA`, `BILL_PAYMENT_VOUCHER`, `THIRD_PARTY_VOUCHER`, `SWEEPSTAKES_ENTRY`, `MATERIAL_GOODS`, `CHARITY_DONATION`, `TIER_BOOST`. (`FEE_WAIVER` is **deferred from v1** — requires a Fee Engine integration on the Host Bank side; will be added when a deployment requires it. `PAY_WITH_POINTS` is also not in v1; deferred pending Payment Hub-side support.) Whether a given deployment enables a shipped Reward Type is a deployment-config decision (see `DEPLOYMENT.md`).
+A catalogue code bound to a fulfillment adapter. The working flows use `CASHBACK`, `BILL_PAYMENT_VOUCHER`, `THIRD_PARTY_VOUCHER`, `SWEEPSTAKES` and `TIER_BOOST`. `MATERIAL_GOODS` and `CHARITY_DONATION` are registered but return provider unavailable. Fee waivers and pay-with-points are outside the build.
+
+**Reward revision**:
+The quoted terms for a Reward. The customer confirms `pointCost` and sends `rewardRevision` when ordering. A changed quote requires fresh confirmation. A previously accepted order retains its price even if a successor is approved.
 
 **Fulfillment Adapter**:
 The component that submits a fulfillment instruction or processes an outcome. Cashback also needs stable order lookup after a missing response. Core owns the associated point hold.
@@ -90,19 +93,25 @@ A member exchanges spendable points for a reward. Reserve first. Commit when ful
 A point hold in Core. A normal HELD reservation may expire. A protected RECONCILING hold continues to reduce available points until the bank outcome and Core settlement are established. Redemption owns the associated inventory.
 
 **Drawing**:
-A time-bounded random-selection event used by `SWEEPSTAKES_ENTRY` Rewards. A Drawing accepts Entries (created when a Member redeems for a sweepstakes Reward), runs a defined selection process at the configured drawing time, and produces Winners. Belongs to the Campaign subsystem.
+A time-bounded random-selection event used by `SWEEPSTAKES` Rewards. A Drawing accepts Entries (created when a Member redeems for a sweepstakes Reward), runs a defined selection process at the configured drawing time, and produces Winners. Belongs to the Campaign subsystem.
 
 **Expiry**:
-The policy by which earned Points lose their value if not redeemed within a Program-defined duration. The platform uses **fixed expiry from earn date with FIFO consumption**: each `Earned` Ledger Entry carries `expires_at = earned_at + programExpiryMonths`, and the value is *snapshotted at earn time* (a program change applies prospectively, and a grant may pin its own term). Shortening an old cohort requires an independent proposal, checker approval, delivery evidence and calendar grace. Redemption consumes oldest eligible cohorts first. A nightly job per Program writes `Expired` Ledger Entries for unconsumed expired cohorts. Re-enrollment processes due expiry under the member lock before returning the balance. An expiry of an earn outside the tier window cannot lower the current window's qualifying total. Default `programExpiryMonths` for the v1 seed Program = 24 (see `DEPLOYMENT.md` for the deployment-specific value).
+The policy by which earned Points lose their value if not redeemed within a Program-defined duration. The platform uses **fixed expiry from earn date with FIFO consumption**: each `Earned` Ledger Entry carries `expires_at = earned_at + programExpiryMonths`, and the value is *snapshotted at earn time* (a program change applies prospectively, and a grant may pin its own term). Shortening an old cohort requires an independent proposal, checker approval, delivery evidence and calendar grace. Redemption consumes oldest eligible cohorts first. A nightly job per Program writes `Expired` Ledger Entries for unconsumed expired cohorts. Re-enrollment processes due expiry under the member lock before returning the balance. An expiry of an earn outside the tier window cannot lower the current window's qualifying total. Default `programExpiryMonths` for the v1 seed Program = 24.
 
 **Tier Expiry Override**:
-A per-Tier opt-in that overrides the Program's default expiry duration (or disables expiry entirely) for Members in that Tier. Example: Bronze inherits 24 months, Silver = 36 months, Gold = no expiry. Configured in BEP per Tier.
+A duration set by a Core migration. The local ladder gives Bronze the Program default of 24 months, Silver 36 and Gold 60. A policy may specify an expiry for a new grant.
 
 **Point Cohort**:
 The set of Points originating from a single `Earned` Ledger Entry, tracked by an auxiliary `point_cohort` projection used by the FIFO consumption algorithm. Each Cohort tracks `entryId`, `original_amount`, `consumed_amount`, `expires_at`, `expired_amount`. Cohorts are not source-of-truth — they are a projection rebuildable from the Ledger.
 
 **Maker-Checker** (4-eyes):
-The maker raises an adjustment or requests activation of a draft rule or reward. A different checker confirms or rejects it. Core stores the target revision and a proof fingerprint for new decisions, exposes a public reference and consults the target service’s activation receipt on retry. Rewards retain receipts across repricing. The customer confirms the catalogue revision before a new redemption. An accepted order keeps its own quote. Bank verification requires the IAM profile.
+One person proposes a change, another decides it. Core verifies the proof in protected deployments and stores the decision. Adjustments, rule activations, reward activations, shared fact upgrades and cohort expiry changes have distinct approval types. A rule activation also pins the reviewed content and approval requirements.
+
+**Rule workflow**:
+An optional per-Program link between a `RULE_ACTIVATION` case in Core and a provider instance. `OFF` uses Core alone. `OBSERVE` reconciles in the background. `COORDINATE` requires a verified WAIT before the first decision. `PAUSED` blocks new submissions. Existing cases retain their provider and definition version.
+
+**Voucher workflow**:
+A linked third-party voucher order uses `loyalty-voucher`. Redemption records the provider result. Rochallor Engine selects a commit or release task for the Redemption worker. Core can expire the hold independently. The ledger and the order remain authoritative.
 
 **Manual Adjustment**:
 An `Adjusted` entry posted after an independent approval. Core links the entry to the request, actors and reason. Include the relevant service case in the reason.
@@ -130,11 +139,11 @@ Loyalty is organized into 8 bounded contexts deployed as 7 services (hybrid grou
 Reused from the Host Bank Platform (NOT built by Loyalty): Authentication Service, notification service, Customer profile / PII (Core Banking Adapter), Payment Hub, Core Banking Adapter, BI/analytics tooling, regulatory reporting tooling.
 
 **Domain Event**:
-A typed, versioned, semantically-named business fact emitted by a producing system (e.g. Payment Hub, Core Banking Adapter) onto Kafka — for example `PaymentCompleted`, `PaymentReversed`, `CardSpendPosted`. Owned and versioned by the producer; consumed by Loyalty (and other downstream subscribers). The contract is the event schema, not the producer's database.
+A versioned business fact such as a settled payment or a member status change. Bank adapters translate native events into the Loyalty ingress contract. Services emit their own events for downstream consumers.
 _Avoid_: "CDC event" (different pattern — see below), "message", "kafka event" (mechanism, not domain concept).
 
 **Bank-specific Producer Event**:
-A Domain Event on a Host Bank's **own native stream**, whose payload schema, vocabulary, and Kafka topic are owned by the bank (e.g. HBP's `ph.transaction.transaction-event`). **Loyalty no longer consumes these directly**: they are the *input* to a **bank-side adapter** that translates them into [Ingress Events](#) conforming to the **Loyalty Integration Contract**. The adapter is owned by the deployment/integration team, lives outside the Loyalty repo, and absorbs all bank-specific quirks (step-event de-duplication, `accountNumber → customerId` resolution, `traceparent` propagation).
+A Domain Event on a bank-owned stream. The bank adapter resolves the customer reference, identifies the settled event and preserves trace context. See the [ingress contract](docs/asyncapi/INGRESS-CONTRACT.md) and the [reference adapters](https://github.com/batnam/rochallor-loyalty/tree/main/adapters).
 _Avoid_: treating a bank's native topic/vocabulary as something Loyalty parses — it is the adapter's concern, never Loyalty's.
 
 **Loyalty Integration Contract**:
@@ -150,10 +159,10 @@ A Domain Event whose **schema, channel name, and enum vocabulary are owned by Lo
 _Avoid_: introducing canonical event names with a producer brand in them.
 
 **Earn Event**:
-A Domain Event that Loyalty's Earning Rule Service evaluates as a candidate for awarding Points. Not every Domain Event is an Earn Event — it depends on the Program's configured earning rules. An Earn Event's `eventId` becomes the `sourceRef` on the resulting Point Ledger Entry, guaranteeing idempotency on replay.
+A translated activity evaluated for eligible Programs. Its `eventId` identifies the source activity. Each grant has a scoped `sourceRef`, so one activity can produce several entries without granting twice on replay.
 
 **Earn Source**:
-A registry entry representing a category of activity that *can* award Points under some Program. Identified by an `earnSourceCode`. The **v1 catalog is exactly five active sources**: `CARD_SPEND` (post-settle card spend from Payment Hub), `BILL_PAYMENT` / `FUND_TRANSFER` / `TOPUP` (the three discriminated subtypes of the producer-side `payment_completed.v1` event via the canonical `paymentType` field — `P2P_TRANSFER` and `QR_PAYMENT` both route to `FUND_TRANSFER` and are discriminated by DSL `when` clauses), and `TERM_DEPOSIT_OPENED` (from the Core Banking Adapter). Plus `MANUAL_ADJUSTMENT` (via Maker-Checker, not event-driven). `PAYMENT_COMPLETED` is seeded as **inactive fallback only** to absorb unmapped producer `paymentType` values. Engagement (`OPT_IN_BONUS`, `PROFILE_COMPLETED`, `EKYC_COMPLETED`, `DAILY_CHECKIN`), state-derived (`MIN_BALANCE_HELD`, `BALANCE_THRESHOLD`), and `REFERRAL_COMPLETED` are **deferred from v1** — each will be reintroduced when the underlying state-machine / scheduling / two-phase-validation design is committed. Each Earn Source declares the Domain Event type(s) it observes. Adding a brand-new Earn Source for a Domain Event type not yet supported requires a small engineering task (event subscription + DSL primitive if needed); activating an existing one is config-only.
+One of five seeded event sources, `CARD_SPEND`, `BILL_PAYMENT`, `FUND_TRANSFER`, `TOPUP` or `TERM_DEPOSIT_OPENED`. Bridge routes P2P and QR payments to `FUND_TRANSFER` and preserves `paymentType` for decisions. The fallback label `PAYMENT_COMPLETED` has no seeded rule source. Adjustments use the approval flow.
 _Avoid_: "earning channel", "source type" (too generic), "event source" (overloads with event-sourcing).
 
 **Earning Rule**:
@@ -171,12 +180,21 @@ An optional cap defined at the Earn Source level (per Program) that limits the t
 **DSL** (in this project specifically):
 Version 1 retains the original table and cap grammar. Version 2 adds typed, bounded formulas and versioned facts from approved sources. A numeric observation retains its original unit. The release check rejects unproven exclusivity and overrides of locked fields. Expressions cannot perform I/O. Missing evidence can hold one benefit group while independent groups settle. A shared cap or direct competition keeps dependent grants together.
 
+**Policy decision**:
+Earning's record for one source event and Program. It retains the selected revision, facts, award calculation and delivery progress. A decision can still be waiting for an Observation after Core confirms every available grant. A supplement preserves settled groups, including zero awards. Each acknowledgement applies only to the matching outstanding request. Core's receipt establishes what reached the Ledger.
+
+**Observation**:
+A typed fact from an authorized source, matched to the purchase time. Retries and historical simulations use the latest eligible Observation in the purchase window unless the saved Observation still matches the definition, Program grant, type, unit and reference requirements.
+
+**Bank module**:
+A versioned, digest-identified WebAssembly package. The [extension lab](docs/supporting-artifacts/extension-lab.md) accepts one merchant category classifier for `CARD_SPEND`. Package approval, Program grant and rule activation are separate decisions. A revoked grant stops execution while recorded results remain readable.
+
 ## Invariants
 
 - **Ledger immutability**: no UPDATE or DELETE on Point Ledger Entries, ever. Corrections = new compensating entry.
 - **Idempotency-key required**: every Point Ledger Entry carries a `sourceRef`. The `(sourceRef, entryType)` tuple is unique. Earning attempts without a stable source ID are rejected.
-- **Single writer to Member.points_balance**: only the Ledger Service writes the balance column, and only in the same DB transaction as the corresponding ledger insert.
+- **Single writer**. Core updates `member.redeemable_balance` and `member.qualifying_balance` in the same transaction as the ledger movement. A pending hold reduces available points separately.
 
-## Flagged ambiguities
+## Account closure
 
-- **Points-on-offboarding**: when a Customer closes their bank account, what happens to their points? Forfeit immediately vs. grace period vs. cash-out window. Deferred to a later question.
+Core marks each affected membership `CLOSED` and records the closure time when supplied. Closing the account does not create a cash-out or forfeiture entry. Returning members need fresh verification. Core expires due cohorts before reactivating the same membership and recalculating its tier.

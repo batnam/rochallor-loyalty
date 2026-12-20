@@ -1,28 +1,42 @@
-# Chính sách nghiệp vụ và Policy Studio
+# Business policies and Policy Studio
 
-**Phạm vi hiện tại.** Earning chạy bảng quyết định [DSL v1](../supporting-artifacts/sample-dsl-library.md) và chính sách tích điểm DSL v2. Core thực thi tư cách thành viên, ghi sổ, hoàn tiền và hết hạn. Redemption kiểm tra điều kiện đổi thưởng. Campaign giữ ngân sách lượt dự thưởng. Mỗi ngân hàng có một môi trường độc lập. Kết quả lab dùng dữ liệu giả lập.
+Earning supports [v1 decision tables](../supporting-artifacts/sample-dsl-library.md) and typed v2 policies. Core owns membership eligibility, the points ledger, refunds and expiry. Redemption checks reward eligibility. Campaign owns entry budgets. Each bank has an isolated environment. All lab examples use synthetic data.
 
-**Mặc định của hồ sơ ngân hàng.** Khách mua ngày 18/12, gia nhập ngày 19/12 và ngân hàng gửi giao dịch vào ngày 19/12 thì nhận **0 điểm**. Mốc dùng để xét là `occurredAt`. Để cho phép ngoại lệ phải có cả hạn mức thời gian ở cấp ngân hàng và chính sách v2 được duyệt từ trước cho đúng chương trình. Môi trường tương thích dùng một chương trình và tra cứu thành viên hiện tại. Bật `earning.event-time-targets=true` như trong các [hồ sơ ngân hàng](../deployments/README.md) để xét lịch sử và phân tách đích.
+**If a customer buys on December 18, enrolls on December 19 and the bank delivers the purchase on December 19, how many points do they earn?** With the default bank profiles the answer is **zero**. The purchase time (`occurredAt`) determines eligibility. An exception needs both a bank allowance and an approved policy effective for that Program at purchase time. The compatibility stack uses one Program and current membership. Enable `earning.event-time-targets=true` as in the [bank profiles](../deployments/README.md) for historical membership and independent Program targets.
 
-## Thực hành trong lab
+## Use the editor
 
-1. Qua cổng nội bộ, mở `/policy-studio/index.html` trên Admin BFF. Dùng chính đường dẫn này trong khung nhúng cùng nguồn của BEP. Cổng phải cung cấp danh tính nhân viên và quyền theo chương trình. Ô mã truy cập chỉ dùng Bearer trong phiên trang. Tránh đặt mã vào URL hay cấu hình.
-2. Chọn chương trình, **Tải phiên bản**, chọn nguồn. Cảnh báo hiển thị giới hạn mới và số mục chờ khi vượt ngưỡng. Bảng nhập điều kiện và chế độ JSON dùng chung một cấu hình. Có thể sửa biểu thức có dấu ngoặc rồi chuyển lại bảng.
-3. Chọn **Biểu thức và JSON**, nhập tài liệu bên dưới. `amount` là số tiền do Bridge chuẩn hóa cho Earning. Với VND trong ví dụ này, 10.000 đồng tạo ba quyền lợi 100 điểm, sau đó cùng chia trần 100.
-4. Trong **Mô phỏng**, dùng một mẫu rồi chạy lại với hai mẫu có cùng khách và ngày. So sánh kết quả trước khi lưu. Chạy theo lịch sử để xem số người, điểm, giá trị quy đổi và từng chênh lệch. Xử lý dữ liệu thiếu trước khi gửi duyệt.
-5. Chọn thời điểm bắt đầu theo giờ trình duyệt hoặc để trống để áp dụng khi duyệt. Lưu một bản mới rồi **Gửi duyệt**. Người khác có quyền kiểm tra hồ sơ, đối chiếu phiên bản, xác nhận quyết định bằng bằng chứng BEP. Đối chiếu lại mã giao dịch sau khi phát hành.
+For a command-line walkthrough, [run your first transaction](../guides/first-transaction.md). The interface is currently localized. The English action names below include the HTML IDs of the corresponding controls.
 
-### Dùng module ngân hàng trong lab
+1. Open `/policy-studio/index.html` on Admin BFF through the employee gateway. For embedded use, host the BEP frame on the same origin. The gateway must supply an employee identity and Program access. Keep bearer tokens in the current page session. Never place one in a URL or configuration file.
+2. Pick a Program (`#program`), load versions (`#load`) and choose the source (`#source`). Review any new limits and overdue queue warnings. The table and JSON editor share a draft.
+3. Switch to the JSON editor (`#code`) and paste the policy below. Bridge has normalized `amount` into currency units. A 10,000 VND purchase produces three candidate awards of 100 points, sharing a 100-point limit.
+4. Run a simulation (`#simulate`) with one sample, then two for the same subject and day. Compare the result before saving. In history mode, inspect affected members, points, estimated value, individual differences and missing data.
+5. Set an effective start in browser local time or leave it blank for activation on approval. Save a new draft (`#save`) and request approval (`#submit`). An independent checker reviews the revision and supplies BEP proof. After activation, look up a purchase by event ID (`#lookup`).
 
-Trong [lab mở rộng](../supporting-artifacts/extension-lab.md), mở **Gói module của ngân hàng** và nộp JSON do Bank Module SDK tạo. Checker kiểm tra mã, quyền đọc, mẫu kiểm thử và dấu định danh. Sau khi được duyệt, quản trị viên cấp quyền riêng cho từng chương trình.
+Editing the policy, samples, interval or module selection clears related results. Rerun the preview. Late successes and failures from superseded requests cannot replace current results. Switching the Program or token resets the session.
 
-Chọn nguồn `CARD_SPEND`, chọn **Hàm phân loại** và dùng điều kiện `moduleGroup == 'LOCAL'`. Studio lưu `module` gồm `id`, `version` và `digest`. Với mẫu `merchant` v1, nhập `mcc` dạng chuỗi bốn chữ số. Mã `5411` trả về `LOCAL` và `PARTNER`, mã `7011` trả về `OTHER` và `REGULAR`. So sánh tối đa 100 mẫu trên hai phiên bản đã cấp trước khi gửi duyệt rule.
+### Use a bank module in the lab
 
-Khi hồ sơ ở `APPLYING`, người duyệt gốc xác nhận lại bằng bằng chứng ban đầu. Dùng **Đối chiếu workflow** để kiểm tra bên điều phối, bước chờ và cảnh báo. Tra cứu quyết định bằng mã giao dịch để xem phiên bản gói, kết quả và căn cứ đã lưu. Nếu thiếu căn cứ hoặc quyền đã bị thu hồi khi hồ sơ còn dở, chuyển tra soát. Giao dịch trước Opt-in vẫn tuân theo mặc định ở trên.
+To create your own module, [build two versions](../guides/bank-module.md) and [compare the results in Studio](../guides/bank-module-rollout.md). The grocery exercise uses `GROCERY`. The bundled merchant example below uses `LOCAL`.
 
-### Chính sách mẫu
+Follow the [extension lab](../supporting-artifacts/extension-lab.md) to build a package. Open the module panel (`#packages`) and submit the generated JSON. A checker reviews the code, read permissions, tests and digest. An administrator grants the specific Program access.
 
-[Schema cấu trúc v2](schema/earning-policy-v2.schema.json) phục vụ công cụ soạn thảo. Dịch vụ còn kiểm tra kiểu, tên, hạn mức, hiệu lực, xung đột và bằng chứng phê duyệt. Bộ mẫu v1 giữ nguyên để tái hiện các bảng trước đây.
+Select `CARD_SPEND`, choose the classifier (`#module`) and try `moduleGroup == 'LOCAL'`. Studio pins `id`, `version` and `digest`. For the `merchant` v1 sample, pass `mcc` as a four-digit string. Code `5411` returns `LOCAL` and `PARTNER`. Code `7011` returns `OTHER` and `REGULAR`. Compare two granted versions on up to 100 identical samples before submitting a rule.
+
+For `APPLYING`, the original checker retries using the original proof. Inspect the coordinator, waiting step and warnings through the workflow control (`#flow`). Look up the event to see its saved classification, package and evidence. Escalate missing evidence or a grant revoked during a pending case. Pre-enrollment purchases follow the same eligibility rules.
+
+| Action or signal | Effect and operator response |
+|---|---|
+| `GRANTED` | Only granted versions appear in the Program catalogue. |
+| `RETIRE` | Blocks new references. Existing references may still execute. |
+| `REVOKE` | Stops execution for that Program. Inspect pending decisions and rules before changing access. |
+| `MODULE_UNAVAILABLE` | Restore the runner and monitor retry of the original event. |
+| `review=true` | Preserve evidence and investigate. Check `module.digest` and `blockedReason` in the decision response. Revocation preserves saved results. |
+
+### Sample policy
+
+The [v2 schema](schema/earning-policy-v2.schema.json) checks structure. Earning also validates types, names, limits, conflicts, effective dates and approval evidence. Retain v1 examples to reproduce older tables.
 
 ```json
 {
@@ -44,7 +58,7 @@ Khi hồ sơ ở `APPLYING`, người duyệt gốc xác nhận lại bằng b�
 }
 ```
 
-### Đầu vào mô phỏng
+### Simulation input
 
 ```json
 [
@@ -53,26 +67,33 @@ Khi hồ sơ ở `APPLYING`, người duyệt gốc xác nhận lại bằng b�
 ]
 ```
 
-Khi trần nguồn còn ít nhất 100, lần đầu chia `base=34`, `card=33`, `bonus=33`. Lần thứ hai còn 0. Tổng cộng 100 điểm xét hạng và 100 điểm đổi thưởng. Với trần nguồn 15, mỗi quyền lợi nhận 5. Hai lần chạy mô phỏng độc lập khởi tạo bộ đếm riêng.
+With at least 100 points left under the source cap, the first sample earns `base=34`, `card=33` and `bonus=33`. The second earns zero. Each balance totals 100. With just 15 available points, each benefit receives five. Each independent simulation starts with fresh counters.
 
-## Mô hình dữ kiện và điều kiện
+## Facts and expressions
 
-- Khai báo dữ kiện theo thứ tự phụ thuộc. Dùng tên duy nhất, phiên bản nguyên dương và kiểu `NUMBER`, `BOOLEAN` hoặc `TEXT`. Mỗi chính sách tối đa 64 dữ kiện, 64 nhóm và 64 quyền lợi. Biểu thức tối đa 2.048 ký tự, mặc định 128 token, tối đa 256.
-- Dữ kiện sẵn có gồm `amount`, `currency`, `tier`, `multiplier`, `membershipHours`, `merchantCategory`, `mcc`, `paymentType`, `termMonths`, `dayOfWeek`, `hour`, `channel`, `country` và `merchantId`. Ngày trong tuần từ 1 đến 7, tính từ thứ Hai theo múi giờ ngân hàng.
-- Các phép tính dùng số thập phân. Hỗ trợ `+`, `-`, `*`, `/`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `!`, `&&`, `||` và dấu ngoặc. Chuỗi dùng nháy đơn. Sai kiểu bị từ chối. Thiếu giá trị hoặc chia cho 0 có thể trả về `UNKNOWN`. Điều kiện chưa xác định giữ nhóm liên quan chờ bổ sung.
-- Mỗi quyền lợi khai báo `balance` là `QUALIFYING`, `REDEEMABLE` hoặc `BOTH`. Làm tròn điểm xuống. Điểm âm bị từ chối. `cap` riêng yêu cầu đủ cho cả khoản cấp. `maxUses` giới hạn số lượt. Số ưu tiên nhỏ đi trước và phải duy nhất. Giữ ổn định `key` khi chuyển phiên bản để tiếp tục đếm cùng quyền lợi.
-- `STACK` cộng các quyền lợi đủ điều kiện. `BEST_OF` chọn điểm nhận được cao nhất sau trần và đòi hỏi các ứng viên cùng loại số dư. `PRIORITY` chọn ứng viên đầu tiên đủ điều kiện. `EXCLUSIVE` kiểm tra từng cặp trước khi phát hành và khi chạy. Có thể chứng minh hai điều kiện đơn trên cùng trường loại trừ nhau, ví dụ `amount < 10` và `amount >= 10`. Hai dấu bằng tại mốc 10 hoặc điều kiện phức tạp chưa chứng minh được sẽ bị chặn với `EXCLUSIVE_CONFLICT`. Dùng `PRIORITY` khi nghiệp vụ cho phép nhiều điều kiện đúng và đã chọn thứ tự.
-- `split` quyết định chia trần chung theo ưu tiên hoặc tỷ lệ phần dư lớn nhất. Cờ `proportional` của từng khoản cấp quy định việc thu hồi theo tỷ lệ khi hoàn một phần. Hai lựa chọn này có mục đích khác nhau.
+- Define facts in dependency order. Give each a unique name, positive integer version and type `NUMBER`, `BOOLEAN` or `TEXT`. A policy allows up to 64 facts, 64 groups and 64 benefits. Expressions allow 2,048 characters and a default of 128 tokens, configurable up to 256.
+- Built-ins include `amount`, `currency`, `tier`, `multiplier`, `membershipHours`, `merchantCategory`, `mcc`, `paymentType`, `termMonths`, `dayOfWeek`, `hour`, `channel`, `country` and `merchantId`. Monday is day 1 and Sunday day 7 in the bank's time zone.
+- Arithmetic uses decimals. Supported operators are `+`, `-`, `*`, `/`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `!`, `&&`, `||` and parentheses. Use single quotes for strings. Type errors fail validation. Missing inputs or division by zero may yield `UNKNOWN` and hold the affected group.
+- Set each `balance` to `QUALIFYING`, `REDEEMABLE` or `BOTH`. Points round down. Negative awards are rejected. The entire grant must fit its individual `cap`. `maxUses` limits frequency. Lower priority numbers run first and must be unique. Keep benefit keys stable across revisions to carry usage forward.
 
-### Đơn vị và tiền tệ
+| Group mode | Use it when |
+|---|---|
+| `STACK` | All eligible benefits add together. |
+| `BEST_OF` | Choose the highest payable award after caps. Candidates must target the same balance type. |
+| `PRIORITY` | Conditions can overlap. The first eligible candidate wins. |
+| `EXCLUSIVE` | At most one condition can hold. Earning checks each pair before release and at runtime. For example, `amount < 10` and `amount >= 10` are disjoint. Including 10 on both sides, or a condition the engine cannot prove disjoint, can trigger `EXCLUSIVE_CONFLICT`. |
 
-`membershipHours` và `hour` tính theo giờ, `termMonths` theo tháng. Biểu thức `amount + membershipHours` luôn bị từ chối. Với chính sách v2 cũ chưa khai báo đơn vị, công thức như `amount / 100` vẫn dùng được. Khi khai báo `amountCurrency` hoặc `unit`, giá trị cấp điểm phải là hằng số, tỷ số không đơn vị (`SCALAR`) hoặc `POINT`. Chỉ cộng, trừ và so sánh các đại lượng tương thích. Tỷ số của hai đại lượng cùng đơn vị là số vô hướng. Không nhân hai đại lượng có đơn vị.
+`split` allocates a shared cap by priority or proportional largest remainder. A benefit's `proportional` flag controls recovery on partial refunds. Configure these independently.
 
-Ví dụ đặt `amountCurrency` là `VND`. Dữ kiện `balance` kiểu `NUMBER` đọc trường `funds` từ nguồn `scores` bên dưới, với `unit` là `VND`. Khai báo lần lượt `average` bằng `(balance + amount) / 2` và `price` bằng `100`, cùng đơn vị VND. Dùng `average / price` làm công thức điểm. Số dư 10.000 VND và giao dịch 20.000 VND cho 150 điểm. Giao dịch sai tiền tệ được 0 điểm, thiếu tiền tệ thì chờ.
+### Units and currencies
 
-## Cấu hình tại môi trường ngân hàng
+`membershipHours` and `hour` use hours. `termMonths` uses months. Earning rejects `amount + membershipHours`. Older unitless v2 policies can use `amount / 100`. Once `amountCurrency` or `unit` is declared, award expressions must yield a constant, a dimensionless ratio (`SCALAR`) or `POINT`. Add, subtract and compare only compatible quantities. Dividing quantities of the same unit yields a scalar. Do not multiply two quantities that both have units.
 
-Đây là các thuộc tính Spring của Earning do người vận hành triển khai. Các giá trị sau chỉ dùng để thử một chương trình. Chúng nằm ngoài file cấu hình `profile.json` của bộ biên dịch triển khai. Đưa khóa dịch vụ vào kho bí mật. Mỗi connector chỉ nhận các trường và chương trình được cấp quyền.
+For example, set `amountCurrency` to `VND`. Read a numeric fact `balance` from `scores.funds` in VND. Define `average` as `(balance + amount) / 2` and `price` as `100`, both in VND. The formula `average / price` yields 150 points for a 10,000 VND balance and a 20,000 VND purchase. A different currency earns zero. A missing currency holds the decision.
+
+## Configure bank policy limits
+
+Apply this example to **Earning's Spring configuration**. Keep it separate from the deployment compiler's `profile.json`. Inject service credentials from the secret store. Limit each connector to its authorized fields and Programs.
 
 ```yaml
 bank:
@@ -117,70 +138,94 @@ earning:
     warning-hours: 24
 ```
 
-Cấp thấp hơn chỉ được thu hẹp quyền. Khi có `campaignId`, Earning áp dụng cả giới hạn chiến dịch và giữ liên kết này qua phiên bản kế tiếp. `max-points` áp dụng cho bản mới và được kiểm tra lại lúc phát hành. Nếu có `mandatory-from`, những giao dịch từ mốc đó trở đi của bản đã chạy cũng phải theo trần mới. Ví dụ đã dùng 6.000 điểm khi trần giảm từ 10.000 xuống 5.000 thì phần còn lại là 0. Mỗi thay đổi cấu hình triển khai cần lưu bằng chứng cùng bản phát hành.
+A narrower scope can only restrict permissions. With `campaignId`, Earning applies campaign constraints and carries the association to the successor. It checks `max-points` for new drafts and again at release. `mandatory-from` also applies the new limit to purchases from that instant on existing releases. If usage is 6,000 and the limit falls from 10,000 to 5,000, remaining capacity is zero. Record the deployed settings with each release.
 
-`locked-fields` khóa giá trị đơn theo đường dẫn trong chính sách đã điền mặc định, kể cả `benefits.0.balance`. Đặt tại cấp ngân hàng, chương trình hoặc chiến dịch. Ví dụ, khóa `lookbackHours` ở `"0"` cho P2 thì chiến dịch con không được bật xét giao dịch trước đăng ký. Kiểm tra cả lúc tạo và phát hành.
+`locked-fields` pins resolved scalar values by path, including `benefits.0.balance`. Bank, Program and campaign scopes support locks. Locking `lookbackHours` to `"0"` on P2 prevents a child campaign from enabling pre-enrollment awards. Verify both draft creation and release.
 
-`historyDays` là số ngày giữ tối thiểu cho từng quyết định, từ 30 đến 36.500, đủ cho cửa sổ xét lùi, tái tham gia và kỳ chốt cộng phần trễ. Giới hạn `min-history-days` cao nhất được áp dụng nếu bản nháp bỏ trống. Lịch sử đã chốt được bảo vệ đến `retainUntil` trong API tra quyết định. PostgreSQL chặn xóa hàng hoặc rút ngắn mốc còn hiệu lực. Khi không khai báo ở bất kỳ cấp nào, quyết định không có mốc bảo vệ riêng. Hết hạn không tự xóa dữ liệu. Ngân hàng cần có chính sách riêng cho nguồn, bản sao lưu, sổ cái và việc dọn dữ liệu.
+`historyDays` sets a decision retention floor of 30 to 36,500 days. Cover lookback, rejoin, close and late-arrival windows. Where the draft omits a value, the highest applicable `min-history-days` applies. The decision API returns `retainUntil`. PostgreSQL protects covered records against deletion and shortening. Without any configured floor, the decision has no separate hold. Expiration does not delete data automatically. Define separate source, backup, ledger and purge policies.
 
-### Nguồn ngoài
+### External Observations
 
-Bật `bank.policy.sources.<nguồn>.require-reference=true` cho nguồn nghiêm ngặt. Mỗi quan sát phải có `reference` là mã tham chiếu tối đa 64 ký tự chữ, số, gạch dưới hoặc gạch ngang và `units` là ánh xạ đơn vị theo trường. Không dùng định danh khách hàng làm tham chiếu. Chỉ xét quan sát trong đoạn đóng từ `occurredAt - maxAgeSeconds` đến `occurredAt`. Dữ liệu cũ thiếu tham chiếu sẽ không được chọn khi bật chế độ này.
+For stricter sources, set `bank.policy.sources.<source>.require-reference=true`. Use a `reference` of up to 64 letters, digits, underscores or hyphens, and a `units` map by field. Keep customer identifiers out of references. Eligibility includes both endpoints of `[occurredAt - maxAgeSeconds, occurredAt]`. Older evidence without a reference becomes ineligible when references are required.
 
-Ví dụ khai báo một dòng trong `facts`.
+On retry and in historical simulations, Earning keeps a saved Observation if its fact definition, current Program permission, type, unit and reference still match. Otherwise it selects the latest eligible Observation in the purchase window. A dependent group waits if no eligible value exists.
+
+Historical simulation reads the local store only. Late arrivals can change a projection. An original decision awaiting evidence or delivery still contributes to `missing`. Simulation leaves the original decision, evidence and ledger entries intact.
+
+Add an entry like this to `facts`.
 
 ```json
 {"name": "score", "version": 1, "type": "NUMBER", "source": "scores", "field": "rating", "maxAgeSeconds": 900}
 ```
 
-Connector gửi `POST /programs/1/policies/facts/scores` đến Earning kèm `X-Service-Key` và ba trường `customerId`, `observedAt`, `fields`. Mã khách đã ánh xạ trong Core có thể âm. Cùng nguồn, chương trình, khách và mốc quan sát phải có cùng nội dung và đơn vị. Mỗi quan sát lưu đơn vị tại lúc nhận. Khi đổi đơn vị nguồn, quan sát cũ thiếu hoặc khác đơn vị không được dùng để cấp điểm. Nếu triển khai đặt thêm `url`, dịch vụ có thể đọc bằng GET với `programId`, `customerId`, `at` và khóa nguồn trước khi khóa hạn mức. Thời gian chờ tối đa 5.000 ms. Tại thời điểm giao dịch chỉ dùng quan sát trong 900 giây trước đó hoặc đúng mốc. Dữ liệu đến sau vẫn cần có thời điểm quan sát hợp lệ. Tệp và Kafka cần adapter đưa dữ kiện về hợp đồng đồng bộ này.
+The connector calls Earning at `POST /programs/1/policies/facts/scores` with `X-Service-Key`, `customerId`, `observedAt` and `fields`. A mapped Core customer ID can be negative. A repeat for the same source, Program, customer and observation time must carry the same content and units. Earning records units on receipt. Historical values missing a newly required unit or using a different unit cannot supply an award.
 
-### Nâng cấp dữ kiện dùng chung
+With `url` configured, Earning can fetch evidence via GET with `programId`, `customerId`, `at` and the source key before locking capacity. The maximum timeout is 5,000 ms. The example accepts evidence observed at purchase or up to 900 seconds earlier, even when received later. Use an adapter for Kafka or file feeds.
 
-Trong **Dữ kiện dùng chung và nâng cấp theo lô**, nhập tên và phiên bản. Chọn tối đa 100 bản trong cùng chương trình có cùng định nghĩa cũ. Giữ tên và kiểu, tăng phiên bản rồi lưu mô phỏng 30 ngày. Người tạo gửi duyệt tập đã chọn. Một bản thay đổi khiến toàn bộ lô phải được chọn lại. Phê duyệt nâng cấp sửa các bản nháp hoặc tạo bản kế tiếp cho chính sách đang chạy. Chỉ sau bước duyệt phát hành riêng mới thay đổi cách tính điểm. Các bản ngoài tập đã chọn tiếp tục dùng định nghĩa cũ.
+### Upgrade a shared fact
 
-## Tính điểm và khôi phục
+Open the shared fact panel (`#shared`), find a name and version, then choose up to 100 policies in the same Program with the same previous definition. Preserve name and type, increase the version and save a 30-day preview (`#previewUpgrade`). Any change to the replacement or selected policies requires another preview. Submission (`#sendUpgrade`) becomes available only for the current selection.
 
-| Tình huống | Cách xử lý |
+Only the maker can submit the plan. A stale selected revision invalidates the batch. Approval updates drafts or creates successors for active policies. Activation requires a separate release decision. Unselected policies keep the prior definition.
+
+## Award and recovery rules
+
+| Situation | Behavior |
 |---|---|
-| Đăng ký lần đầu | `lookbackHours=0` mặc định. Khi bật ngoại lệ, kiểm tra định danh, mốc mua và mốc gia nhập. Chỉ xét đích đã được phép khi đóng băng kế hoạch. Hồ sơ quá hạn chốt 0. |
-| Tái tham gia | `rejoinHours=0` loại khoảng đã rời chương trình. `waitingHours` có thể đặt thời gian chờ sau khi kích hoạt. Khách rời bằng `POST /v2/me/programs/{programId}/opt-out`. Core khóa bản ghi hội viên, xử lý lô hết hạn và xét lại hạng trước khi trả kết quả tái tham gia. Mã thành viên và số lượt đã dùng trong kỳ `LIFE` được giữ nguyên. Sau `CLOSED`, dịch vụ định danh phải xác minh lại, sau đó khách vẫn cần chủ động đăng ký. |
-| Chọn tỷ lệ | Mặc định dùng phiên bản ngày mua. `enrollmentRate=true` lấy phiên bản ngày gia nhập cho ngoại lệ, vẫn tính kỳ hạn mức theo ngày mua. Tránh suy ra hạng cũ từ hạng hiện tại. |
-| Một chương trình thiếu lịch sử | Core trả `HISTORY_UNKNOWN` khi gọi với `includeGaps=true`. Giữ đích đó chờ phục hồi, các chương trình đủ căn cứ tiếp tục độc lập. |
-| Thiếu dữ kiện | `WAITING_FACTS` giữ nhóm phụ thuộc. Khi có trần chung hoặc trần nguồn, giữ cả tập cạnh tranh. Nhóm độc lập có thể ghi trước. Core chỉ nhận phần bổ sung giữ nguyên từng khoản đã chốt. |
-| Kỳ hạn mức | `DAY`, `MONTH`, `LIFE`. Mặc định xử lý theo thứ tự nhận. Khi đổi phiên bản, giữ mức đã tiêu, trừ khi người duyệt chấp nhận `reset=true`. Đổi loại kỳ cũng cần phê duyệt `reset=true`. Bộ đếm nguồn cũ chuyển sang `cap_history`. Nếu còn bằng chứng đã cấp nhưng mất bộ đếm, xử lý `CAP_HISTORY_UNKNOWN` trước khi phát lại. |
-| Chốt kỳ | `closeAfterHours>0` giữ `WAITING_CLOSE` đến sau cuối ngày hoặc tháng và xử lý theo thời gian phát sinh. `REVIEW_LATE` trong cửa sổ `lateHours` cần mô phỏng bù. `OUTSIDE_WINDOW` ngoài cửa sổ. Bút toán bù dùng quy trình điều chỉnh có duyệt. |
-| Chạy so sánh | `shadow=true` lưu `SHADOW` hoặc `SHADOW_ERROR`. DSL v1 đang hoạt động tiếp tục cấp điểm. Dự báo đọc trần nguồn còn lại trước khoản cấp v1 hiện tại và không trừ trần thật. Khi phiên bản so sánh đang chờ bị lệch, ghi lỗi so sánh và tiếp tục xử lý v1. |
-| Hoàn và thiếu hụt | Core tính trên số điểm thực cấp. Mặc định cho âm và giữ hạn mức đã dùng. `floorRedeemable` trừ phần đã giữ trước khi xác định số có thể thu. `floorQualifying` bảo vệ số dư xét hạng. Xem thiếu hụt tại `GET /reconciliation/recovery-shortfalls`. |
-| Hoàn lại hạn mức | `restoreCap=true` lưu điều kiện lúc cấp. Core phát `loyalty.ledger.cap_released.v1` theo khoản thu thực tế. Earning khử trùng theo mã sự kiện. Điểm đã cấp một phần chịu hoàn ngay. Phần cấp bổ sung chịu tỷ lệ đã hoàn ở cùng giao dịch ghi sổ. |
-| Hạn dùng | `expiryMonths` từ 1 đến 1.200 cho lô mới, mặc định theo chương trình và hạng. Khi hết hạn, bảo toàn điểm đang giữ. Nếu giảm hạn lô cũ, thực hiện quy trình riêng bên dưới. |
+| First enrollment | `lookbackHours=0` by default. An approved exception checks the customer, purchase and enrollment times against the frozen target set. A customer who misses the window receives zero. |
+| Rejoining | `rejoinHours=0` excludes the opted-out interval. `waitingHours` can delay eligibility. Use `POST /v2/me/programs/{programId}/opt-out` to leave. Core locks the membership, processes expiry and recalculates the tier on rejoin. After `CLOSED`, identity reverification and explicit opt-in are required. Member ID and `LIFE` usage persist. |
+| Rate selection | Use the purchase-time version by default. `enrollmentRate=true` selects the enrollment-time version for the exception. The cap period remains tied to purchase time. |
+| Missing membership history | Core may return `HISTORY_UNKNOWN` with `includeGaps=true`. Hold that target while others proceed. |
+| Multiple Programs | Retain the frozen target set. Skip confirmed Programs. Resend saved final requests, including zero grants, without another history lookup or cap charge. Use `no-targets` only for an entirely ineligible set. |
+| Missing facts | `WAITING_FACTS` holds dependent groups. Shared or source caps keep competing benefits together. Independent groups can post early. A supplement must preserve every settled grant. |
+| Cap windows | `DAY`, `MONTH` and `LIFE`. Arrival order is the default. Usage carries forward unless a checker approves `reset=true`. A window type change requires a reset. Source counters move to `cap_history`. Resolve `CAP_HISTORY_UNKNOWN` before replay. |
+| Closing a period | `closeAfterHours>0` holds `WAITING_CLOSE` until after day or month end and processes events by purchase time. Simulate a correction for `REVIEW_LATE` within `lateHours`. Later events are `OUTSIDE_WINDOW`. Corrections require approved adjustments. |
+| Shadow comparison | `shadow=true` records `SHADOW` or `SHADOW_ERROR` while active v1 rules continue posting. Projections use source capacity before the current v1 grant and leave real usage unchanged. A stale comparison records an error while v1 continues. |
+| Refund and shortfall | Core uses actual grants. Defaults allow negative balances and retain cap usage. `floorRedeemable` excludes held points from recoverable funds. `floorQualifying` protects qualifying points. Inspect `GET /reconciliation/recovery-shortfalls`. |
+| Return capacity | With `restoreCap=true`, store the original terms. Core publishes `loyalty.ledger.cap_released.v1` for actual recovery. Earning deduplicates by event ID. Refunds affect posted partial grants immediately. Core reconciles later grants within their posting transaction. |
+| Expiry | `expiryMonths` ranges from 1 to 1,200 for new cohorts. The default comes from the Program and tier. Protect held points and use a separate conversion for existing cohorts. |
 
-## Phê duyệt, lịch và đối soát
+### Read a partially delivered award
 
-Tất cả đường dẫn chính sách qua Admin BFF bắt đầu bằng `/programs/{programId}/policies`. Xem [OpenAPI Admin](../openapi/loyalty-admin-bff.yaml), [Earning](../openapi/internal/loyalty-earning.yaml) và [Core](../openapi/internal/loyalty-core.yaml).
+One group earns 50 points. A second group needs evidence for another 30. The decision lookup and historical `previousRedeemable` use the saved final evaluation when available. Before that, both use the last confirmed partial, or zero.
 
-| API | Phạm vi |
+| Stage | Displayed redeemable points | `deliveryPending` | Queue items for this purchase |
+|---|---:|---|---:|
+| First 50 sent, awaiting Core | 0 | `true` | 1 |
+| Core confirmed 50, evidence still missing | 50 | `false` | 1 |
+| Final 80 prepared, awaiting Core | 80 | `true` | 1 |
+| Core confirmed the final request | 80 | `false` | 0 |
+
+Use the Core receipt and ledger to establish what was actually posted. A late acknowledgement of 50 cannot reopen the final decision. Earning stages one aggregate `PointsEarned` event when Core confirms the nonempty final request.
+
+## Approvals, schedules and reconciliation
+
+The Admin BFF prefix for this table is `/programs/{programId}/policies`. See [Admin OpenAPI](../openapi/loyalty-admin-bff.yaml), [Earning](../openapi/internal/loyalty-earning.yaml) and [Core](../openapi/internal/loyalty-core.yaml).
+
+| API | Use |
 |---|---|
-| `POST /simulate` | Gửi `policy` và `samples` tối đa 1.000 mẫu, hoặc `from` đến trước `to` tối đa 10.000 dòng lịch sử. Thêm `campaignId` khi có. |
-| `GET /decisions?eventId=…` | Phiên bản, kỳ, trạng thái, quyền lợi, số điểm và dấu hiệu đang giao. Dữ kiện thô được giữ trong Earning. |
-| `GET /pending` | Đếm quyết định chờ dữ kiện, chờ chốt, đến muộn và yêu cầu ghi sổ đang chờ. Cảnh báo theo tuổi hoặc số lượng. Kiểm tra thêm những sự kiện chưa xác định được đích ở Bridge và Earning. |
-| `GET /limit-changes` | Các bản chịu ảnh hưởng của trần cấp trên và mốc bắt buộc nếu có. |
-| `GET /dependencies?fact=…&version=…` | Danh sách phụ thuộc, phiên bản và trạng thái. |
-| `POST /upgrades`, `GET /upgrades/{id}`, `POST /upgrades/{id}/submit` | Lưu đề xuất, đọc lại và gửi duyệt `FACT_UPGRADE`. Gửi `previousVersion`, `replacement` và danh sách `rules` gồm `ruleId`, `version`. |
+| `POST /simulate` | Submit `policy` and up to 1,000 `samples` or up to 10,000 historical rows from `from` inclusive to `to` exclusive. Include `campaignId` when applicable. |
+| `GET /decisions?eventId=…` | Revision, period, state, benefits, totals and delivery flag. Raw facts stay in Earning. |
+| `GET /pending` | Count waiting, closing and late-review decisions plus pending final requests. Warnings use count or age. Check unresolved source events separately. |
+| `GET /limit-changes` | Affected releases, new limits and mandatory start time if present. |
+| `GET /dependencies?fact=…&version=…` | Dependencies, revisions and states. |
+| `POST /upgrades`, `GET /upgrades/{id}`, `POST /upgrades/{id}/submit` | Save, inspect and submit a `FACT_UPGRADE` plan. Supply `previousVersion`, `replacement` and `rules` with `ruleId` and `version`. |
 
-- Tạo rule tại `POST /programs/{programId}/rules` với `earnSourceId`, `dslJson`, tùy chọn `campaignId`, `effectiveFrom`, `effectiveTo`. Gửi `PATCH /rules/{ruleId}` với `status=ACTIVE` để nhận mã hồ sơ. Core xác minh checker qua `POST /approval-requests/{requestId}/confirm`. Chỉ một cấp duyệt được hỗ trợ. Vượt ngưỡng hoặc thiếu bằng chứng khi có giới hạn thì chặn. Dùng cùng hồ sơ khi mất phản hồi. Trạng thái `REVIEW` cần kiểm tra trước khi tạo lại.
-- Phiên bản kế tiếp tham chiếu `previousRuleId`, có mốc bắt đầu tăng dần cho cùng chương trình và nguồn. V2 dùng khoảng bao gồm đầu, loại cuối. Lưu mốc hiệu lực dưới dạng thời điểm có độ lệch UTC để phân biệt hai lần trùng giờ địa phương khi kết thúc giờ mùa hè. V1 giữ ngày cuối bao gồm. Quay về v1 bằng một bản kế tiếp `shadow=true` sau khi kiểm tra rule v1 sẵn sàng. Để quay về nội dung v2 cũ, sao chép nội dung đó và tham chiếu bản mới nhất. Tránh lưu trữ hoặc sửa trực tiếp bản đã phát hành.
-- Mô phỏng lịch sử đọc phạm vi của chương trình. Mỗi lượt tạo bộ đếm riêng cho khoảng đã chọn. Không suy diễn số đã dùng ngoài khoảng này. Chọn đủ kỳ, nhất là trần tháng hoặc trọn đời. Báo cáo trả tối đa 100 mẫu và 100 chênh lệch. `affectedPoints` cộng thay đổi tuyệt đối lớn hơn giữa hai số dư của từng giao dịch. `affectedAmount` nhân tổng thay đổi tuyệt đối của điểm đổi thưởng với đơn giá cấu hình. Đây là ước tính tác động, chưa bao gồm tỷ giá, mua lại nghĩa vụ hay giá vốn từng phần thưởng.
-- Để giảm hạn một lô cũ, gửi `POST /programs/{programId}/expiry-conversions` gồm `cohortId`, `months`, `graceDays`. Kiểm tra số còn lại, hạn gốc và hạn dự kiến trong hồ sơ `EXPIRY_CHANGE`. Sau duyệt, dịch vụ gửi thông báo xác nhận bằng `POST /programs/{programId}/expiry-conversions/{requestId}/notice` với `receipt` và `X-Service-Key` riêng của Core (`bank.expiry.notice-key`). Ân hạn tính ngày theo lịch ngân hàng từ lúc Core nhận bằng chứng. Job chọn mốc muộn hơn giữa hạn mới và hết ân hạn. Giữ nguyên ledger gốc. Phải cung cấp dịch vụ thông báo thực tế.
-- Để xác minh lại tài khoản vừa đóng, dịch vụ định danh gửi Core `POST /members/reverification` gồm `customerId`, `receipt`, `verifiedAt` với `X-Service-Key` riêng (`bank.identity.reverification-key`). Biên nhận cũ trước lần đóng gần nhất không đủ. Hai khóa được cấp riêng cho hệ thống tin cậy và mặc định không mở.
-- Hàng đợi thử lại theo lô 1–200, khoảng cách 5–3.600 giây. Không xóa giao dịch hoặc chứng từ để làm mất cảnh báo. Khi đối soát, kiểm tra giao dịch gốc, đích theo chương trình, từng bút toán, hạn mức và sao kê độc lập. Không tự động đổi số dư dựa trên mô phỏng.
+- Create a rule at `POST /programs/{programId}/rules` with `earnSourceId`, `dslJson` and optional `campaignId`, `effectiveFrom` and `effectiveTo`. Activate via `PATCH /rules/{ruleId}` with `status=ACTIVE`, the reviewed `expectedVersion` and a unique `Idempotency-Key` per submission.
+- Retry a lost response with the same maker, key, rule and version. HTTP 202 can return a closed case. Read `status`. Investigate the original request on `SUBMISSION_CONFLICT`. A new proposal after rejection needs a new key.
+- Core verifies the checker at `POST /approval-requests/{requestId}/confirm`. One approval level is supported. Unsupported thresholds or missing evidence block completion. Inspect Earning's receipt before resubmitting a case in `REVIEW`.
+- A successor references `previousRuleId` and starts later for the same Program and source. V2 includes the start and excludes the end. Send an explicit offset at daylight-saving transitions. V1 includes its last day. To return to v1, verify the v1 rules first and activate a shadow successor. To restore an earlier v2 policy, copy its content into a successor referencing the latest release.
+- History simulations initialize isolated counters for the selected interval. Choose complete periods where possible. Results exclude usage outside that interval and return up to 100 samples and 100 changes. `affectedPoints` adds the larger absolute balance change per event. `affectedAmount` multiplies absolute redeemable changes by the configured point value. This excludes FX, liability buyback and individual reward costs.
+- To shorten an existing cohort's lifetime, propose `POST /programs/{programId}/expiry-conversions` with `cohortId`, `months` and `graceDays`. Check the remainder and old and proposed expiry before approval. The notice service submits a `receipt` at `POST /programs/{programId}/expiry-conversions/{requestId}/notice` on Core with its own `X-Service-Key` (`bank.expiry.notice-key`). Grace starts in bank calendar days from receipt. Use the later of proposed expiry and grace end. Keep the original ledger and provide a real notice provider for rollout.
+- The identity service sends `customerId` and `receipt` to Core via `POST /members/reverification` using `bank.identity.reverification-key`. Evidence predating the latest closure is insufficient. Configure both service keys separately. Both routes are closed by default.
+- Recovery accepts batches of 1–200 and intervals of 5–3,600 seconds. Preserve source events and evidence. Reconcile the source, Program targets, grants, caps and independent statement before acting on a discrepancy. Simulation alone cannot justify a balance correction.
 
-## Giá đổi thưởng
+## Reward quotes
 
-Lấy `pointCost` và `rewardRevision` từ `GET /v2/me/programs/{programId}/rewards`. Gửi phiên bản khách đã xác nhận trong `POST /v2/redemptions`. Bỏ qua phiên bản chỉ áp dụng cho giá gốc v1. Khi có lỗi `409 QUOTE_CHANGED`, tải lại danh mục và lấy xác nhận mới. Nếu chỉ mất phản hồi, dùng lại cùng khóa giao dịch.
+Read `pointCost` and `rewardRevision` from `GET /v2/me/programs/{programId}/rewards` and return the accepted revision on `POST /v2/redemptions`. Omission is supported only for the original v1 price. For `409 QUOTE_CHANGED` reload the offer and obtain consent again. After a lost response, retain the original order key.
 
-Quản trị viên tạm dừng phần thưởng đang chạy bằng `PATCH /rewards/{id}` với `status=DRAFT`, `expectedVersion` hiện tại và tùy chọn `pointCost` mới. Mỗi lần tạm dừng tạo một phiên bản mới. Gửi `status=ACTIVE` rồi duyệt lại trước khi nhận đơn mới. Lệnh đã chấp nhận giữ giá và phiên bản ban đầu khi callback hoặc xử lý lại.
+To pause and reprice an active reward, use `PATCH /rewards/{id}` with `status=DRAFT`, the current `expectedVersion` and optional `pointCost`. Each pause creates a revision. Reactivation needs approval. Accepted orders keep their original price during callback and recovery.
 
-## Phạm vi cần nghiệm thu tại ngân hàng
+## Bank acceptance
 
-Tách quyền maker và checker, giới hạn chương trình, định danh dịch vụ, bằng chứng từ nhà cung cấp, lịch lưu dữ liệu, khôi phục sự cố và tải kéo dài cần được kiểm tra trên môi trường của ngân hàng. Tầng chính sách hiện hỗ trợ tích điểm và các tùy chọn gắn với khoản cấp. Việc đổi biểu thức tùy ý ở mọi dịch vụ, tự động triển khai connector, duyệt nhiều cấp, chạy BPM bên ngoài và đăng ký mã nghiệp vụ của ngân hàng qua SDK đều nằm ngoài khả năng của bản chạy này.
+Validate Program scope, maker/checker separation, service identity, provider evidence, retention, failure recovery and sustained load. The [extension lab](../supporting-artifacts/extension-lab.md) exercised a Bank Module SDK card classifier, a Rochallor decision wait and simulated BPM. Multi-level approval, automatic connector deployment, live bank BPM and arbitrary bank code remain outside that verified scope.

@@ -3,7 +3,7 @@
 These examples configure **DSL v1**. See [Policy Studio and DSL v2](../dsl/business-policies.md) for typed formulas, versioned facts and grouped benefits. Identity checks, membership history, approvals and payment recovery remain service responsibilities.
 
 
-> **Artifact §10.4** of [`enterprise-architect.md`](../enterprise-architect.md#104-supporting-artifacts-to-build).
+> **Artifact §10.4** of [`enterprise-architect.md`](../enterprise-architect.md#104-supporting-artifacts).
 > Canonical examples of the constrained Earning-Rule DSL, one per Earn Source, with documented behaviour. The DSL grammar is formalised as a JSON Schema at [`docs/dsl/schema/earning-rule.schema.json`](../dsl/schema/earning-rule.schema.json); the example rules live in [`docs/dsl/examples/`](https://github.com/batnam/rochallor-loyalty/tree/main/docs/dsl/examples) and each stores into one `earning_rule.dsl_json` row ([loyalty-earning DDL](data-catalogue.md#102-loyalty-earning)).
 
 > **Note — this artifact also *defines* the DSL.** The DSL philosophy is fixed (constrained, non-Turing-complete, decision-table-first authoring); this artifact fixes the grammar. The canonical shape here is the **decision-table** form: one rule = an ordered list of `when → earn` rows + a hit policy + caps. This decision-table grammar is **the v1 canonical form**; the JSON Schema is the normative contract and this prose is illustrative.
@@ -36,7 +36,7 @@ A flat **field → condition** map; multiple fields are **ANDed**. The field nam
 | `"*"` | wildcard — matches anything (the catch-all / else row) |
 | `{ "in": [...] }` / `{ "nin": [...] }` | membership / non-membership |
 | `{ "eq": x }` / `{ "ne": x }` | explicit (in)equality |
-| `{ "gt|gte|lt|lte": n }` | numeric comparison |
+| `{ "gt": n }`, `gte`, `lt` or `lte` | numeric comparison |
 | `{ "between": [lo, hi] }` | inclusive range |
 
 There is **no** `and`/`or`/`not` nesting and **no** expression language — OR is expressed by `in` or by additional rows. This is what keeps the DSL non-Turing-complete: a bad rule fails *schema validation at save*, it cannot loop or call out.
@@ -100,7 +100,7 @@ Earn Source `BALANCE_THRESHOLD` (from `corebank` account-state snapshots). `FIXE
 
 > The Core Banking Adapter may emit a snapshot more than once a month; the monthly cap ensures the maintenance bonus is awarded **at most once per month** regardless of snapshot cadence. First qualifying snapshot in the month → +500; subsequent ones clamp to 0.
 
-> **v1 status:** kept as a DSL-grammar conformance fixture (validates against `earning-rule.schema.json`). The `BALANCE_THRESHOLD` Earn Source itself is **deferred from v1** pending a state-derived earning decision that nails down `AccountBalanceSnapshot` cadence semantics. When activated, state-derived account events arrive via their own `loyalty.ingress.*` channel produced by the bank-side adapter.
+> **Fixture only.** The DSL schema accepts this example. There is no seeded `BALANCE_THRESHOLD` source or snapshot channel. A deployment would need an agreed cadence, identity mapping and replay policy before using this example.
 
 ### 2.4 [`term-deposit-banded-bonus.json`](../dsl/examples/term-deposit-banded-bonus.json) — banded fixed bonus
 Earn Source `TERM_DEPOSIT_OPENED`. `FIRST` with the higher band first: `≥ 5000 → 5000 pts`; `1000–4999.99 → 1000 pts`. `perMemberPerRule: null` (every new deposit earns).
@@ -147,8 +147,8 @@ Re-run: `python3 -c "import json,glob;from jsonschema import Draft202012Validato
 
 ## 4. Notes & open items
 
-- **N1 — `earnSource` / field vocabulary is not cross-validated by the schema.** The JSON Schema checks *shape*, not that `earnSource` exists in `earn_source` or that `when` fields exist in that source's event payload. The Rule Engine performs that semantic validation at save (it owns the registry). A future enhancement is a per-Earn-Source field catalogue the UI/validator can check against. (The v1 catalogue is narrowed to five active sources — `CARD_SPEND`, `BILL_PAYMENT`, `FUND_TRANSFER`, `TOPUP`, `TERM_DEPOSIT_OPENED` — plus the inactive fallback `PAYMENT_COMPLETED`; the canonical `when`-field vocabulary for each of these is now derivable from `loyalty.earn.translated.v1` payload + the producer-event schemas in [`external-consumed.yaml`](../asyncapi/external-consumed.yaml).)
+- **N1 — Source vocabulary.** The schema checks structure. Compare the payload against the [ingress contract](../asyncapi/loyalty-ingress.yaml) and the selected source. The five seeded sources are `CARD_SPEND`, `BILL_PAYMENT`, `FUND_TRANSFER`, `TOPUP` and `TERM_DEPOSIT_OPENED`. Bridge routes unclassified payments to `PAYMENT_COMPLETED`. That fallback has no seeded registry entry.
 - **N2 — Rounding granularity.** Rounding is applied per row before summation (so `COLLECT` sums already-rounded rows). Stated explicitly because "round then sum" vs "sum then round" can differ by a point; chosen per-row for attribution clarity.
 - **N3 — Tier multiplier source.** Uses `tier.benefits.multiplier` (loyalty-core); a rule with `tierMultiplier:false` is the right default for promos to avoid compounding with the base rule.
-- **N4 — Caps map to `cap_counter` windows.** `perMemberPerDay/Month/Rule` become `window_key`s; `perEventMax` is stateless. The nightly purge job clears expired day/month windows; `perMemberPerRule` rows persist.
+- **N4 — Cap history.** `perEventMax` is stateless. Daily, monthly and lifetime usage is tracked in `cap_counter`. Retain closed source windows in `cap_history` so late delivery and replay can account for prior use. Investigate `CAP_HISTORY_UNKNOWN` before retrying.
 - **N5 — Schema-evolution.** `dslVersion` is `const 1`; a v2 vocabulary (new operator/earn type) bumps it and ships with a new interpreter branch, consistent with the "extend the DSL + ship a new primitive" path.

@@ -16,6 +16,7 @@ import java.security.MessageDigest;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 
 @Service
@@ -51,12 +52,7 @@ public class PolicyFacts {
         data.fields().forEach((field, value) -> {
             if (data.units() != null && !java.util.Objects.equals(data.units().get(field), source.units().get(field)))
                 throw new IllegalArgumentException("invalid observation unit");
-            boolean valid = switch (source.fields().get(field)) {
-                case NUMBER -> value instanceof Number;
-                case BOOLEAN -> value instanceof Boolean;
-                case TEXT -> value instanceof String s && s.length() <= 2048;
-            };
-            if (!valid) throw new IllegalArgumentException("invalid field type");
+            if (!validValue(source.fields().get(field), value)) throw new IllegalArgumentException("invalid field type");
         });
         try {
             int saved = db.update("""
@@ -72,17 +68,35 @@ public class PolicyFacts {
         }
     }
 
-    private Snapshot snapshot(long program, EarnEvent event, Policy.Fact fact) {
+    private static boolean validValue(Expression.Type type, Object value) {
+        return switch (type) {
+            case NUMBER -> value instanceof Number;
+            case BOOLEAN -> value instanceof Boolean;
+            case TEXT -> value instanceof String s && s.length() <= 2048;
+        };
+    }
+
+    private PolicySettings.Source authorizedSource(long program, Policy.Fact fact) {
+        var source = settings.sources().get(fact.source());
+        return source != null && source.programs().contains(program) && source.matches(fact) ? source : null;
+    }
+
+    private Snapshot snapshot(long program, long customer, Instant at, Policy.Fact fact, PolicySettings.Source source) {
+        String jsonType = switch (fact.type()) {
+            case NUMBER -> "number";
+            case BOOLEAN -> "boolean";
+            case TEXT -> "string";
+        };
         return db.query("""
                 select (fields -> ?)::text, observed_at, source_ref from policy_fact
                  where program_id=? and customer_id=? and source=? and observed_at between ? and ?
-                   and (units ->> ?) is not distinct from cast(? as text) and jsonb_exists(fields, ?)
+                   and (units ->> ?) is not distinct from cast(? as text) and jsonb_typeof(fields -> ?) = ?
                    and (not ? or source_ref is not null)
                  order by observed_at desc limit 1
                 """, rs -> rs.next() ? new Snapshot(rs.getString(1), rs.getTimestamp(2).toInstant().toString(),
-                rs.getString(3)) : null, fact.field(), program, event.customerId(), fact.source(),
-                Timestamp.from(event.occurredAt().minusSeconds(fact.maxAgeSeconds())), Timestamp.from(event.occurredAt()),
-                fact.field(), fact.unit(), fact.field(), settings.source(program, fact.source()).requireReference());
+                rs.getString(3)) : null, fact.field(), program, customer, fact.source(),
+                Timestamp.from(at.minusSeconds(fact.maxAgeSeconds())), Timestamp.from(at),
+                fact.field(), fact.unit(), fact.field(), jsonType, source.requireReference());
     }
 
     /** Fetch outside the usage transaction. A failed connector leaves the affected group UNKNOWN. */
@@ -90,8 +104,10 @@ public class PolicyFacts {
         var fetched = new HashSet<String>();
         for (var fact : policy.facts()) {
             if (fact.source() == null) continue;
-            var source = settings.sources().get(fact.source());
-            if (source == null || !source.programs().contains(program) || !source.matches(fact) || source.url() == null || snapshot(program, event, fact) != null || !fetched.add(fact.source())) continue;
+            var source = authorizedSource(program, fact);
+            if (source == null || source.url() == null
+                    || snapshot(program, event.customerId(), event.occurredAt(), fact, source) != null
+                    || !fetched.add(fact.source())) continue;
             var factory = new SimpleClientHttpRequestFactory();
             int timeout = source.timeoutMillis() == null ? 1500 : source.timeoutMillis();
             factory.setConnectTimeout(timeout);
@@ -109,32 +125,25 @@ public class PolicyFacts {
         }
     }
 
-    void restore(long program, Policy policy, Map<String,Object> saved, Map<String,Object> values) {
+    /** Only a saved decision can supply original definitions. Raw event fields are never observations. */
+    void resolve(long program, long customer, Instant at, Policy policy, List<Policy.Fact> original,
+                 Map<String,Object> values) {
         for (var fact : policy.facts()) {
             if (fact.source() == null) continue;
-            var source = settings.sources().get(fact.source());
+            var source = authorizedSource(program, fact);
             String key = "_source." + fact.name();
-            if (source == null || !source.programs().contains(program) || !source.matches(fact)
-                    || source.requireReference() && (!(saved.get(key) instanceof Map<?,?> evidence)
-                    || evidence.get("reference") == null)) {
-                saved.remove(fact.name());
-                saved.remove(key);
-            }
-        }
-        values.putAll(saved);
-    }
+            boolean referenced = values.get(key) instanceof Map<?,?> evidence && evidence.get("reference") != null;
+            if (source != null && original.contains(fact) && validValue(fact.type(), values.get(fact.name()))
+                    && (!source.requireReference() || referenced)) continue;
 
-    public void populate(long program, EarnEvent event, Policy policy, Map<String,Object> values) {
-        for (var fact : policy.facts()) {
-            if (fact.source() == null) continue;
             values.remove(fact.name());
-            var source = settings.sources().get(fact.source());
-            if (source == null || !source.programs().contains(program) || !source.matches(fact)) continue;
-            var value = snapshot(program, event, fact);
+            values.remove(key);
+            if (source == null) continue;
+            var value = snapshot(program, customer, at, fact, source);
             if (value != null) {
                 try {
                     values.put(fact.name(), mapper.readValue(value.value(), Object.class));
-                    values.put("_source." + fact.name(), new Evidence(fact.source(),fact.field(),fact.unit(),
+                    values.put(key, new Evidence(fact.source(),fact.field(),fact.unit(),
                             value.observedAt(),value.reference()));
                 } catch (JsonProcessingException ex) {
                     throw new IllegalStateException("invalid saved observation", ex);

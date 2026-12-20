@@ -5,12 +5,12 @@ The **ingress gateway** for the Loyalty platform.
 A Host Bank's adapter produces **ingress events** that conform to the Loyalty-authored contract
 ([`docs/asyncapi/loyalty-ingress.yaml`](../../docs/asyncapi/loyalty-ingress.yaml)). This service:
 
-1. **consumes** a `loyalty.ingress.*` channel,
-2. **validates** it against its bundled JSON Schema (`src/main/resources/schema/`) — invalid → per-channel DLQ,
-3. **stamps** the canonical `source` (`earn_source_code`),
-4. **produces** the internal canonical event `loyalty.earn.translated.v1` (customer-scoped — no `memberId`/`programId`; member + program resolution happens in `loyalty-earning`).
+1. Consumes five v1 topics or the shared v2 envelope.
+2. Resolves external identity through Core for v2, normalizes money and checks the channel fields.
+3. Routes purchases to `loyalty.earn.translated.v1`, reversals to `loyalty.payment.reversed.v1` and closures to `loyalty.member.lifecycle.v1`. Earning selects eligible programs.
+4. Routes invalid messages to the input topic's `.dlq`. For v2 inspect `dlq-reason`, including `IDENTITY_UNRESOLVED`, before replaying the original ID.
 
-Stateless, no RDS. Idempotent producer; downstream dedups by `eventId`.
+Bridge has no database. The velocity detector keeps a per-customer window in memory.
 
 > **New here?** Read [`DETAILED-DESIGN.md`](https://github.com/batnam/rochallor-loyalty/blob/main/src/loyalty-integration-bridge/DETAILED-DESIGN.md) — a self-contained design + user guide
 > (concepts, context, per-flow sequence diagrams, data/config reference, run & operate). You should not
@@ -43,8 +43,8 @@ currencies. V1 keeps major-unit amounts for compatible CIF deployments. See the
 Stack: **Java 25** · **Spring Boot 4.x** · **Spring Kafka** · **Gradle (Kotlin DSL)**.
 
 ```bash
-./gradlew test          # unit tests (CardSpendTranslatorTest)
-./gradlew bootRun       # needs a Kafka broker at $KAFKA_BOOTSTRAP_SERVERS (default localhost:9092)
+./gradlew test          # translator, schema, velocity and webhook tests
+./gradlew bootRun       # set KAFKA_BOOTSTRAP_SERVERS and CORE_BASE_URL for v2
 ```
 
 > Requires a **JDK 25** toolchain. The Gradle build pins `languageVersion = 25`; install JDK 25

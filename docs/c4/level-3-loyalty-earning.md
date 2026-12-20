@@ -2,11 +2,11 @@
 
 | Field | Value |
 |---|---|
-| Version | 0.1 — Initial Draft |
-| Status | DRAFT |
-| Last updated | 2026-12-19 |
+| Platform version | 1.0.0 |
+| Status | Reference design and lab implementation |
+| Last updated | 2026-12-20 |
 | Author | Nam Vu |
-| Companion doc | [`docs/enterprise-architect.md`](../enterprise-architect.md) §11.3 |
+| Companion doc | [`docs/enterprise-architect.md`](../enterprise-architect.md) §10.3 |
 | Preceding view | [`level-2-containers.md`](level-2-containers.md) |
 | Sibling views | [`level-3-loyalty-core.md`](level-3-loyalty-core.md) |
 | Glossary | [`CONTEXT.md`](../domain-context.md) |
@@ -15,7 +15,7 @@
 
 ## 1. Purpose & Scope
 
-> **[Policy controls](../dsl/business-policies.md).** PolicyPreview evaluates isolated samples and history. RuleEngine keeps decisions per target and never replaces a posted grant. Only the final acknowledgement publishes the aggregate result.
+> **[Policy controls](../dsl/business-policies.md).** PolicyPreview evaluates isolated samples and history. PolicyDelivery tracks each target's pending requests and confirmed grants. It stages the aggregate result when Core confirms a nonempty final request.
 
 > **Implemented lab behavior.** The bank profile uses the transaction timestamp (`occurredAt`) to find eligible memberships. By default yesterday’s purchase cannot earn on a program joined today. A preapproved v2 exception may open a limited enrollment window. V1 selects active rules whose validity covers the event. V2 selects the published revision at event time. Freeze the original target set, rule definitions and source caps. Prepare and acknowledge each program independently so that retries cannot consume a second cap or pick up a new program. The compatibility profile retains the default program path. See the [deployment profiles](../deployments/README.md) and [API catalogue](../supporting-artifacts/api-catalogue.md).
 
@@ -23,18 +23,18 @@ This document is the **C4 Level 3 — Component** view for the `loyalty-earning`
 
 > **What components live inside `loyalty-earning`, how do they evaluate Earning Rules against translated Earn Events, and how do they decide how many Points to award?**
 
-It zooms inside the single `loyalty-earning` rectangle drawn at [L2 §3.1](level-2-containers.md#31-static-topology). `loyalty-earning` is **event-driven, stateless on the hot path**, and exists as its own deployable because its scaling profile is fundamentally different from the rest of the platform — it scales with **upstream event throughput** (card spends, account-state changes), not with mobile-app traffic.
+Earning persists source events, target snapshots and per-program delivery progress. The same service runs v1 decision tables and [typed v2 policies](../dsl/business-policies.md).
 
 **In scope:**
 
-- The application-level components inside `loyalty-earning` (Java 21 + Spring Boot 4 modules / packages).
+- The application-level components inside `loyalty-earning` (Java 25 + Spring Boot 4 modules / packages).
 - The tables in `loyalty-earning RDS` that each component owns or projects.
 - The Rule Engine pipeline: translated `EarnEvent` → matching Rules → DSL evaluation → Cap check → Ledger write request.
-- The transactional-outbox pattern used to publish `loyalty.earning.PointsEarned`.
+- The transactional-outbox pattern used to publish `loyalty.earning.points_earned.v1`.
 
 **Out of scope (deliberately):**
 
-- The JSON DSL grammar / authoring UX. See the planned BEP wireframes ([§11.4](../enterprise-architect.md#104-supporting-artifacts-to-build)).
+- Grammar and authoring are covered by [Policy Studio](../dsl/business-policies.md) and the [v1 examples](../supporting-artifacts/sample-dsl-library.md).
 - Schema translation from producer schemas (Payment Hub, Core Banking Adapter) into the canonical `EarnEvent`. That lives in [`loyalty-integration-bridge`](level-3-loyalty-integration-bridge.md).
 - Ledger write internals — `loyalty-earning` calls `loyalty-core`'s Ledger API; everything past that boundary is L3 of `loyalty-core`.
 - Detailed DDL — column types, indexes, partitioning strategy.
@@ -59,169 +59,120 @@ It zooms inside the single `loyalty-earning` rectangle drawn at [L2 §3.1](level
 
 ## 3. The Diagrams
 
+The static view shows the reference topology. See the [service guide](../services/loyalty-earning.md) and the component inventory in §4 for the current implementation.
+
+
 ### 3.1 Static Topology
 
-<p align="center">
-  <img src="../images/level-3-loyalty-earning.svg" alt="">
-</p>
-
-```plantuml
-@startuml level-3-loyalty-earning
-title C4 Level 3 — loyalty-earning — Static Topology
-
-skinparam shadowing false
-skinparam defaultTextAlignment center
-skinparam nodesep 28
-skinparam ranksep 45
-
-skinparam rectangle {
-    roundCorner<<svc>>           20
-    BorderStyle<<svc>>           dashed
-    BackgroundColor<<svc>>       #f0f7ff
-    BorderColor<<svc>>           #0b4884
-
-    BackgroundColor<<component>> #0b4884
-    FontColor<<component>>       #ffffff
-    BorderColor<<component>>     #073661
-
-    BackgroundColor<<data>>      #5d7a99
-    FontColor<<data>>            #ffffff
-    BorderColor<<data>>          #3d5470
-
-    BackgroundColor<<ext>>       #b0bec5
-    FontColor<<ext>>             #000000
-    BorderColor<<ext>>           #78909c
-}
-
-skinparam package {
-    BackgroundColor #fafafa
-    BorderColor     #9e9e9e
-    FontStyle       italic
-}
-
-' External neighbours
-rectangle "loyalty-admin-bff"  <<ext>> as abff
-rectangle "loyalty-core"       <<ext>> as core
-rectangle "Shared MSK Kafka"   <<ext>> as msk
-
-rectangle "**loyalty-earning**" <<svc>> {
-
-  package "Inbound" {
-    rectangle "REST API Layer"            <<component>> as api
-    rectangle "Earn Event Consumer"       <<component>> as consumer
-  }
-
-  package "Application Components" {
-    rectangle "Earn Source Registry"      <<component>> as registry
-    rectangle "Rule Engine"               <<component>> as engine
-    rectangle "DSL Interpreter"           <<component>> as dsl
-    rectangle "Cap Counter"               <<component>> as caps
-    rectangle "Audit Log Writer"          <<component>> as audit
-  }
-
-  package "Outbound" {
-    rectangle "Ledger Client"             <<component>> as ledger
-    rectangle "Outbox Relay"              <<component>> as relay
-  }
-
-  package "Data Tier (loyalty-earning RDS)" {
-    rectangle "earn_source"          <<data>> as t_src
-    rectangle "earning_rule"         <<data>> as t_rule
-    rectangle "cap_counter"          <<data>> as t_cap
-    rectangle "idempotency_key"      <<data>> as t_idem
-    rectangle "earning_audit_log"    <<data>> as t_audit
-    rectangle "outbox"               <<data>> as t_outbox
-  }
-}
-
-' Inbound edges
-abff --> api
-msk  --> consumer  : loyalty.earn.translated.*
-
-' API → admin components
-api --> registry
-api --> engine    : (CRUD + dry-run)
-api --> audit
-
-' Hot path — consumer drives the engine
-consumer --> engine
-engine   --> registry  : load active Rules
-engine   --> dsl       : evaluate(rule, event)
-engine   --> caps      : check & decrement
-engine   --> ledger    : appendEarned(...)
-engine   --> relay     : enqueueEvent(PointsEarned)
-
-' Table ownership
-registry --> t_src
-registry --> t_rule
-caps     --> t_cap
-engine   --> t_idem     : (sourceRef uniqueness)
-audit    --> t_audit
-relay    --> t_outbox
-
-' Outbound
-ledger --> core    : POST /ledger/earn-events
-relay  --> msk     : loyalty.earning.PointsEarned
-
-@enduml
+```mermaid
+flowchart TB
+    n_abff["loyalty-admin-bff"]
+    n_core["loyalty-core"]
+    n_msk["Shared MSK Kafka"]
+    n_runner["Private Wasm runner"]
+    subgraph section1["loyalty-earning"]
+        subgraph section2["Inbound"]
+            n_api["REST API Layer"]
+            n_consumer["Earn Event Consumer"]
+        end
+        subgraph section3["Application Components"]
+            n_registry["Earn Source Registry"]
+            n_engine["Rule Engine"]
+            n_delivery["Policy Delivery"]
+            n_dsl["DSL v1 and typed v2 policies"]
+            n_modules["Bank Modules"]
+            n_caps["Cap Counter"]
+            n_audit["Audit Log Writer"]
+        end
+        subgraph section4["Outbound"]
+            n_ledger["Ledger Client"]
+            n_relay["Outbox Relay"]
+        end
+        subgraph section5["Data Tier (loyalty-earning RDS)"]
+            n_t_src[("earn_source")]
+            n_t_rule[("earning_rule")]
+            n_t_cap[("cap_counter, cap_history<br/>cap_release")]
+            n_t_modules[("bank_module<br/>module_access")]
+            n_t_policy[("policy_decision<br/>policy_fact")]
+            n_t_idem[("idempotency_key")]
+            n_t_audit[("earning_audit_log")]
+            n_t_outbox[("outbox")]
+        end
+    end
+    n_abff --> n_api
+    n_msk -->|"translated earn"| n_consumer
+    n_msk -->|"cap release"| n_caps
+    n_api --> n_registry
+    n_api -->|"(CRUD + dry-run)"| n_engine
+    n_api --> n_audit
+    n_api -->|"decisions and queue"| n_delivery
+    n_consumer --> n_engine
+    n_engine -->|"load active Rules"| n_registry
+    n_engine -->|"evaluate(rule, event)"| n_dsl
+    n_engine -->|"check & decrement"| n_caps
+    n_engine -->|"prepared grants"| n_ledger
+    n_dsl -->|"optional classifier"| n_modules
+    n_modules -->|"MCC"| n_runner
+    n_modules --> n_t_modules
+    n_dsl --> n_t_policy
+    n_engine -->|"prepare and confirm"| n_delivery
+    n_delivery -->|"partial"| n_t_policy
+    n_delivery -->|"final"| n_t_idem
+    n_delivery -->|"PointsEarned"| n_relay
+    n_registry --> n_t_src
+    n_registry --> n_t_rule
+    n_caps --> n_t_cap
+    n_engine -->|"(eventId, programId)"| n_t_idem
+    n_audit --> n_t_audit
+    n_relay --> n_t_outbox
+    n_ledger -->|"POST /ledger/earn-events"| n_core
+    n_relay -->|"loyalty.earning.points_earned.v1"| n_msk
+    classDef external fill:#181E281C,stroke:#8491A2,stroke-width:2px
+    class n_abff,n_core,n_msk,n_runner external
+    classDef service fill:#00164022,stroke:#2684CA,stroke-width:2px
+    class n_api,n_consumer,n_registry,n_engine,n_delivery,n_dsl,n_modules,n_caps,n_audit,n_ledger,n_relay service
+    classDef storage fill:#26084720,stroke:#9271C6,stroke-width:2px
+    class n_t_src,n_t_rule,n_t_cap,n_t_modules,n_t_policy,n_t_idem,n_t_audit,n_t_outbox storage
 ```
 
 ### 3.2 Event-Driven Earn Path
 
 The consumer records a source event, prepares each target in a local transaction and sends the available grants to Core outside that transaction. Core records the result before Earning acknowledges delivery.
 
-<p align="center">
-  <img src="../images/level-3-loyalty-earning-event-path.svg" alt="">
-</p>
-
-```plantuml
-@startuml level-3-loyalty-earning-event-path
-hide footbox
-skinparam backgroundColor white
-skinparam shadowing false
-skinparam defaultFontName SansSerif
-skinparam defaultFontSize 13
-skinparam titleFontSize 19
-skinparam titleFontColor #102F47
-skinparam sequence {
-  ArrowColor #156A78
-  LifeLineBorderColor #92A8B0
-  ParticipantBackgroundColor #EDF7F6
-  ParticipantBorderColor #337B7B
-  ParticipantFontColor #15394C
-  ParticipantFontStyle bold
-  GroupHeaderFontColor #173450
-  GroupBackgroundColor #F3F6FA
-}
-title Accrual by program at transaction time
-participant Bridge
-participant Earning
-database "Earning DB" as db
-participant Core
-queue Kafka
-Bridge -> Kafka : Canonical event and original time
-Kafka -> Earning : Deliver event
-Earning -> db : Record and compare source ID and payload
-alt No saved snapshot
-  Earning -> Core : Resolve memberships at occurredAt
-  Core --> Earning : Eligible targets and tier multipliers
-  Earning -> db : Freeze targets, rules and source caps
-else Snapshot exists
-  Earning -> db : Read original target set
-end
-alt No eligible program
-  Earning -> Core : Record no-target receipt
-else Eligible programs
-  loop Each incomplete program
-    Earning -> db : Commit cap use and pending grant set
-    Earning -> Core : POST /ledger/earn-events
-    Core -> Core : Post grants, persist receipt and check refunds
-    Core --> Earning : Entry IDs or empty receipt
-    Earning -> db : Acknowledge and stage event for posted grants
-  end
-end
-Earning -> Kafka : Publish outbox and await broker acknowledgment
-@enduml
+```mermaid
+sequenceDiagram
+    participant Bridge as Bridge
+    participant Earning as Earning
+    participant db as Earning DB
+    participant Core as Core
+    participant Kafka as Kafka
+    Bridge->>Kafka: Canonical event and original time
+    Kafka->>Earning: Deliver event
+    Earning->>db: Record and compare source ID and payload
+    alt No saved snapshot
+        Earning->>Core: Resolve memberships at occurredAt
+        Core-->>Earning: Eligible targets and tier multipliers
+        Earning->>db: Freeze targets, rules and source caps
+    else Snapshot exists
+        Earning->>db: Read frozen targets and per-program progress
+    end
+    alt No eligible program
+        Earning->>Core: Record no-target receipt
+    else Eligible programs
+        loop Each incomplete program
+            alt Final request already saved
+                Earning->>Earning: Reuse request without a membership lookup
+            else Further evaluation needed
+                Earning->>db: Commit cap use and available grants
+            end
+            Earning->>Core: POST /ledger/earn-events
+            Core->>Core: Post grants, persist receipt and check refunds
+            Core-->>Earning: Entry IDs or empty receipt
+            Earning->>db: Confirm only the matching pending request
+            Note right of Earning: Stage PointsEarned only on the first nonempty<br/>final acknowledgement.
+        end
+    end
+    Earning->>Kafka: Publish outbox and await broker acknowledgment
 ```
 
 **Why these design choices:**
@@ -235,71 +186,54 @@ Earning -> Kafka : Publish outbox and await broker acknowledgment
 
 BEP operators (Program Managers) author Earning Rules in the JSON DSL via `loyalty-admin-bff`. Before publishing a Rule, they can run a **dry-run evaluator** that replays historical EarnEvents against the candidate Rule without writing Ledger entries.
 
-<p align="center">
-  <img src="../images/level-3-loyalty-earning-authoring.svg" alt="">
-</p>
-
-```plantuml
-@startuml level-3-loyalty-earning-authoring
-title C4 Level 3 — loyalty-earning — Rule authoring & dry-run
-
-actor "Program Manager"           as pm
-participant "loyalty-admin-bff"    as abff
-participant "REST API Layer"       as api
-participant "Earn Source Registry" as registry
-participant "Rule Engine"          as engine
-participant "DSL Interpreter"      as dsl
-database  "earn_source\nearning_rule" as rules_db
-participant "Audit Log Writer"     as audit
-
-== CRUD ==
-pm -> abff : Author rule JSON in BEP\nfor earnSource=CARD_SPEND
-abff -> api : POST /programs/{id}/rules\n{ruleDsl, programId, earnSourceId}
-api  -> registry : validateSchema(ruleDsl)
-registry -> dsl  : validateGrammar(ruleDsl)
-dsl  --> registry : OK | List<SyntaxError>
-registry -> rules_db : INSERT earning_rule\n(status=DRAFT)
-api  -> audit  : log(action=RuleCreated,\n actor=pm.keycloakId,\n before=null, after=ruleDsl)
-
-== Dry-run ==
-pm   -> abff : Run dry-run\nover last 30 days of events
-abff -> api  : POST /rules/{id}/dry-run\n{eventReplayWindow}
-api  -> engine : dryRun(ruleId, window)
-note right
-  Engine pulls historical
-  EarnEvents from a sampled
-  read-side (or from an audit
-  log of consumed offsets) —
-  does NOT call loyalty-core.
-  No Ledger entries written.
-end note
-engine -> dsl  : eval(rule, event) × N
-engine --> api : DryRunReport\n{n_events, n_matched,\n total_points_would_be_awarded,\n top_10_examples}
-api  --> abff : DryRunReport
-abff --> pm   : Render dry-run preview
-
-== Draft activation ==
-participant "Core approvals" as approvals
-abff -> approvals : Request activation of draft
-approvals -> api : Read draft program and revision
-approvals --> abff : Pending request for independent checker
-abff -> approvals : Confirm with checker and bank evidence
-approvals -> approvals : Validate decision and persist APPLYING
-approvals -> api : GET /rules/{ruleId} and check activation receipt
-opt No receipt, expected version unchanged
-  approvals -> api : PATCH /rules/{ruleId} with approved reference, request ID and version
-  api -> rules_db : Persist ACTIVE and activation request ID
-  api -> audit : Record activation
-  api --> approvals : Activated revision
-end
-approvals --> abff : APPLIED or REVIEW
-@enduml
+```mermaid
+sequenceDiagram
+    actor pm as Program Manager
+    participant abff as loyalty-admin-bff
+    participant api as REST API Layer
+    participant registry as Earn Source Registry
+    participant engine as Rule Engine
+    participant dsl as DSL Interpreter
+    participant rules_db as earn_source<br/>earning_rule
+    participant audit as Audit Log Writer
+    Note over pm,audit: CRUD
+    pm->>abff: Author rule JSON in BEP<br/>for earnSource=CARD_SPEND
+    abff->>api: POST /programs/{id}/rules<br/>{ruleDsl, programId, earnSourceId}
+    api->>registry: validateSchema(ruleDsl)
+    registry->>dsl: validateGrammar(ruleDsl)
+    dsl-->>registry: OK ∣ list of syntax errors
+    registry->>rules_db: INSERT earning_rule<br/>(status=DRAFT)
+    api->>audit: log(action=RuleCreated,<br/>actor=pm.keycloakId,<br/>before=null, after=ruleDsl)
+    Note over pm,audit: Dry-run
+    pm->>abff: Run dry-run<br/>over last 30 days of events
+    abff->>api: POST /rules/{id}/dry-run<br/>{eventReplayWindow}
+    api->>engine: dryRun(ruleId, window)
+    Note right of engine: Engine pulls historical EarnEvents from a<br/>sampled read-side (or from an audit log of<br/>consumed offsets) — does NOT call<br/>loyalty-core. No Ledger entries written.
+    engine->>dsl: eval(rule, event) × N
+    engine-->>api: DryRunReport<br/>{n_events, n_matched,<br/>total_points_would_be_awarded,<br/>top_10_examples}
+    api-->>abff: DryRunReport
+    abff-->>pm: Render dry-run preview
+    Note over pm,pm: Draft activation
+    participant approvals as Core approvals
+    abff->>approvals: Request activation of draft
+    approvals->>api: Read draft program and revision
+    approvals-->>abff: Pending request for independent checker
+    abff->>approvals: Confirm with checker and bank evidence
+    approvals->>approvals: Validate decision and persist APPLYING
+    approvals->>api: GET /rules/{ruleId} and check activation receipt
+    opt No receipt, expected version unchanged
+        approvals->>api: PATCH /rules/{ruleId} with approved reference,<br/>request ID and version
+        api->>rules_db: Persist ACTIVE and activation request ID
+        api->>audit: Record activation
+        api-->>approvals: Activated revision
+    end
+    approvals-->>abff: APPLIED or REVIEW
 ```
 
 **Notes on authoring:**
 
 - **DRAFT → ACTIVE transition is auditable** — every status change writes an `earning_audit_log` entry with the operator's `keycloak_id`, the before/after JSON, and timestamp. ≥ 7-year retention per [§7.4](../enterprise-architect.md#74-fraud-audit).
-- **Dry-run is read-only and side-effect-free** — it reuses the same DSL Interpreter as the hot path, so what the operator sees in the preview is exactly what will happen on the next live fire. No cap counters are decremented; no Ledger entries are written.
+- **Simulation.** Evaluate without live grants or counter changes. The transaction may take a shared lock on a module grant. Actual membership, limits and evidence can change before release.
 - **Dry-run event source is the EarnEvent replay log**, not raw producer events. This means dry-run respects whatever translation rules the Bridge applied (e.g. PAN-stripped, currency-normalised) — same input the live engine would see.
 
 ---
@@ -311,12 +245,17 @@ approvals --> abff : APPLIED or REVIEW
 | 1 | **REST API Layer** | (Cross-cutting) | — | — | HTTPS / mTLS from `loyalty-admin-bff` |
 | 2 | **Earn Event Consumer** | Earning | — | — | MSK topic `loyalty.earn.translated.v1` |
 | 3 | **Earn Source Registry** | Earning | `earn_source`, `earning_rule` | `earn_source`, `earning_rule` | API: Earn Source / Rule CRUD; Engine: cache load |
-| 4 | **Rule Engine** | Earning | `idempotency_key` | `earning_rule`, `earn_source` | Earn Event Consumer (hot); API (dry-run) |
+| 4 | **Rule Engine** | Earning | Target snapshot and resolution in `earn_event_log` | `earning_rule`, `earn_source`, `idempotency_key` | Earn Event Consumer and delivery retries |
 | 5 | **DSL Interpreter** | Earning | — (pure function) | — | Rule Engine (live + dry-run); Earn Source Registry (validate) |
 | 6 | **Cap Counter** | Earning | `cap_counter` | `cap_counter` | Rule Engine (every potential fire) |
 | 7 | **Audit Log Writer** | (Cross-cutting) | `earning_audit_log` | — | Every admin write via API (interceptor) |
-| 8 | **Ledger Client** | (Anti-corruption) | — | — | Rule Engine (per matching rule fire) |
+| 8 | **Ledger Client** | (Anti-corruption) | — | — | Rule Engine (per prepared batch) |
 | 9 | **Outbox Relay** | (Cross-cutting) | `outbox` (status transitions) | `outbox` | Internal scheduler (1s tick); publishes to MSK |
+| 10 | **PolicyEvaluator and PolicyPreview** | Typed policies | Live decision records | Versions, caps and facts | Earn consumer or simulation |
+| 11 | **PolicyFacts and FactUpgrades** | Observations and dependencies | `policy_fact`, `fact_upgrade` | Policy source permissions | Connector or approved upgrade |
+| 12 | **BankModules and ModuleRunner** | Classifier | `bank_module`, `module_access`, review audit | Bank, program, digest | Package review, rule authoring and evaluation |
+| 13 | **CapReleases** | Refund recovery | `cap_release` and returned usage | `returnable_grant` | Core cap release |
+| 14 | **PolicyDelivery** | Earning | Partial and final progress, final outbox event | `policy_decision`, `idempotency_key`, source log and rule | Rule Engine, decision lookup, queue and historical simulation |
 
 **Notes:**
 
@@ -328,15 +267,25 @@ approvals --> abff : APPLIED or REVIEW
 
 ## 5. Loyalty-Owned Tables in `loyalty-earning RDS`
 
+The [full inventory](../supporting-artifacts/data-catalogue.md#4-loyalty-earning)
+covers V1–V16. Program grants are independent from package registration. A retired
+grant blocks new references. Revocation preserves prior classifications and holds
+affected work. Restoring a saved observation rechecks its source, type, unit and
+required source reference. Use stored decisions for historical queries.
+
+
 | Table | Purpose | Notes |
 |---|---|---|
-| **`earn_source`** | Catalogue of accepted Earn Source codes (e.g. `CARD_SPEND`, `BALANCE_THRESHOLD`). | Tied to upstream producer topics; new Earn Source = new translation in the Bridge. |
+| **`earn_source`** | Catalogue of accepted Earn Source codes (e.g. `CARD_SPEND`, `TERM_DEPOSIT_OPENED`). | Tied to upstream producer topics; new Earn Source = new translation in the Bridge. |
 | **`earning_rule`** | Per-Program Rules in the JSON DSL. Columns: `dsl_json`, `status`, `earn_source_id`, `program_id`, validity window. | DRAFT → ACTIVE → ARCHIVED. Never deleted (audit). |
-| **`cap_counter`** | Per-`(programId, ruleId, memberId, window)` counters for daily / per-Member / per-Source caps. | Window-keyed; nightly job purges expired counters. |
+| **`cap_counter`** | Per-`(programId, ruleId, memberId, window)` counters for daily / per-Member / per-Source caps. | Window-keyed; nightly job archives expired counters. |
 | **`idempotency_key`** | Original compatibility keys and per-program pending or acknowledged deliveries. | Reuse the prepared payload on retry. |
+| **`policy_decision`**, **`policy_fact`** | Frozen evidence, scoped observations, partial delivery and retention. | Investigate holds using the saved decision. |
+| **`bank_module`**, **`module_access`** | Immutable packages and program authorization. | Review version and digest before use. |
+| **`cap_history`**, **`returnable_grant`**, **`cap_release`** | Archived counters, original terms and restored points. | Recover only actual eligible reversals. |
 | **`earn_event_log`** | Original event and frozen evaluation inputs. | Never expand the target set on replay. |
-| **`earning_audit_log`** | Per-service audit trail for every BEP-originated Rule write. | `{actor_keycloak_id, action, entity_type, entity_id, before_json, after_json, occurred_at, prev_hash, row_hash}`. ≥ 7-year retention. **Tamper-evident**: hash-chained + DB-immutable, nightly-sealed to S3 Object Lock WORM. |
-| **`outbox`** | Transactional-outbox staging for `loyalty.earning.PointsEarned`. | Drained by Outbox Relay; rows TTL-purged after `SENT + 7d`. |
+| **`earning_audit_log`** | Per-service audit trail for every BEP-originated Rule write. | `{actor_keycloak_id, action, entity_type, entity_id, before_json, after_json, occurred_at, prev_hash, row_hash}`. PostgreSQL enforces insert-only audit rows with hash links. Independent WORM archival and retention require deployment controls. |
+| **`outbox`** | Transactional-outbox staging for `loyalty.earning.points_earned.v1`. | Staged on final acknowledgment of a nonempty grant set. |
 
 ---
 
@@ -345,9 +294,11 @@ approvals --> abff : APPLIED or REVIEW
 | Direction | Counterparty | Mechanism | Triggers which component |
 |---|---|---|---|
 | Sync inbound | `loyalty-admin-bff` | REST/JSON via mTLS | REST API Layer → Earn Source Registry, Rule Engine (dry-run) |
-| Sync outbound | `loyalty-core` | REST/JSON via mTLS | Ledger Client (per matching rule fire) |
+| Sync outbound | `loyalty-core` | REST/JSON via mTLS | Ledger Client (per prepared batch) |
+| Sync outbound | Private runner | HTTP, service key | [Bank Module SDK](../supporting-artifacts/extension-lab.md) validation and classification |
+| Async inbound | `loyalty.ledger.cap_released.v1` | Kafka | Restore eligible usage once |
 | Async inbound | Shared MSK Kafka — `loyalty.earn.translated.v1` (from `loyalty-integration-bridge`) | Kafka consumer | Earn Event Consumer → Rule Engine |
-| Async outbound | Shared MSK Kafka — `loyalty.earning.PointsEarned` | Kafka producer (Outbox Relay) | Outbox Relay |
+| Async outbound | Shared MSK Kafka — `loyalty.earning.points_earned.v1` | Kafka producer (Outbox Relay) | Outbox Relay |
 | JDBC | `loyalty-earning RDS` | JDBC (HikariCP) | All components owning a table |
 
 ---

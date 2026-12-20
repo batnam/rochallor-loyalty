@@ -11,7 +11,7 @@ plugins {
 }
 
 group = "io.github.batnam.loyalty"
-version = "0.1.0"
+version = "1.0.0"
 
 java {
     toolchain {
@@ -36,5 +36,6 @@ dependencies {
     api("org.springframework.boot:spring-boot-starter-data-jpa")
     api("org.springframework.kafka:spring-kafka")
     api("org.springframework.boot:spring-boot-starter-json")
+    implementation("org.springframework:spring-web")
     implementation("com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.18.2")
 }

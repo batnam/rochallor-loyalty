@@ -2,11 +2,11 @@
 
 | Field | Value |
 |---|---|
-| Version | 0.1 — Initial Draft |
-| Status | DRAFT |
-| Last updated | 2026-12-19 |
+| Platform version | 1.0.0 |
+| Status | Reference design and lab implementation |
+| Last updated | 2026-12-20 |
 | Author | Nam Vu |
-| Companion doc | [`docs/enterprise-architect.md`](../enterprise-architect.md) §11.3 |
+| Companion doc | [`docs/enterprise-architect.md`](../enterprise-architect.md) §10.3 |
 | Preceding view | [`level-2-containers.md`](level-2-containers.md) |
 | Sibling views | [`level-3-loyalty-core.md`](level-3-loyalty-core.md), [`level-3-loyalty-earning.md`](level-3-loyalty-earning.md) |
 | Glossary | [`CONTEXT.md`](../domain-context.md) |
@@ -28,10 +28,10 @@ It zooms inside the single `loyalty-redemption` rectangle drawn at [L2 §3.1](le
 **In scope:**
 
 - The application-level components inside `loyalty-redemption`.
-- The four shipped Fulfillment Adapters: **Cashback**, **Bill-Payment Voucher**, **3rd-Party Voucher**, **Sweepstakes**.
-- The Adapter framework / SPI that makes adding a fifth adapter a non-event.
-- Saga state machine: `RESERVED` → `FULFILLING` → `COMMITTED` | `RELEASED` | `FAILED`.
-- The 3rd-Party Voucher async completion path (partner webhook → Bridge → resume Saga).
+- Supported flows for cashback, bill-payment vouchers, partner vouchers, sweepstakes entries and tier boosts.
+- The adapter SPI. Material goods and charity return provider unavailable.
+- Ordinary orders move from `RESERVED` into `FULFILLING`. Cashback can enter `RECONCILING`. Final states include `COMMITTED`, `RELEASED` and `FAILED`.
+- The 3rd-Party Voucher async completion path (partner webhook → Bridge → Redemption → Engine → SDK worker).
 
 **Out of scope (deliberately):**
 
@@ -43,287 +43,219 @@ It zooms inside the single `loyalty-redemption` rectangle drawn at [L2 §3.1](le
 
 ## 2. Reading the Diagrams
 
-`loyalty-redemption` has three execution modes: **request-driven** (Member submits a redemption via Mobile BFF), **async-resume** (3rd-party voucher partner reports completion), and **scheduled** (Reservation TTL Sweeper — but that one lives inside `loyalty-core`, see [`level-3-loyalty-core.md`](level-3-loyalty-core.md#33-scheduled-async-paths)). We use **three sub-views**:
+The orchestrator accepts orders from Mobile BFF. The resume consumer handles partner outcomes and Core hold releases. The cashback recovery job looks up unresolved bank orders and retries settlement. Core owns the [ordinary reservation sweeper](level-3-loyalty-core.md#33-scheduled-async-paths).
 
 | Sub-view | Scope | What it answers |
 |---|---|---|
-| **§3.1 Static Topology** | All components + tables + structural relationships + the four Adapters | *What lives inside `loyalty-redemption` and how is the Adapter framework wired?* |
+| **§3.1 Static Topology** | All components + tables + structural relationships + the fulfillment adapters | *What lives inside `loyalty-redemption` and how is the Adapter framework wired?* |
 | **§3.2 Cashback** | Reserve, submit, look up and settle | *How is a missing bank response recovered?* |
-| **§3.3 3rd-Party Voucher Async Path** | The break in the Saga: partner asynchronously confirms; Saga resumes | *How does the Saga survive a slow / unreliable partner?* |
+| **§3.3 3rd-Party Voucher Async Path** | Partner evidence, Engine wait and worker settlement | *How does the Saga survive a slow / unreliable partner?* |
 
 **Common legend** is identical to [`level-3-loyalty-core.md` §2](level-3-loyalty-core.md#2-reading-the-diagrams). Conventions specific to this service:
 
-- A **green box** marks a **Fulfillment Adapter** — pluggable component implementing the `FulfillmentAdapter` SPI. The Saga Orchestrator dispatches to one by Reward Type.
-- The Saga is **in-process for 3 of 4 adapters**; the 3rd-Party Voucher adapter releases the request thread after submitting to the partner and the Saga resumes when the webhook lands.
+- A **Fulfillment Adapter** is a pluggable component implementing the `FulfillmentAdapter` SPI. The Saga Orchestrator dispatches to one by Reward Type.
+- Third-party vouchers can wait for a signed callback. Cashback uses a dedicated processor with durable bank-order recovery.
 
 ---
 
 ## 3. The Diagrams
 
+The static view shows the reference topology. See the [service guide](../services/loyalty-redemption.md) and the component inventory in §4 for the current implementation.
+
+
 ### 3.1 Static Topology
 
-<p align="center">
-  <img src="../images/level-3-loyalty-redemption.svg" alt="">
-</p>
-
-```plantuml
-@startuml level-3-loyalty-redemption
-title C4 Level 3 — loyalty-redemption — Static Topology
-
-skinparam shadowing false
-skinparam defaultTextAlignment center
-skinparam nodesep 28
-skinparam ranksep 45
-
-skinparam rectangle {
-    roundCorner<<svc>>           20
-    BorderStyle<<svc>>           dashed
-    BackgroundColor<<svc>>       #f0f7ff
-    BorderColor<<svc>>           #0b4884
-
-    BackgroundColor<<component>> #0b4884
-    FontColor<<component>>       #ffffff
-    BorderColor<<component>>     #073661
-
-    BackgroundColor<<adapter>>   #00897b
-    FontColor<<adapter>>         #ffffff
-    BorderColor<<adapter>>       #00695c
-
-    BackgroundColor<<data>>      #5d7a99
-    FontColor<<data>>            #ffffff
-    BorderColor<<data>>          #3d5470
-
-    BackgroundColor<<ext>>       #b0bec5
-    FontColor<<ext>>             #000000
-    BorderColor<<ext>>           #78909c
-}
-
-skinparam package {
-    BackgroundColor #fafafa
-    BorderColor     #9e9e9e
-    FontStyle       italic
-}
-
-' External neighbours
-rectangle "loyalty-mobile-bff"  <<ext>> as mbff
-rectangle "loyalty-admin-bff"   <<ext>> as abff
-rectangle "loyalty-core"        <<ext>> as core
-rectangle "loyalty-campaign"    <<ext>> as camp
-rectangle "loyalty-integration-bridge" <<ext>> as bridge
-rectangle "Payment Hub"         <<ext>> as payhub
-rectangle "3rd-Party Voucher\nProvider" <<ext>> as voucher
-rectangle "S3 (voucher PDFs)"   <<ext>> as s3
-rectangle "Shared MSK Kafka"    <<ext>> as msk
-
-rectangle "**loyalty-redemption**" <<svc>> {
-
-  package "Inbound" {
-    rectangle "REST API Layer"            <<component>> as api
-    rectangle "Resume Consumer"           <<component>> as resume_c
-  }
-
-  package "Reward Context" {
-    rectangle "Reward Catalogue"          <<component>> as catalog
-    rectangle "Eligibility Engine"        <<component>> as elig
-  }
-
-  package "Fulfillment Context" {
-    rectangle "Redemption Orchestrator\n(Saga)"     <<component>> as saga
-    rectangle "Adapter Framework / SPI"   <<component>> as spi
-
-    rectangle "CashbackAdapter"           <<adapter>>  as a_cash
-    rectangle "BillPaymentVoucherAdapter" <<adapter>>  as a_bill
-    rectangle "ThirdPartyVoucherAdapter"  <<adapter>>  as a_3p
-    rectangle "SweepstakesAdapter"        <<adapter>>  as a_swp
-  }
-
-  package "Cross-cutting" {
-    rectangle "Ledger Client"             <<component>> as ledger
-    rectangle "Audit Log Writer"          <<component>> as audit
-    rectangle "Outbox Relay"              <<component>> as relay
-  }
-
-  package "Data Tier (loyalty-redemption RDS)" {
-    rectangle "reward"               <<data>> as t_reward
-    rectangle "reward_inventory"     <<data>> as t_inv
-    rectangle "reward_eligibility"   <<data>> as t_elig
-    rectangle "redemption_saga"      <<data>> as t_saga
-    rectangle "redemption_audit_log" <<data>> as t_audit
-    rectangle "outbox"               <<data>> as t_outbox
-  }
-}
-
-' Inbound
-mbff --> api      : browse / submit
-abff --> api      : Reward CRUD
-bridge --> resume_c : loyalty.fulfillment.resume.v1
-
-' API → components
-api --> catalog
-api --> saga      : submitRedemption()
-api --> audit
-
-resume_c --> saga : resumeSaga(externalRef, outcome)
-
-' Saga internals
-saga --> elig    : check(member, reward)
-saga --> ledger  : reserve / commit / release
-saga --> spi     : dispatch(rewardType)
-spi  --> a_cash
-spi  --> a_bill
-spi  --> a_3p
-spi  --> a_swp
-saga --> relay
-
-' Adapter outbound calls
-a_cash --> payhub  : disburse(amount, CASA)
-a_bill --> s3      : PDF render + put
-a_3p   --> voucher : provision(SKU)
-a_swp  --> camp    : Drawing.recordEntry
-
-' Table ownership
-catalog --> t_reward
-catalog --> t_inv
-elig    --> t_elig
-saga    --> t_saga
-audit   --> t_audit
-relay   --> t_outbox
-
-' Outbound async
-ledger --> core   : POST /reservations, /commit, /release
-relay  --> msk    : loyalty.redemption.*
-
-@enduml
+```mermaid
+flowchart TB
+    n_mbff["loyalty-mobile-bff"]
+    n_abff["loyalty-admin-bff"]
+    n_core["loyalty-core"]
+    n_camp["loyalty-campaign"]
+    n_bridge["loyalty-integration-bridge"]
+    n_payhub["Payment Hub"]
+    n_voucher["3rd-Party Voucher<br/>Provider"]
+    n_msk["Shared MSK Kafka"]
+    n_engine["Rochallor Engine"]
+    subgraph section1["loyalty-redemption"]
+        subgraph section2["Inbound"]
+            n_api["REST API Layer"]
+            n_resume_c["Resume Consumer"]
+        end
+        subgraph section3["Reward Context"]
+            n_catalog["Reward Catalogue"]
+            n_elig["Eligibility Engine"]
+        end
+        subgraph section4["Fulfillment Context"]
+            n_saga["Redemption Orchestrator<br/>(Saga)"]
+            n_spi["Adapter Framework / SPI"]
+            n_a_cash["CashbackProcessor<br/>+ CashbackRecovery"]
+            n_a_tier["TierBoostAdapter"]
+            n_a_bill["BillPaymentVoucherAdapter"]
+            n_a_3p["ThirdPartyVoucherAdapter"]
+            n_worker["RochallorVoucherAdapter<br/>Relay and SDK worker"]
+            n_a_swp["SweepstakesAdapter"]
+        end
+        subgraph section5["Cross-cutting"]
+            n_ledger["Ledger Client"]
+            n_audit["Audit Log Writer"]
+            n_relay["Outbox Relay"]
+        end
+        subgraph section6["Data Tier (loyalty-redemption RDS)"]
+            n_t_reward[("reward")]
+            n_t_inv[("reward_inventory")]
+            n_t_elig[("reward_eligibility")]
+            n_t_saga[("redemption_saga")]
+            n_t_workflow[("voucher_workflow")]
+            n_t_audit[("redemption_audit_log")]
+            n_t_outbox[("outbox")]
+        end
+    end
+    n_mbff -->|"browse / submit"| n_api
+    n_abff -->|"Reward CRUD"| n_api
+    n_bridge -->|"voucher outcome via Kafka"| n_resume_c
+    n_core -->|"ReservationReleased via Kafka"| n_resume_c
+    n_api --> n_catalog
+    n_api -->|"submitRedemption()"| n_saga
+    n_api --> n_audit
+    n_resume_c -->|"resumeSaga(externalRef, outcome)"| n_saga
+    n_saga -->|"check(member, reward)"| n_elig
+    n_saga -->|"reserve / commit / release"| n_ledger
+    n_saga -->|"dispatch(rewardType)"| n_spi
+    n_saga --> n_a_cash
+    n_spi --> n_a_tier
+    n_spi --> n_a_bill
+    n_spi --> n_a_3p
+    n_spi --> n_a_swp
+    n_saga --> n_relay
+    n_a_cash -->|"dispatch once / lookup by order<br/>ID"| n_payhub
+    n_a_bill -.- info7["Synthetic voucher reference"]
+    n_a_3p -->|"provision(SKU)"| n_voucher
+    n_saga -->|"Save reference and evidence"| n_t_workflow
+    n_worker --> n_t_workflow
+    n_worker -->|"Start, signal and poll"| n_engine
+    n_worker -->|"Verified settlement"| n_saga
+    class n_engine external
+    class n_t_workflow storage
+    class n_worker service
+    n_a_swp -->|"Drawing.recordEntry"| n_camp
+    n_catalog --> n_t_reward
+    n_catalog --> n_t_inv
+    n_elig --> n_t_elig
+    n_saga --> n_t_saga
+    n_audit --> n_t_audit
+    n_relay --> n_t_outbox
+    n_ledger -->|"POST /reservations, /commit,<br/>/release"| n_core
+    n_relay -->|"loyalty.redemption.*"| n_msk
+    classDef external fill:#181E281C,stroke:#8491A2,stroke-width:2px
+    class n_mbff,n_abff,n_core,n_camp,n_bridge,n_payhub,n_voucher,n_msk external
+    classDef service fill:#00164022,stroke:#2684CA,stroke-width:2px
+    class n_api,n_resume_c,n_catalog,n_elig,n_saga,n_spi,n_a_cash,n_ledger,n_audit,n_relay service
+    classDef storage fill:#26084720,stroke:#9271C6,stroke-width:2px
+    class n_t_reward,n_t_inv,n_t_elig,n_t_saga,n_t_audit,n_t_outbox storage
 ```
 
 ### 3.2 Cashback and bank settlement
 
 A customer supplies a stable idempotency key. The protected flow verifies account ownership and the step-up proof against the quoted terms. The worker can recover after the initial HTTP response.
 
-<p align="center">
-  <img src="../images/level-3-loyalty-redemption-sync.svg" alt="">
-</p>
-
-```plantuml
-@startuml level-3-loyalty-redemption-sync
-hide footbox
-skinparam backgroundColor white
-skinparam shadowing false
-skinparam defaultFontName SansSerif
-skinparam defaultFontSize 13
-skinparam titleFontSize 19
-skinparam titleFontColor #102F47
-skinparam sequence {
-  ArrowColor #156A78
-  LifeLineBorderColor #92A8B0
-  ParticipantBackgroundColor #EDF7F6
-  ParticipantBorderColor #337B7B
-  ParticipantFontColor #15394C
-  ParticipantFontStyle bold
-  GroupHeaderFontColor #173450
-  GroupBackgroundColor #F3F6FA
-}
-title Cashback with a recoverable bank order
-participant Mobile
-participant Redemption
-participant Core
-participant "Bank adapter" as Bank
-Mobile -> Redemption : Program, reward, account, key and proof
-Redemption -> Bank : Verify ownership and step-up in protected mode
-Redemption -> Redemption : Save order ID, terms and inventory claim
-Redemption -> Core : Reserve points for the same order
-Core --> Redemption : Protected hold
-Redemption -> Redemption : Persist dispatch claim
-Redemption -> Bank : Submit order once
-alt Unknown or pending outcome
-  Redemption --> Mobile : 202 pending
-  loop Until a decision or manual review
-    Redemption -> Bank : Look up the original order
-  end
-end
-alt Confirmed paid
-  Redemption -> Core : Commit the matching reservation
-  Core --> Redemption : Ledger entry
-  Redemption -> Redemption : Complete and enqueue terminal event
-else Confirmed decline
-  Redemption -> Core : Release the matching reservation
-  Redemption -> Redemption : Return inventory and record failure
-else Unresolved
-  Redemption -> Redemption : Keep the hold and expose a review case
-end
-@enduml
+```mermaid
+sequenceDiagram
+    participant Mobile as Mobile
+    participant Redemption as Redemption
+    participant Core as Core
+    participant Bank as Bank adapter
+    Mobile->>Redemption: Program, reward, account, key and proof
+    Redemption->>Bank: Verify ownership and step-up in protected mode
+    Redemption->>Redemption: Save order ID, terms and inventory claim
+    Redemption->>Core: Reserve points for the same order
+    Core-->>Redemption: Protected hold
+    Redemption->>Redemption: Persist dispatch claim
+    Redemption->>Bank: Submit order once
+    alt Unknown or pending outcome
+        Redemption-->>Mobile: 202 pending
+        loop Until a decision or manual review
+            Redemption->>Bank: Look up the original order
+        end
+    end
+    alt Confirmed paid
+        Redemption->>Core: Commit the matching reservation
+        Core-->>Redemption: Ledger entry
+        Redemption->>Redemption: Complete and enqueue terminal event
+    else Confirmed decline
+        Redemption->>Core: Release the matching reservation
+        Redemption->>Redemption: Return inventory and record failure
+    else Unresolved
+        Redemption->>Redemption: Keep the hold and expose a review case
+    end
 ```
 
 **Why this design:**
 
 - **Eligibility before reserve** — cheap rejects (wrong tier, segment, validity, per-Member cap) shouldn't tie up balance. Eligibility is read-only against `reward_eligibility` and the Member's projection in `loyalty-core`.
 - **Saga state in `redemption_saga`** — explicit state machine, not implicit. Lets us audit "where did this redemption stop?" and lets the Resume Consumer (§3.3) pick up async outcomes by `externalRef`.
-- **Adapter framework is an SPI** — `FulfillmentAdapter` is a Java interface with two methods: `FulfilmentResult fulfil(SagaContext)` and `Optional<FulfilmentResult> resume(String externalRef, PartnerOutcome)`. Adding a fifth adapter (e.g. Airtime) means implementing the interface + registering the bean — no Saga code changes.
+- **Adapter contract.** Each implementation declares `supportedType()`, implements `fulfil(SagaContext)` and can override `resume(String, PartnerOutcome)`. Register the bean and reward type together. The protected cashback processor owns dispatch and recovery for bank orders.
 - **Sweepstakes uses the same Saga** — the only difference is that the SweepstakesAdapter calls `loyalty-campaign`'s `Drawing.recordEntry` instead of Payment Hub. Same `reserve` → fulfil → `commit` shape. (T-13 internal touchpoint.)
 
 ### 3.3 3rd-Party Voucher Async Path
 
-The one path that breaks the in-process Saga. Partner provisioning can take seconds to minutes. The Saga `submitVoucher()` returns immediately with `status=FULFILLING`; the Member's Reservation stays HELD; the partner pushes a webhook to `loyalty-integration-bridge`; Bridge republishes onto `loyalty.fulfillment.resume.v1`; the **Resume Consumer** picks it up and finishes the Saga.
+A third-party voucher can take minutes to provision. Mobile receives `202 FULFILLING` and polls the same order. The hold stays in Core. Bridge publishes the signed result to `loyalty.fulfillment.resume.v1`. The consumer saves the evidence. Rochallor Engine selects the task for the Redemption worker.
 
-<p align="center">
-  <img src="../images/level-3-loyalty-redemption-async.svg" alt="">
-</p>
-
-```plantuml
-@startuml level-3-loyalty-redemption-async
-title C4 Level 3 — loyalty-redemption — 3rd-Party Voucher async resume
-
-participant "loyalty-mobile-bff"  as mbff
-participant "Redemption Orchestrator" as saga
-participant "ThirdPartyVoucherAdapter" as adp
-participant "3rd-Party Voucher\nProvider" as partner
-participant "loyalty-integration-bridge" as bridge
-queue     "loyalty.fulfillment.resume.v1" as msk_resume
-participant "Resume Consumer" as resume_c
-participant "Ledger Client" as ledger_cli
-participant "loyalty-core" as core
-
-== Submit (sync, returns FULFILLING) ==
-mbff -> saga : submit(voucherRewardId)
-saga -> adp  : fulfil(saga)
-adp  -> partner : POST /provision\n{sku, customerRef=sagaId}
-partner --> adp : 202 Accepted, externalRef
-adp  --> saga : PENDING(externalRef)
-saga -> saga : UPDATE status=FULFILLING,\n external_ref=externalRef
-saga --> mbff : 202 Accepted\n{status=PENDING}
-note right of mbff
-  Mobile App shows
-  "Voucher provisioning…"
-  and polls.
-end note
-
-== Hours / minutes later — partner completes ==
-partner -> bridge : POST /webhook/voucher\n{externalRef, status, voucherCode}
-bridge -> bridge : Translate to canonical event;\n verify HMAC signature
-bridge -> msk_resume : publish loyalty.fulfillment.resume.v1\n{externalRef, outcome, payload}
-
-== Resume Consumer drains ==
-msk_resume -> resume_c : resume event
-resume_c -> saga : resumeSaga(externalRef, outcome)
-
-alt outcome=SUCCESS
-    saga -> ledger_cli : commit(reservationId, externalRef)
-    ledger_cli -> core : POST /commit
-    saga -> saga : UPDATE status=COMMITTED
-else outcome=FAILURE
-    saga -> ledger_cli : release(reservationId)
-    ledger_cli -> core : POST /release
-    saga -> saga : UPDATE status=FAILED
-end
-
-@enduml
+```mermaid
+sequenceDiagram
+    participant mbff as loyalty-mobile-bff
+    participant saga as Redemption Orchestrator
+    participant engine as Rochallor Engine
+    participant worker as SDK worker
+    participant adp as ThirdPartyVoucherAdapter
+    participant partner as 3rd-Party Voucher<br/>Provider
+    participant bridge as loyalty-integration-bridge
+    participant msk_resume as loyalty.fulfillment.resume.v1
+    participant resume_c as Resume Consumer
+    participant ledger_cli as Ledger Client
+    participant core as loyalty-core
+    Note over mbff,core: Submit (sync, returns FULFILLING)
+    mbff->>saga: submit(voucherRewardId)
+    saga->>saga: Persist intent and workflow reference
+    saga->>adp: fulfil(saga)
+    adp->>partner: POST /provision<br/>{sku, customerRef=sagaId}
+    partner-->>adp: 202 Accepted, externalRef
+    adp-->>saga: PENDING(externalRef)
+    saga->>saga: UPDATE status=FULFILLING,<br/>external_ref=externalRef
+    saga-->>mbff: 202 Accepted<br/>{status=FULFILLING}
+    Note right of mbff: Mobile App shows 'Voucher provisioning…' and<br/>polls.
+    Note over mbff,mbff: Hours / minutes later — partner completes
+    partner->>bridge: POST /webhooks/voucher<br/>{jobHandle, status, voucherCode}
+    bridge->>bridge: Translate to canonical event,<br/>verify HMAC signature
+    bridge->>msk_resume: publish loyalty.fulfillment.resume.v1<br/>{externalRef, outcome, payload}
+    Note over mbff,msk_resume: Resume Consumer drains
+    msk_resume->>resume_c: resume event
+    resume_c->>saga: resumeSaga(externalRef, outcome)
+    saga->>saga: Save provider evidence locally
+    saga->>engine: Relay finds or starts loyalty-voucher v1
+    saga->>engine: Signal outcome after linking
+    worker->>engine: Poll for service tasks
+    engine-->>worker: Commit or release
+    worker->>saga: Match instance, reference and outcome
+    alt outcome=SUCCESS
+        saga->>ledger_cli: commit(reservationId, externalRef)
+        ledger_cli->>core: POST /reservations/{reservationId}/commit
+        saga->>saga: UPDATE status=COMMITTED
+    else outcome=FAILURE
+        saga->>ledger_cli: release(reservationId)
+        ledger_cli->>core: POST /reservations/{reservationId}/release
+        saga->>saga: Restore inventory and mark FAILED
+    end
 ```
+
+The relay runs independently of provisioning. Either callback or instance link can
+arrive first. The [Engine guide](../guides/workflow-engine.md) covers the wait, job
+replay, expiry and recovery paths.
 
 **Notes on resume:**
 
 - **Saga survives Pod restarts** — state is in `redemption_saga`, keyed by `externalRef` and `sagaId`. Resume Consumer is a stateless Kafka consumer; partition assignment is the only thing that ties a resume to a specific pod.
-- **Webhook idempotency** — the Bridge dedupes by `externalRef` before publishing the resume event. The Resume Consumer additionally checks `redemption_saga.status` — a second-time resume on a `COMMITTED` saga is a silent no-op.
-- **TTL on the partner** — if no webhook lands within the configured per-Reward timeout (default 24h), the Reservation TTL Sweeper inside `loyalty-core` ([level-3-loyalty-core.md §3.3](level-3-loyalty-core.md#33-scheduled-async-paths)) auto-releases the Reservation. The Saga is then marked FAILED on the next resume attempt; the partner's late success is treated as a billing dispute, not as a points event.
+- **Webhook replay.** A valid duplicate callback can reach Redemption. The saga checks its terminal state. Delivery after release records one late-voucher observation.
+- **Ordinary hold timeout.** The default reservation TTL is 900 seconds. Core publishes a release, and Redemption restores inventory once. Protected cashback holds survive the sweeper.
 
 ---
 
@@ -337,13 +269,17 @@ end
 | 4 | **Eligibility Engine** | Reward | — | `reward_eligibility`, Member projection (via Ledger Client) | Saga (before reserve) |
 | 5 | **Redemption Orchestrator (Saga)** | Fulfillment | `redemption_saga` | `redemption_saga` | API: `submit()`; Resume Consumer: `resume()` |
 | 6 | **Adapter Framework / SPI** | Fulfillment | — | — | Saga: `dispatch(rewardType)` |
-| 7 | **CashbackAdapter** | Fulfillment | — | — | SPI |
+| 7 | **CashbackProcessor and CashbackRecovery** | Fulfillment | Bank order and saga | Original terms and receipt | Submit, status lookup or scheduled recovery |
 | 8 | **BillPaymentVoucherAdapter** | Fulfillment | — | — | SPI |
 | 9 | **ThirdPartyVoucherAdapter** | Fulfillment | — | — | SPI |
 | 10 | **SweepstakesAdapter** | Fulfillment | — | — | SPI |
 | 11 | **Ledger Client** | (Anti-corruption) | — | — | Saga (`reserve`/`commit`/`release`) |
 | 12 | **Audit Log Writer** | (Cross-cutting) | `redemption_audit_log` | — | Every admin write via API (interceptor) |
-| 13 | **Outbox Relay** | (Cross-cutting) | `outbox` | `outbox` | Internal scheduler (1s tick) |
+| 13 | **Outbox Relay** | Publication | `outbox` | Staged terminal events | Scheduler |
+| 14 | **TierBoostAdapter** | Fulfillment | — | Positive `qualifyingDelta` | Core applies the grant with the debit |
+| 15 | **ResumeConsumer** | Fulfillment | Via orchestrator | Partner outcome or Core release | Kafka |
+| 16 | **VoucherWorkflows** | Fulfillment | `voucher_workflow` | Local outcome and instance link | Order, provider evidence and expiry |
+| 17 | **RochallorVoucherAdapter** | Fulfillment | Relay lease, link and signal timestamp | Workflow definition version, reference and outcome | Scheduler and SDK worker |
 
 **Notes on the Adapter framework:**
 
@@ -365,16 +301,20 @@ interface FulfillmentAdapter {
 
 | Table | Purpose | Notes |
 |---|---|---|
-| **`reward`** | Per-Program Reward catalogue: type, cost, fulfillment params, validity window. | Authored in BEP; immutable once a Member has redeemed against it (versioned via `reward_revision`). |
+| **`reward_type`** | Catalogue of fulfillment types. | Resolve the adapter by type. |
+| **`reward`** | Program terms, point cost, revision and earlier activation receipts. | A pause creates a new draft revision. Reapproval changes future orders. |
 | **`reward_inventory`** | Optional per-Reward inventory caps (e.g. limited-edition voucher run). | Atomic decrement on reserve; restored on release. |
 | **`reward_eligibility`** | Per-Reward gates: Tier, segment, tenure, currency, per-Member cap. | Read-only on the hot path; authored in BEP. |
-| **`redemption_saga`** | Saga state machine rows: `(sagaId, memberId, rewardId, reservationId, status, externalRef, idempotencyKey)`. | Single-writer = Orchestrator. Status transitions are explicit. |
-| **`redemption_audit_log`** | Per-service audit trail for every BEP-originated Reward write. | ≥ 7-year retention. **Tamper-evident**: hash-chained + DB-immutable, nightly-sealed to S3 Object Lock WORM. |
+| **`redemption_saga`** | Order terms, hold, bank outcome and terminal state. | Redemption serializes settlement by locking the saga. |
+| **`redemption_idempotency`** | Maps the request key to the original saga. | Retain through retries and upgrades. |
+| **`voucher_workflow`** | V9 link, pinned definition version, outcome and relay lease. | Store the voucher code locally. The SDK worker checks the instance and evidence before settlement. |
+| **`redemption_audit_log`** | Per-service audit trail for every BEP-originated Reward write. | PostgreSQL enforces insert-only audit rows with hash links. Independent WORM archival and retention require deployment controls. |
+| **`shedlock`** | Legacy scheduler table retained for upgrades. | Outbox workers lock pending rows. Cashback workers claim each order under its saga lock and persist the next check. |
 | **`outbox`** | Transactional-outbox staging for `loyalty.redemption.*`. | Drained by Outbox Relay. |
 
-S3 buckets used (not owned at the table level but owned by this service):
-
-- **`loyalty-vouchers-*`** — Bill-Payment voucher PDFs, written by BillPaymentVoucherAdapter, returned to Mobile App as pre-signed URLs.
+V8 retains earlier activation receipts. For an accepted order, keep the original point
+cost and revision. For a new order, reject a stale quote with `409 QUOTE_CHANGED`
+before holding points or inventory. See the [service recovery guide](../services/loyalty-redemption.md).
 
 ---
 
@@ -386,9 +326,10 @@ S3 buckets used (not owned at the table level but owned by this service):
 | Sync inbound | `loyalty-admin-bff` | REST/JSON via mTLS | REST API Layer → Reward Catalogue (admin) |
 | Sync outbound | `loyalty-core` | REST/JSON via mTLS | Ledger Client (`reserve`/`commit`/`release`) |
 | Sync outbound | `loyalty-campaign` | REST/JSON via mTLS | SweepstakesAdapter (`Drawing.recordEntry`) |
-| Sync outbound | Payment Hub | REST/gRPC | CashbackAdapter (disbursement) |
+| Sync outbound | Payment Hub | HTTP | Dispatch and status lookup under one bank order ID |
 | Sync outbound | 3rd-Party Voucher Provider | REST/JSON | ThirdPartyVoucherAdapter (provision) |
-| Storage | S3 (`loyalty-vouchers-*`) | AWS SDK | BillPaymentVoucherAdapter (PDF put + pre-signed URL) |
+| Outbound to private Engine | Rochallor Engine | Instance REST API and Java worker SDK | Relay looks up, starts and signals cases. Worker polls and completes settlement jobs. |
+| Async inbound | `loyalty.ledger.v1` | Kafka | Resume Consumer processes `ReservationReleased` |
 | Async inbound | Shared MSK Kafka — `loyalty.fulfillment.resume.v1` (from Bridge) | Kafka consumer | Resume Consumer → Saga |
 | Async outbound | Shared MSK Kafka — `loyalty.redemption.*` | Kafka producer (Outbox Relay) | Outbox Relay |
 | JDBC | `loyalty-redemption RDS` | JDBC (HikariCP) | All components owning a table |
@@ -400,9 +341,9 @@ S3 buckets used (not owned at the table level but owned by this service):
 - **Two-phase redemption with a separate Reservation table.** The Saga state in `redemption_saga` mirrors but does not replace the Reservation row in `loyalty-core`.
 - **Durable settlement.** Keep an unresolved payout in `RECONCILING` and expose `PENDING` to the customer. Operations can inspect late vouchers and uncertain cashback separately.
 - **Adapters are an SPI, not a kitchen-sink interface** — adding an adapter is bounded: implement one Java interface, register one bean, add one `RewardType` enum value, add one row of test coverage. Saga code does not change.
-- **The Saga is the only writer to `redemption_saga`** — Adapters return outcomes; the Saga records them. This keeps the state machine auditable.
+- **Saga ownership.** The orchestrator and cashback processor persist state. Provider results alone cannot settle the Core hold.
 - **Compensation by `release()`, not by deleting** — failed fulfilments release the Reservation; they never UPDATE or DELETE Ledger rows (P5).
-- **Voucher PDF storage is in S3, not in Postgres** — keeps the RDS small and offloads CDN-able artefacts to the right tier.
+- **Bill-payment vouchers** use synthetic references. Real PDF storage remains a deployment integration.
 
 Next L3 view: [`level-3-loyalty-campaign.md`](level-3-loyalty-campaign.md) — Campaign Aggregate, Drawing Scheduler, Winner Selection.
 

@@ -21,8 +21,8 @@ separate operations queue. Terminal events are published through the transaction
   balance) return `409` before any balance is held. The Engine is a **pure function**.
 - **Compensation by `release()`, never by deleting** — a failed fulfilment releases the reservation;
   it never mutates Ledger rows (P5). Inventory is restored on the same path.
-- **The Saga is the only writer of `redemption_saga`** — Adapters return outcomes; the Saga records
-  them. Transitions go through an explicit state machine (terminal states reject further moves), so a
+- **Saga transitions.** The orchestrator and cashback processor record adapter outcomes in `redemption_saga`. They apply
+  an explicit state machine. Terminal states reject further moves, so a
   duplicate partner webhook on a COMMITTED saga is a silent no-op.
 - **Adapters are an SPI, not a kitchen-sink** — adding a Reward Type is bounded: implement
   `FulfillmentAdapter`, register the bean, add one `RewardType`. The Saga does not change.
@@ -77,6 +77,15 @@ On rollback, stop submissions and retain the recovery-capable version until all 
 have settled. Old Core versions omit protected holds from available balance. Never delete the order
 mapping or replay a payment POST to resolve a timeout.
 
+## Voucher workflow
+
+Compose sets `REDEMPTION_WORKFLOW_URL=http://rochallor-engine:8080`. Redemption V9
+stores the order reference before provisioning. [Rochallor Engine](../../docs/guides/workflow-engine.md)
+waits for evidence and selects a commit or release job. The Java SDK worker checks
+local evidence before calling Core. Expiry can return stock during an Engine outage.
+Orders opened before V9 finish on their original path. Keep the worker available
+for outstanding jobs. Cashback still uses its own protected settlement process.
+
 ## Late vouchers
 
 Voucher Operations checks `GET /reconciliation/vouchers?after=0` for the first confirmed delivery
@@ -110,7 +119,7 @@ fail closed when the member projection lacks those attributes.
 
 ## Build & run
 
-Stack: **Java 25** · **Spring Boot 4.x** · **Spring Data JPA + PostgreSQL** · **Flyway** · **ShedLock**
+Stack: **Java 25** · **Spring Boot 4.x** · **Spring Data JPA + PostgreSQL** · **Flyway**
 · **Spring Kafka** · **Gradle (Kotlin DSL)** — synced with `loyalty-core` / `loyalty-earning`.
 
 ```bash
@@ -120,4 +129,4 @@ Stack: **Java 25** · **Spring Boot 4.x** · **Spring Data JPA + PostgreSQL** ·
 
 > Requires a **JDK 25** toolchain. Flyway owns the schema; Hibernate runs `ddl-auto: validate`. The IT
 > stubs core's Reservation API + Payment Hub + the voucher partner with WireMock, so no sibling service
-> is needed to run it. 39 unit tests + 7 Testcontainers integration tests.
+> is needed to run it.

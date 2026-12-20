@@ -27,7 +27,11 @@ The paths below are relative to the service base URL. Example gateway prefixes a
 
 For a new redemption, read the eligible catalogue and confirm the quoted `rewardRevision` and `pointCost` with the customer. Send that revision with the order. HTTP 409 `QUOTE_CHANGED` requires renewed confirmation. Omission of the revision selects the initial price only.
 
-HTTP 202 means work is pending. Keep a stable `Idempotency-Key` for the same order. A rejected request or missing response does not establish the bank outcome. Poll the original order before taking further action.
+**Redemption** returns HTTP 202 while work is pending. Reuse the `Idempotency-Key` for the same order. A lost response leaves the bank outcome unknown. Poll the original order before taking further action.
+
+**Rule activation** also returns HTTP 202. Supply `expectedVersion` and a stable `Idempotency-Key` to `PATCH /rules/{ruleId}`. A replay can return the original case after a decision. Read the approval status. For a routed request compare `decision` with workflow `state` under `/programs/{programId}/workflows/{requestId}`. An unrouted request has no workflow.
+
+**Extension access** requires an IAM program grant. Admin BFF passes service credentials to Core for workflows and Earning for modules. Clients use the bank identity and select a granted module from the program catalogue. See the [extension lab](extension-lab.md) for recovery and role separation.
 
 ## 3. Endpoint inventory
 
@@ -100,7 +104,7 @@ HTTP 202 means work is pending. Keep a stable `Idempotency-Key` for the same ord
 | `POST` | `/programs/{programId}/policies/simulate` | `simulatePolicy` |
 | `GET` | `/programs/{programId}/policies/decisions` | `getPolicyDecision` |
 
-### 3.3 `loyalty-integration-bridge-webhooks` (1 operations)
+### 3.3 `loyalty-integration-bridge-webhooks` (1 operation)
 
 | Method | Path | Operation ID |
 |---|---|---|

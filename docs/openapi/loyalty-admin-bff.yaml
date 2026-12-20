@@ -49,6 +49,12 @@ paths:
     put:
       operationId: configureRuleWorkflowAdmin
       summary: Set the route for new rule activation proposals.
+      description: |
+        Only RULE_ACTIVATION is routed. OFF leaves new cases with the ordinary
+        approval process. OBSERVE mirrors a decision. COORDINATE needs the release
+        gate and a MATCHED observation of an APPLIED request for this bank and
+        program. PAUSED blocks new proposals. Existing cases keep their route.
+        Requires the admin role and an IAM program grant.
       parameters:
         - { $ref: '#/components/parameters/ProgramId' }
       requestBody:
@@ -69,11 +75,16 @@ paths:
             application/json:
               schema: { type: object }
         '403': { description: Missing grant or wrong scope. }
-        '409': { description: Conflicting revision or state. }
+        '400': { description: INVALID_ROUTE for missing mode or owner or nonpositive version. }
+        '409': { description: OBSERVATION_REQUIRED if the coordination gate or matching observation is missing. }
   /programs/{programId}/workflows/{requestId}:
     get:
       operationId: inspectRuleWorkflowAdmin
       summary: Inspect a scoped rule approval and its pinned workflow.
+      description: |
+        The decision comes from Core. State tracks the provider reconciliation.
+        A timer can mark an open case overdue but cannot authorize activation.
+        Requires a program grant and campaign-manager, cs-checker or readonly access.
       parameters:
         - { $ref: '#/components/parameters/ProgramId' }
         - { name: requestId, in: path, required: true, schema: { type: integer, format: int64 } }
@@ -82,9 +93,9 @@ paths:
           description: Owner, version, request, step, decision, instance, reconciliation error and overdue flag.
           content:
             application/json:
-              schema: { type: object }
+              schema: { $ref: '#/components/schemas/RuleWorkflowCase' }
         '403': { description: Missing grant or wrong scope. }
-        '409': { description: Conflicting revision or state. }
+        '404': { description: 'NO_WORKFLOW when no case is linked for the bank, program and request.' }
   /programs/{programId}/modules:
     get:
       operationId: inspectModulesAdmin
@@ -288,7 +299,8 @@ paths:
         authorized programId. Use PATCH /rules/{ruleId} or /rewards/{rewardId} to request
         activation as a campaign manager. Other direct request types return HTTP 403.
         The compatibility fixture also accepts direct draft activation requests.
-        TIER_CHANGE and TCS_VERSION reach Core only in that fixture and return HTTP 400.
+        Submit a fact upgrade under /programs/{programId}/policies/upgrades/{id}/submit.
+        Use /programs/{programId}/expiry-conversions to propose a cohort change.
       requestBody:
         required: true
         content:
@@ -299,7 +311,7 @@ paths:
               properties:
                 type:
                   type: string
-                  enum: [ADJUSTMENT, RULE_ACTIVATION, REWARD_CHANGE, FACT_UPGRADE, EXPIRY_CHANGE]
+                  enum: [ADJUSTMENT, RULE_ACTIVATION, REWARD_CHANGE]
                 payload:
                   type: object
                   additionalProperties: true
@@ -314,7 +326,7 @@ paths:
     get:
       tags: [Approvals]
       operationId: listApprovalRequests
-      summary: List the approval requests Loyalty has raised (the authoritative inbox is BEP's).
+      summary: List approval requests visible to the caller, filtered by status and type.
       parameters:
         - name: status
           in: query
@@ -373,7 +385,10 @@ paths:
       parameters: [ { $ref: '#/components/parameters/ProgramId' } ]
       responses:
         '200':
-          description: Queue size and age against the configured warning thresholds.
+          description: |
+            Counts decisions awaiting facts, period close or late review and outstanding final
+            requests. A partial request is included in its waiting decision. The warning uses
+            the configured count and age thresholds.
           content:
             application/json:
               schema:
@@ -512,7 +527,11 @@ paths:
                       facts: { type: object, additionalProperties: true }
       responses:
         '200':
-          description: Award totals, previous totals, affected members, missing inputs and up to 100 sample results or changes.
+          description: |
+            Award totals, affected members and up to 100 sample results or changes. Historical
+            previous totals use the saved final evaluation or the last confirmed partial.
+            A row awaiting facts or delivery, or without a recorded baseline, contributes
+            to missing at most once.
           content:
             application/json:
               schema:
@@ -545,7 +564,10 @@ paths:
         - { name: eventId, in: query, required: true, schema: { type: string } }
       responses:
         '200':
-          description: State, rule, period, grant breakdown, live totals and delivery state.
+          description: |
+            The qualifying and redeemable totals use the saved final evaluation as soon as
+            it exists, even before Core replies. Otherwise they show the last confirmed
+            partial totals or zero. Check the Core receipt for posted Ledger entries.
           content:
             application/json:
               schema:
@@ -560,7 +582,9 @@ paths:
                   result: { type: object }
                   qualifying: { type: integer, format: int64 }
                   redeemable: { type: integer, format: int64 }
-                  deliveryPending: { type: boolean }
+                  deliveryPending:
+                    type: boolean
+                    description: True while a partial or final request awaits Core confirmation. A decision can still await facts when false.
                   activationRequestId: { type: integer, nullable: true, format: int64 }
                   occurredAt: { type: string, nullable: true, format: date-time }
                   evidenceMissing: { type: boolean }
@@ -636,7 +660,10 @@ paths:
       tags: [Earning Rules]
       operationId: dryRunRule
       summary: Replay the rule against historical events (no side effects).
-      description: Uses the same interpreter as production; safe because the DSL has no side effects.
+      description: |
+        Admin converts the replay window to from and to instants for Earning.
+        The v1 estimate uses historical payloads without member context.
+        V2 replays program policy history. Neither writes live grants.
       parameters:
         - { $ref: '#/components/parameters/ProgramId' }
         - { $ref: '#/components/parameters/RuleId' }
@@ -646,9 +673,11 @@ paths:
           application/json:
             schema:
               type: object
+              required: [eventReplayWindow]
               properties:
                 eventReplayWindow: { type: string, description: 'Positive ISO-8601 duration such as P30D or two ISO instants separated by a slash.' }
       responses:
+        '400': { description: INVALID_WINDOW when the interval is absent or invalid. }
         '200':
           description: Simulation result.
           content:
@@ -667,7 +696,12 @@ paths:
       tags: [Earning Rules]
       operationId: updateRuleStatus
       summary: Activate or archive a rule.
-      description: Activation (→ ACTIVE) is an economic change and is **approval-gated** — it raises an `ApprovalRequest` of type `RULE_ACTIVATION` and applies on `confirm`. `ARCHIVED` applies directly.
+      description: |
+        ACTIVE requests RULE_ACTIVATION for independent approval. Send the reviewed
+        expectedVersion and reuse the same Idempotency-Key for a retry by the same
+        maker. A replay returns the original case, including a completed decision.
+        Archive a legacy rule directly. To replace an active v2 policy submit a
+        successor with previousRuleId.
       parameters:
         - { $ref: '#/components/parameters/RuleId' }
         - { name: Idempotency-Key, in: header, schema: { type: string, pattern: '^[A-Za-z0-9_.:-]{1,128}$' } }
@@ -686,10 +720,14 @@ paths:
           description: Archived.
           content: { application/json: { schema: { $ref: '#/components/schemas/EarningRule' } } }
         '202':
-          description: Activation pending a BEP decision.
+          description: New or replayed rule activation request. Check its status.
           content: { application/json: { schema: { $ref: '#/components/schemas/ApprovalRequest' } } }
+        '400': { description: INVALID_SUBMISSION for a malformed rule proposal key. }
         '409':
-          description: Only a draft can be submitted for activation.
+          description: |
+            SUBMISSION_CONFLICT for key reuse with a different maker, target or revision.
+            STALE_VERSION for a changed draft. WORKFLOW_PAUSED for blocked new submissions.
+            Activation requires a draft.
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
@@ -829,6 +867,9 @@ paths:
       tags: [Campaigns]
       operationId: updateCampaignStatus
       summary: Transition a campaign (schedule / activate / end / archive).
+      description: |
+        Sends the status directly to Campaign. Activate earning rules separately.
+        This request cannot supply an internal multiplier approval reference.
       parameters: [ { $ref: '#/components/parameters/CampaignId' } ]
       requestBody:
         required: true
@@ -845,6 +886,7 @@ paths:
           content: { application/json: { schema: { $ref: '#/components/schemas/Campaign' } } }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: Illegal transition or missing multiplier approval. }
 
   /campaigns/{campaignId}/drawings:
     post:
@@ -861,12 +903,12 @@ paths:
               required: [scheduledAt, entryWindowStart, entryWindowEnd]
               properties:
                 scheduledAt: { type: string, format: date-time }
-                selectionStrategy: { type: string, default: SEEDED_RNG }
+                selectionStrategy: { type: string, enum: [SEEDED_RNG, WEIGHTED, FIRST_N], default: SEEDED_RNG }
                 prize: { type: object, additionalProperties: true }
                 entryWindowStart: { type: string, format: date-time }
                 entryWindowEnd: { type: string, format: date-time }
                 allowMultipleEntries: { type: boolean, description: Explicit false limits each member to one entry. }
-                entryBudget: { type: integer, minimum: 1 }
+                entryBudget: { type: integer, minimum: 1, description: Must cover at least winnersCount. }
                 entriesPerMember: { type: integer, minimum: 1 }
                 winnersCount: { type: integer, minimum: 1 }
       responses:
@@ -989,6 +1031,27 @@ components:
       content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
   schemas:
+    RuleWorkflowCase:
+      type: object
+      required: [requestId, programId, mode, owner, definitionId, version, businessKey, state, decision, ruleId, revision, eventId, overdue]
+      properties:
+        requestId: { type: integer, format: int64 }
+        programId: { type: integer, format: int64 }
+        mode: { type: string, enum: [OBSERVE, COORDINATE] }
+        owner: { type: string, enum: [ROCHALLOR, BPM] }
+        definitionId: { type: string, example: loyalty-rule }
+        version: { type: integer, minimum: 1, description: Pinned workflow definition version. }
+        businessKey: { type: string, format: uuid }
+        instanceId: { type: string, nullable: true }
+        state: { type: string, enum: [QUEUED, STARTING, WAITING, MATCHED, REVIEW] }
+        decision: { type: string, enum: [PENDING, APPLYING, APPLIED, REJECTED, REVIEW] }
+        ruleId: { type: integer, format: int64 }
+        revision: { type: integer, description: Reviewed rule revision. }
+        policyVersion: { type: string, nullable: true }
+        eventId: { type: string, format: uuid }
+        stepExecution: { type: string, nullable: true }
+        error: { type: string, nullable: true }
+        overdue: { type: boolean }
     RewardEligibility:
       type: object
       description: Eligibility gates understood by Redemption. Use numeric tier ordinals.

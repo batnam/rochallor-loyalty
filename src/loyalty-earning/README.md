@@ -21,21 +21,38 @@ stack resolves the current member for the configured default program.
   `eventId:programId.memberId.ruleId` with an additional `.index` for multiple benefits. Legacy references remain readable.
 - **Caps.** An award must fit the applicable rule windows. A source limit can then reduce the
   award and return unused rule capacity. The pending request and cap change commit together.
-- **DSL is constrained, not Turing-complete** — a small audited decision-table grammar, schema-validated
-  at save; the interpreter is a **pure function** shared by the hot path and dry-run.
+- **Policy evaluation.** The v1 interpreter shares decision-table logic with dry-run. DSL v2 validates typed expressions, units, group conflicts, release lineage and source permissions. Simulations use isolated capacity.
 - **No direct Ledger writes** — earning is a *client* of core's Ledger API; it never touches `point_ledger`.
-- **Transactional outbox** — `loyalty.earning.points_earned.v1` is staged in the engine's transaction and
-  relayed to MSK separately (at-least-once; dedup downstream by `eventId`).
+- **Transactional outbox.** `PolicyDelivery` stages `loyalty.earning.points_earned.v1` when it confirms
+  a nonempty final receipt. The relay delivers to MSK at least once. Deduplicate downstream by `eventId`.
 
 ## Interrupted earn delivery
 
 The Earning V4 migration preserves existing event keys. A new key stores the complete grant request
 in the same transaction that consumes the cap. A delivery retry reuses that request even when tiers or
 rules change. Core receives it with no Earning transaction open. Acknowledgement clears the pending
-request. Only the final acknowledgement stages `PointsEarned` for the complete set.
+request. For a frozen multi-program event, skip confirmed programs and resend pending final
+requests without repeating membership lookups or consuming caps. A zero-grant receipt still
+completes its program. An independent group can post while the decision waits for more facts.
+The [Policy Studio guide](../../docs/dsl/business-policies.md) shows how to distinguish waiting
+on facts from waiting on Core in a 50-to-80-point example.
 A scheduled worker retries unresolved events and pending requests. Under `earning.recovery`,
 `batch-size` defaults to 20 and `retry-seconds` to 60. Investigate persistent conflicts by
 event ID and compare against the Core receipt before making any cap adjustments.
+
+## Policy decisions and bank modules
+
+The [policy guide](../../docs/dsl/business-policies.md) covers v2 authoring, event-time
+selection, shadow comparisons, fact upgrades and grant recovery. Inspect unresolved work
+at `GET /programs/{programId}/policies/pending` and a stored decision at
+`GET /programs/{programId}/policies/decisions?eventId=…` through Admin BFF.
+
+V15 registers immutable packages and program grants. V16 adds the observation source
+reference. Retries and historical simulations recheck saved observations against
+current source permissions, types, units and reference requirements.
+When a module is revoked, retain its original classification, evidence and blocking
+reason. Keep affected groups pending for review. See the
+[module lab](../../docs/supporting-artifacts/extension-lab.md) for runner configuration.
 
 ## Slice status
 
@@ -49,14 +66,14 @@ event ID and compare against the Core receipt before making any cap adjustments.
 | Ledger Client (REST → core `POST /ledger/earn-events`) + Outbox Relay + PointsEarned event | Implemented |
 | Earn Source / Rule CRUD + dry-run + approval-gated status, hash-chained audit | Implemented |
 | Dry-run evaluator over the EarnEvent replay store (side-effect-free) | Implemented |
-| Cap Purge Job (nightly, ShedLock) | Implemented |
+| Cap Purge Job (archive expired windows nightly under ShedLock) | Implemented |
 
 ## Deployment behavior
 
 Bank profiles use the member multiplier returned by Core, calendar windows in the bank
 zone, and a 12-second Kafka session timeout. The unconfigured stack retains Kafka's default.
 A submitted draft captures its revision. Core verifies the decision and the activation
-endpoint records its request ID so a lost response can be checked. The V14 migration chain supports archived usage, partial delivery, source units and a minimum
+endpoint records its request ID so a lost response can be checked. Migrations through V16 support archived usage, partial delivery, source units and a minimum
 retention period for policy decisions. Changing the cap window requires an approved reset. [DSL v2](../../docs/dsl/business-policies.md) selects a published version at event time
 in bank mode. Keep v1 active for shadow comparison. Additional source families need a translation
 and supported inputs.

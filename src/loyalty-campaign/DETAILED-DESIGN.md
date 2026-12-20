@@ -22,10 +22,8 @@ the domain events ([`asyncapi/loyalty-campaign.yaml`](../../docs/asyncapi/loyalt
 
 Two co-deployed bounded contexts:
 
-- **Campaign** — marketing-driven, time-bounded earning multipliers. `loyalty-campaign` *owns and exposes*
-  the multiplier rule; it never evaluates it (that is the DSL Interpreter in `loyalty-earning`).
-- **Drawing** — sweepstakes. Members enter, a winner is drawn fairly and auditably, and the prize is
-  fulfilled by reusing the existing Reward pipeline in `loyalty-redemption` (the T-13 touchpoint).
+- **Campaign** stores the program, dates and optional multiplier metadata. Earning evaluates its own rules.
+- **Drawing** accepts entries, selects winners, persists the audit record and publishes outcomes. Automatic prize delivery remains outside the service.
 
 ---
 
@@ -34,20 +32,29 @@ Two co-deployed bounded contexts:
 - **Inbound:** `loyalty-mobile-bff` (list active), `loyalty-admin-bff` (Campaign + Drawing CRUD),
   `loyalty-redemption` (the T-13 entry surface).
 - **Outbound:** none synchronous — campaign only *emits* `loyalty.campaign.*` through the transactional
-  outbox. Prize fulfilment is delegated to `loyalty-redemption` (the only service that fulfils a Reward).
+  outbox.
 - **Owns:** `loyalty-campaign RDS` (campaign / drawing / entry / winner) and the `loyalty.campaign.*` topics.
 
 ---
 
 ## 2. The two state machines
 
-```
-Campaign:  DRAFT ──▶ SCHEDULED ──▶ LIVE ──▶ ENDED ──▶ ARCHIVED
-              └──────────┴───────────────────────────▶ ARCHIVED   (archive before going live)
-              └──▶ LIVE                                            (DRAFT may go live directly)
-
-Drawing:   OPEN ──▶ CLOSED   (K winners selected)
-              └───▶ VOID     (zero entries at draw time)
+```mermaid
+stateDiagram-v2
+    state Campaign {
+        DRAFT --> SCHEDULED
+        DRAFT --> LIVE
+        DRAFT --> ARCHIVED
+        SCHEDULED --> ARCHIVED
+        SCHEDULED --> LIVE
+        SCHEDULED --> ENDED : Close before launch
+        LIVE --> ENDED
+        ENDED --> ARCHIVED
+    }
+    state Drawing {
+        OPEN --> CLOSED : Winners selected
+        OPEN --> VOID : No entries
+    }
 ```
 
 `ARCHIVED` (Campaign) and `CLOSED`/`VOID` (Drawing) are terminal — every further transition is rejected.
@@ -77,200 +84,144 @@ view.
 
 ## 4. The entry path (T-13) — L3 §3.2
 
-<p align="center">
-  <img src="images/campaign-dd-seq-entry.svg" alt="T-13 entry path — redemption Saga to window-gated idempotent INSERT sequence">
-</p>
-
-```plantuml
-@startuml campaign-dd-seq-entry
-title loyalty-campaign — T-13 entry path (wired: redemption Saga → window-gated idempotent INSERT)
-
-participant orch   as "RedemptionOrchestrator"
-participant adp    as "SweepstakesAdapter"
-participant client as "CampaignClient"
-participant api    as "EntryController"
-participant svc    as "EntryService"
-database    db     as "campaign RDS (1 txn)"
-
-orch -> adp : fulfil(SagaContext)
-activate adp
-adp -> adp : drawingId = ctx.param("drawingId")\nidempotencyKey = "saga-{sagaId}-drawing-{drawingId}"
-adp -> client : recordEntry(drawingId, memberId, sagaId, key, weight?)
-activate client
-client -> api : POST /drawings/{id}/entries\n{memberId, sagaId, idempotencyKey, weight?}
-
-== campaign side (1 txn) ==
-api -> api : memberId & idempotencyKey present?\n(else 400 BAD_ENTRY)
-api -> svc : recordEntry(drawingId, memberId, sagaId, key, weight)
-activate svc
-svc -> db : drawing exists?  (else 404 DRAWING_NOT_FOUND)
-svc -> db : INSERT … SELECT … \n  WHERE drawing OPEN AND now() BETWEEN window\n  ON CONFLICT (idempotency_key) DO NOTHING
-alt 1 row inserted (new entry)
-  svc -> db : load entry by idempotencyKey
-  svc --> api : RecordResult(entry, created=true)
-  api --> client : 201 Created {entryId, …}
-else 0 rows — disambiguate by key
-  svc -> db : entry by idempotencyKey?
-  alt key already present (idempotent replay)
-    svc --> api : RecordResult(existing, created=false)
-    api --> client : 200 OK {entryId, …}
-  else none (drawing closed / window passed)
-    svc --> api : 409 DRAWING_CLOSED
-    api --> client : 409 DRAWING_CLOSED
-  end
-end
-deactivate svc
-
-== redemption maps the response onto the Saga ==
-alt 2xx (201 new OR 200 replay — both carry entryId)
-  client --> adp : entryId  (String ref; CampaignClient ignores 201 vs 200)
-  adp --> orch : FulfilmentResult.SUCCESS(entryRef)
-else 4xx/5xx (e.g. 409 DRAWING_CLOSED, or entryId null)
-  client --> adp : RuntimeException
-  adp --> orch : FulfilmentResult.FAILURE("campaign error: …")\n→ Saga compensates (release reservation, restore inventory)
-end
-deactivate client
-deactivate adp
-@enduml
+```mermaid
+sequenceDiagram
+    participant orch as RedemptionOrchestrator
+    participant adp as SweepstakesAdapter
+    participant client as CampaignClient
+    participant api as EntryController
+    participant svc as EntryService
+    participant db as campaign RDS (1 txn)
+    orch->>adp: fulfil(SagaContext)
+    adp->>adp: drawingId = ctx.param('drawingId')<br/>idempotencyKey = 'saga-{sagaId}-drawing-{drawingId}'
+    adp->>client: recordEntry(drawingId, memberId, sagaId, key,<br/>weight?)
+    client->>api: POST /drawings/{id}/entries<br/>{memberId, sagaId, idempotencyKey, weight?}
+    Note over orch,api: campaign side (1 txn)
+    api->>api: memberId & idempotencyKey present?<br/>(else 400 BAD_ENTRY)
+    api->>svc: recordEntry(drawingId, memberId, sagaId, key,<br/>weight)
+    svc->>db: Lock drawing and find existing entry by key
+    alt Key already present
+        svc->>svc: Compare drawing, member, saga and weight
+        svc-->>api: Matching entry or IDEMPOTENCY_CONFLICT
+        api-->>client: 200 replay or 409 conflict
+    else New key
+        svc->>db: Check entryBudget and entriesPerMember
+        svc->>db: Conditional insert while OPEN and within window
+        svc-->>api: New entry or limit / window conflict
+        api-->>client: 201 created or 409 conflict
+    end
+    Note over orch,client: redemption maps the response onto the Saga
+    alt 2xx (201 new OR 200 replay — both carry entryId)
+        client-->>adp: entryId (String ref, CampaignClient ignores 201 vs<br/>200)
+        adp-->>orch: FulfilmentResult.SUCCESS(entryRef)
+    else 4xx/5xx (e.g. 409 DRAWING_CLOSED, or entryId null)
+        client-->>adp: RuntimeException
+        adp-->>orch: FulfilmentResult.FAILURE('campaign error: …')<br/>→ Saga compensates (release reservation, restore<br/>inventory)
+    end
 ```
 
 `POST /drawings/{id}/entries {memberId, sagaId, idempotencyKey, weight?}`, called by
 `loyalty-redemption`'s SweepstakesAdapter inside a Member's Saga:
 
-```
-recordEntry → INSERT … SELECT … WHERE drawing OPEN AND now() BETWEEN window
-                       ON CONFLICT (idempotency_key) DO NOTHING
-  ├─ 1 row  → 201 (new entry)
-  └─ 0 rows → key exists? → 200 (idempotent replay)        : 409 DRAWING_CLOSED (closed / window passed)
-```
-
-A single conditional INSERT — no SELECT-then-INSERT race — makes the window check and the idempotency
-guarantee atomic. A duplicate is a successful no-op; we never fail the calling Saga on a replay.
+`EntryService` locks the drawing. Existing keys skip the capacity checks. A matching
+entry returns 200 even after the budget is exhausted. A different drawing, member,
+saga or weight returns `409 IDEMPOTENCY_CONFLICT`. New entries must pass the total
+and per-member limits and the open-window insert. Weight affects selection only.
 
 ---
 
-## 5. Winner Selection trigger + prize hand-off
+## 5. Winner selection and outcome events
 
-<p align="center">
-  <img src="images/campaign-dd-seq-winner.svg" alt="Winner selection trigger, outbox emit & prize hand-off sequence">
-</p>
-
-```plantuml
-@startuml campaign-dd-seq-winner
-title loyalty-campaign — Winner selection trigger, outbox emit & prize hand-off
-
-participant sch        as "DrawingScheduler\n(@Scheduled, ShedLock)"
-participant sel        as "WinnerSelectionService"
-participant algo       as "WinnerSelection (pure fn)"
-participant relay      as "OutboxRelay"
-queue       msk        as "loyalty.campaign.* (MSK)"
-participant redemption as "loyalty-redemption"
-database    db         as "campaign RDS"
-
-sch -> db : find OPEN drawings, draw_at <= now()
-loop each due drawing  (own txn — one failure can't block the rest)
-  sch -> sel : selectWinner(drawingId)
-  activate sel
-  sel -> db : SELECT … FOR UPDATE  (pessimistic lock)
-  alt status terminal (duplicated fire)
-    sel --> sch : no-op
-  else OPEN
-    sel -> db : entries ORDER BY entry_id  (immutable order)
-    alt N = 0
-      sel -> db : drawing.markVoid()  (status=VOID)
-      sel -> relay : enqueue DrawingVoid  (key=drawingId)
-    else N > 0
-      sel -> algo : select(drawingId, drawAt, hmacSecret, entries, strategy, K=min(winnersCount,N))
-      algo --> sel : K winners {memberId, winnerIndex, seedHex}
-      sel -> db : INSERT K winner_record rows  (insert-only)
-      sel -> db : drawing.close()  (status=CLOSED)
-      sel -> relay : enqueue 1× DrawingCompleted  (key=drawingId)
-      sel -> relay : enqueue K× WinnerSelected  (key=memberId)
+```mermaid
+sequenceDiagram
+    participant sch as DrawingScheduler<br/>(@Scheduled, ShedLock)
+    participant sel as WinnerSelectionService
+    participant algo as WinnerSelection (pure fn)
+    participant relay as OutboxRelay
+    participant msk as loyalty.campaign.* (MSK)
+    participant db as campaign RDS
+    sch->>db: find OPEN drawings, draw_at ≤ now()
+    loop each due drawing (own txn — one failure can't block the rest)
+        sch->>sel: selectWinner(drawingId)
+        sel->>db: SELECT … FOR UPDATE (pessimistic lock)
+        alt status terminal (duplicated fire)
+            sel-->>sch: no-op
+        else OPEN
+            sel->>db: entries ORDER BY entry_id (immutable order)
+            alt N = 0
+                sel->>db: drawing.markVoid() (status=VOID)
+                sel->>relay: enqueue DrawingVoid (key=drawingId)
+            else N exceeds 0
+                sel->>algo: select(drawingId, drawAt, hmacSecret, entries,<br/>strategy, K=min(winnersCount,N))
+                algo-->>sel: K winners {memberId, winnerIndex, seedHex}
+                sel->>db: INSERT K winner_record rows (insert-only)
+                sel->>db: drawing.close() (status=CLOSED)
+                sel->>relay: enqueue 1× DrawingCompleted (key=drawingId)
+                sel->>relay: enqueue K× WinnerSelected (key=memberId)
+            end
+        end
     end
-  end
-  deactivate sel
-end
-
-== Outbox relay drains async (PT1S tick, ShedLock) ==
-relay -> msk : publish PENDING rows
-msk -> redemption : WinnerSelected → system-initiated redemption per prize (T-13)
-@enduml
+    Note over sch,relay: Outbox relay drains async (PT1S tick, ShedLock)
+    relay->>msk: publish PENDING rows
+    Note right of msk: Outcome events record selection only.
 ```
 
-```
-Drawing Scheduler (@Scheduled, ShedLock)  → finds OPEN drawings with draw_at <= now
-  → WinnerSelectionService.selectWinner(id)   (one txn per drawing)
-     ├─ SELECT … FOR UPDATE; status != OPEN → no-op (duplicated fire)
-     ├─ N entries (entry_id order)
-     ├─ N=0 → drawing.markVoid(); outbox DrawingVoid
-     └─ N>0 → K winner_record rows; drawing.close();
-              outbox 1×DrawingCompleted (key=drawingId) + K×WinnerSelected (key=memberId)
-
-(downstream) loyalty-redemption issues a system-initiated redemption for each prize — T-13.
+```mermaid
+flowchart TD
+    A["ShedLock scheduler finds due OPEN drawings"] --> B["Select and lock one drawing per transaction"]
+    B --> C{"Still OPEN?"}
+    C -->|No| D["Skip duplicate execution"]
+    C -->|Yes| E["Read entries by entry ID"]
+    E --> F{"Any entries?"}
+    F -->|No| G["Mark VOID and enqueue DrawingVoid"]
+    F -->|Yes| H["Store K winners and close the drawing"]
+    H --> I["Enqueue DrawingCompleted by drawing ID<br/>and WinnerSelected for each member"]
 ```
 
 ---
 
 ## 6. Authoring & the approval gate — L3 §3.2
 
-<p align="center">
-  <img src="images/campaign-dd-seq-authoring.svg" alt="Campaign authoring, approval gate, drawing creation & audit chain sequence">
-</p>
-
-```plantuml
-@startuml campaign-dd-seq-authoring
-title loyalty-campaign — Authoring, approval gate, drawing creation & audit chain
-
-participant abff  as "loyalty-admin-bff"
-participant capi  as "CampaignController"
-participant csvc  as "CampaignService"
-participant dapi  as "DrawingController"
-participant dsvc  as "DrawingService"
-participant audit as "AuditLogWriter"
-database    db    as "campaign RDS (1 txn)"
-
-== Create campaign (always DRAFT) ==
-abff -> capi : POST /programs/{id}/campaigns\n{name, startsAt, endsAt, multiplierRule?, targetSegment?}  (X-Actor)
-capi -> csvc : create(actor, programId, …)
-activate csvc
-csvc -> db : INSERT campaign (status=DRAFT;\n multiplierRule/targetSegment stored as JSON)
-csvc -> audit : record(actor, CREATE, Campaign, id, before=null, after)
-audit -> db : prevHash = last row hash;\n rowHash = SHA-256(prev ‖ actor ‖ action ‖ … ‖ after);\n INSERT campaign_audit_log
-deactivate csvc
-capi --> abff : 201 Created {status=DRAFT}
-
-== Transition campaign (approval-gated when economic) ==
-abff -> capi : PATCH /campaigns/{id} {status, bepApprovalRef?}
-capi -> csvc : transition(actor, id, target, bepApprovalRef)
-activate csvc
-csvc -> db : load campaign
-note right of csvc
-  !canTransitionTo(target)         -> 409 ILLEGAL_TRANSITION
-  target=LIVE && isEconomic()
-    && blank bepApprovalRef        -> 409 MISSING_APPROVAL
-end note
-csvc -> db : UPDATE campaign status
-csvc -> audit : record(actor, TRANSITION, Campaign, id, before, after)
-audit -> db : append hash-chained row (insert-only trigger)
-deactivate csvc
-capi --> abff : 200 OK {new status}
-
-== Add a Drawing (OPEN, inherits programId) ==
-abff -> dapi : POST /campaigns/{id}/drawings\n{prize, entryWindowStart, entryWindowEnd, drawAt, selectionStrategy, winnersCount}
-dapi -> dsvc : create(actor, campaignId, …)
-activate dsvc
-dsvc -> db : load campaign  (404 if absent)
-dsvc -> db : INSERT drawing (status=OPEN, inherits programId)
-dsvc -> audit : record(actor, CREATE, Drawing, id, before=null, after)
-deactivate dsvc
-dapi --> abff : 201 Created {status=OPEN}
-@enduml
+```mermaid
+sequenceDiagram
+    participant abff as loyalty-admin-bff
+    participant capi as CampaignController
+    participant csvc as CampaignService
+    participant dapi as DrawingController
+    participant dsvc as DrawingService
+    participant audit as AuditLogWriter
+    participant db as campaign RDS (1 txn)
+    Note over abff,db: Create campaign (always DRAFT)
+    abff->>capi: POST /programs/{id}/campaigns<br/>{name, startsAt, endsAt, targetSegment?} (X-Actor)
+    capi->>csvc: create(actor, programId, …)
+    csvc->>db: INSERT campaign (status=DRAFT,<br/>multiplierRule/targetSegment stored as JSON)
+    csvc->>audit: record(actor, CREATE, Campaign, id, before=null,<br/>after)
+    audit->>db: prevHash = last row hash,<br/>rowHash = SHA-256(prev ‖ actor ‖ action ‖ … ‖<br/>after),<br/>INSERT campaign_audit_log
+    capi-->>abff: 201 Created {status=DRAFT}
+    Note over abff,abff: Transition campaign (approval-gated when economic)
+    abff->>capi: PATCH /campaigns/{id} {status}
+    capi->>csvc: transition(actor, id, target, bepApprovalRef)
+    csvc->>db: load campaign
+    Note right of csvc: !canTransitionTo(target) → 409<br/>ILLEGAL_TRANSITION target=LIVE &&<br/>isEconomic() && blank bepApprovalRef → 409<br/>MISSING_APPROVAL
+    csvc->>db: UPDATE campaign status
+    csvc->>audit: record(actor, TRANSITION, Campaign, id, before,<br/>after)
+    audit->>db: append hash-chained row (insert-only trigger)
+    capi-->>abff: 200 OK {new status}
+    Note over abff,abff: Add a Drawing (OPEN, inherits programId)
+    abff->>dapi: POST /campaigns/{id}/drawings<br/>{prize, entryWindowStart, entryWindowEnd,<br/>scheduledAt, selectionStrategy, winnersCount,<br/>limits}
+    dapi->>dsvc: create(actor, campaignId, …)
+    dsvc->>db: load campaign (404 if absent)
+    dsvc->>db: INSERT drawing (status=OPEN, inherits programId)
+    dsvc->>audit: record(actor, CREATE, Drawing, id, before=null,<br/>after)
+    dapi-->>abff: 201 Created {status=OPEN}
 ```
 
 - `POST /programs/{id}/campaigns` creates a Campaign as **DRAFT**.
 - `PATCH /campaigns/{id}` transitions it. An illegal move is `409 ILLEGAL_TRANSITION`; a **LIVE** transition
   on an **economic** Campaign (one with a `multiplierRule`) without a `bepApprovalRef` is
-  `409 MISSING_APPROVAL`, mirroring core/earning/redemption's confirm seam.
+  `409 MISSING_APPROVAL`. The internal service checks for a nonblank reference.
+  The Admin BFF sends only `status` and creates campaigns without `multiplierRule`.
+  The independent Earning rule activation controls actual point awards.
 - `POST /campaigns/{id}/drawings` adds an OPEN Drawing (inheriting the Campaign's `programId`).
 - Every admin write is recorded in `campaign_audit_log` — SHA-256 hash-chained + DB-immutable.
 
@@ -279,7 +230,7 @@ dapi --> abff : 201 Created {status=OPEN}
 ## 7. Data & config reference
 
 **Tables** (`loyalty-campaign RDS`): `campaign`, `drawing`, `drawing_entry`, `winner_record` (insert-only),
-`campaign_audit_log` (insert-only), `outbox`, `shedlock`. Flyway `V1__baseline.sql` + `V2__seed_sample.sql`.
+`campaign_audit_log` (insert-only), `outbox`, `shedlock`. V1–V3 create the schema and align the sample program. V4 adds entry limits.
 
 **Config** (`campaign.*`): `topics.{drawing-completed,winner-selected,drawing-void}`, `default-program-id`,
 `default-program-code`, `selection.hmac-secret`, `scheduler.poll-cron`, `outbox.relay-batch-size`.
@@ -300,9 +251,7 @@ dapi --> abff : 201 Created {status=OPEN}
   the `idempotencyKey` is derived from the Saga key (`saga-{sagaId}-drawing-{drawingId}`) so a Saga retry
   replays the same entry rather than duplicating — and read back `entryId` as the adapter's external ref.
   Pinned on the redemption side by `CampaignClientTest`.
-- **`prizeRewardId` on `WinnerSelected`** — null in v1; the prize lives in the Drawing's open `prize` JSON
-  and prize fulfilment is a direct call to `loyalty-redemption` (per the asyncapi note), not driven by the
-  event.
+- `WinnerSelected.prizeRewardId` is null. The drawing stores the prize JSON. Campaign makes no outbound redemption call and Redemption has no winner consumer.
 - **Jackson 2/3 split** — Spring Boot 4's web layer is Jackson 3; the platform pins Jackson 2. Open-JSON DTO
   fields (`multiplierRule`, `targetSegment`, `prize`) are typed `Object` (Map/List trees), not tree nodes —
   the same approach redemption uses.
@@ -313,7 +262,7 @@ dapi --> abff : 201 Created {status=OPEN}
 ## 9. Run & operate
 
 ```bash
-./gradlew test          # 26 unit + 7 Testcontainers IT (Postgres + Kafka)
+./gradlew test          # unit and Testcontainers integration tests (Postgres + Kafka)
 ./gradlew bootRun       # needs Postgres + Kafka
 ```
 

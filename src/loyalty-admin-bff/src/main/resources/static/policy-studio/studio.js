@@ -28,10 +28,31 @@ async function api(path, body, method = body ? "POST" : "GET", submissionKey) {
   if (!response.ok || !data) throw Error(data?.detail || data?.code || "HTTP " + response.status);
   return data;
 }
-function dirty() {
+// A new request or an edit supersedes both results and errors for this preview.
+const previews = new Map();
+async function preview(id, request) {
+  previews.set(id, request);
+  try {
+    const result = await request;
+    if (previews.get(id) === request) return result;
+  } catch (error) {
+    if (previews.get(id) === request) throw error;
+  } finally {
+    if (previews.get(id) === request) previews.delete(id);
+  }
+}
+function clearResults() {
+  if (previews.delete("simulate")) {
+    el("simulate").disabled = el("save").disabled = false;
+    status("Dữ liệu đã thay đổi. Chạy thử lại.");
+  }
+  previews.delete("compare");
   el("comparison").textContent = "";
-  el("submit").disabled = true;
   el("result").textContent = el("summary").textContent = "";
+}
+function dirty() {
+  clearResults();
+  el("submit").disabled = true;
 }
 function reset() {
   context++;
@@ -55,7 +76,7 @@ function reset() {
   draft = initial();
   draw();
   dirty();
-  status("Tải lại dữ liệu cho phiên mới.");
+  status("Phiên đã thay đổi. Tải lại dữ liệu.");
 }
 el("program").oninput = el("token").oninput = reset;
 function groups() {
@@ -147,9 +168,7 @@ action("lookup", async () => {
   const review = trace.evidenceMissing || trace.module?.review;
   status("Phiên bản #" + trace.ruleId + " · " + trace.state + (review ? " · Cần tra soát" : ""), review);
 });
-el("samples").oninput = el("compareModule").onchange = () => {
-  el("comparison").textContent = el("result").textContent = el("summary").textContent = "";
-};
+el("samples").oninput = el("from").oninput = el("to").oninput = el("compareModule").onchange = clearResults;
 action("compare", async () => {
   const policy = read(), samples = JSON.parse(el("samples").value);
   const other = available.find(m => m.digest === el("compareModule").value);
@@ -158,8 +177,10 @@ action("compare", async () => {
     throw Error("Chọn hai phiên bản khác nhau và nhập từ 1 đến 100 mẫu.");
   }
   el("comparison").textContent = "";
-  const [a, b] = await Promise.all([policy.module, other].map(module =>
-    api(base()+"/policies/simulate", {policy:{...policy,module},campaignId:selected?.campaignId,samples})));
+  const reports = await preview("compare", Promise.all([policy.module, other].map(module =>
+    api(base()+"/policies/simulate", {policy:{...policy,module},campaignId:selected?.campaignId,samples}))));
+  if (!reports) return;
+  const [a, b] = reports;
   const points = row => Object.values(row.grants).reduce((x,y) => x + y, 0);
   el("comparison").textContent = pretty(a.samples.map((row,i) => ({
     before:a.modules[i], after:b.modules[i], grantsBefore:row.grants, grantsAfter:b.samples[i].grants,
@@ -171,12 +192,16 @@ action("simulate", async () => {
   el("simulate").disabled = el("save").disabled = true;
   status("Đang mô phỏng…");
   try { await simulate(); }
-  finally { el("simulate").disabled = el("save").disabled = false; }
+  finally {
+    if (!previews.has("simulate")) el("simulate").disabled = el("save").disabled = false;
+  }
 });
 async function simulate() {
   const input = el("mode").value === "samples" ? {samples:JSON.parse(el("samples").value)}
     : {from:instant("from"),to:instant("to")};
-  const report = await api(base()+"/policies/simulate", {policy:read(),campaignId:selected?.campaignId, ...input});
+  const report = await preview("simulate", api(base()+"/policies/simulate",
+    {policy:read(),campaignId:selected?.campaignId, ...input}));
+  if (!report) return;
   el("summary").textContent = report.evaluated + " giao dịch · " + report.totalRedeemable + " điểm đổi thưởng · "
     + report.totalQualifying + " điểm xét hạng · " + report.missing + " thiếu dữ liệu · "
     + report.affectedMembers + " khách chịu tác động"
@@ -201,6 +226,7 @@ el("versions").onchange = () => choose(rules.find(r => r.ruleId === Number(el("v
 let inspections = [], available = [];
 const moduleLabel = item => item.id + " · v" + item.version;
 function showCatalog(items) {
+  clearResults();
   available = items;
   el("comparisons").hidden = items.length < 2;
   el("compareModule").replaceChildren(...items.map(item => new Option(moduleLabel(item), item.digest)));
@@ -279,11 +305,13 @@ action("submit", async () => {
 });
 let upgrade;
 function clearUpgrade() {
+  previews.delete("previewUpgrade");
   upgrade = null;
   el("sendUpgrade").disabled = true;
   el("impact").textContent = "";
 }
 function clearDependencies() {
+  previews.delete("findFact");
   clearUpgrade();
   el("dependencies").replaceChildren();
   el("replacement").value = el("factSummary").textContent = "";
@@ -294,26 +322,30 @@ action("findFact", async () => {
   clearDependencies();
   const name = el("factName").value.trim(), version = el("factVersion").valueAsNumber;
   if (!name || !Number.isInteger(version) || version < 1) throw Error("Nhập tên và phiên bản dữ kiện.");
-  const items = await api(base()+"/policies/dependencies?fact="+encodeURIComponent(name)+"&version="+version);
+  const items = await preview("findFact", api(base()+"/policies/dependencies?fact="+encodeURIComponent(name)+"&version="+version));
+  if (!items) return;
   for (const item of items) {
     const key = JSON.stringify({ruleId:item.ruleId,version:item.version});
     el("dependencies").add(new Option("#"+item.ruleId+" · v"+item.version+" · "+item.status,key));
   }
   el("factSummary").textContent = items.length + " chính sách phụ thuộc.";
-  if (items.length) el("replacement").value = pretty({...items[0].fact,version:version+1});
+  if (items.length && !el("replacement").value) el("replacement").value = pretty({...items[0].fact,version:version+1});
 });
 action("previewUpgrade", async () => {
   clearUpgrade();
   const rules = Array.from(el("dependencies").selectedOptions, opt => JSON.parse(opt.value));
   if (!rules.length) throw Error("Chọn ít nhất một chính sách.");
-  upgrade = await api(base()+"/policies/upgrades", {rules,previousVersion:el("factVersion").valueAsNumber,
-    replacement:JSON.parse(el("replacement").value)});
+  const plan = await preview("previewUpgrade", api(base()+"/policies/upgrades", {
+    rules,previousVersion:el("factVersion").valueAsNumber,replacement:JSON.parse(el("replacement").value)}));
+  if (!plan) return;
+  upgrade = plan;
   el("impact").textContent = pretty(upgrade);
   el("sendUpgrade").disabled = false;
 });
 action("sendUpgrade", async () => {
-  const pending = await api(base()+"/policies/upgrades/"+upgrade.upgradeId+"/submit", {});
-  el("sendUpgrade").disabled = true;
+  const plan = upgrade;
+  const pending = await api(base()+"/policies/upgrades/"+plan.upgradeId+"/submit", {});
+  if (plan === upgrade) el("sendUpgrade").disabled = true;
   status("Đã gửi hồ sơ nâng cấp #" + pending.requestId);
 });
 

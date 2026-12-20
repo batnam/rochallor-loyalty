@@ -12,7 +12,7 @@ FROM eclipse-temurin:25-jdk AS build
 WORKDIR /app
 
 # Copy the Gradle wrapper + build scripts first so the dependency layer caches
-# independently of source changes. The cache mount on ~/.gradle is shared across
+# independently of source changes. The locked Gradle cache is reused across
 # all service builds, so the Gradle distribution + dependencies download once.
 COPY gradlew gradlew.bat settings.gradle.kts build.gradle.kts gradle.properties ./
 COPY gradle ./gradle
@@ -24,7 +24,7 @@ COPY . .
 # --no-watch-fs: Gradle's native file-system watching fails to initialise inside the build
 # container on some hosts (overlay FS / WSL2), throwing "Cannot create service ... FileWatchingFilter".
 # It is useless for a one-shot image build anyway.
-RUN --mount=type=cache,target=/root/.gradle \
+RUN --mount=type=cache,target=/root/.gradle,sharing=locked \
     ./gradlew bootJar --no-daemon --no-watch-fs -x test \
  && JAR="$(ls build/libs/*.jar | grep -v -- '-plain.jar' | head -n1)" \
  && cp "$JAR" /app/app.jar

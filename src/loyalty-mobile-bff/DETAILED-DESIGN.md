@@ -18,10 +18,9 @@ backend services, composed into the shape the app renders:
 | `loyalty-redemption` | eligible reward catalogue, reward detail, two-phase redemption (submit + poll) |
 | `loyalty-campaign` | live campaigns, the member's sweepstakes entries + winner status |
 
-Its whole job is **aggregation + translation**: take the `customerId` the request carries, call the
-right upstream(s), and map upstream shapes/errors to the customer contract. It does **no token handling
-at all** — the gateway Authentication Service has already verified the customer token and injected the
-identity (see §2).
+In protected mode `BankAccess` verifies the customer's bearer with bank IAM. Core
+maps the external identity to a customer key and resolves the requested membership.
+The compatibility API takes a numeric CIF from local fixtures.
 
 ---
 
@@ -41,12 +40,16 @@ because it *has* no data.
 
 ## 2. Customer identity and program access
 
-A protected deployment accepts the five v2 operations documented in the
+A protected deployment accepts the seven v2 operations documented in the
 [Mobile OpenAPI](../../docs/openapi/loyalty-mobile-bff.yaml). Supply one source and one
 external customer ID header. The BFF checks the verified principal and program set.
 A missing credential fails with 401. Mismatched identifiers or another program fail
 with 403. Enrollment registers the identity. Other reads use lookup, then resolve the
 membership for the program. Account and reward authorization remain with Redemption.
+
+The seven operations cover opt-in, opt-out, balance, transactions, eligible rewards,
+redemption and status. Opt-out uses an existing identity and program membership.
+Rejoining requires current terms. After bank closure Core also requires fresh verification.
 
 The unprotected local compatibility stack accepts a numeric CIF as a query parameter
 or in the v1 body. A member key comes from Core and may differ from the customer key.
@@ -56,59 +59,53 @@ or in the v1 body. A member key comes from Core and may differ from the customer
 Core returns the member projection, expiry or ledger page for the resolved membership.
 The BFF preserves pagination. The diagram illustrates the protected v2 balance path.
 
-<p align="center">
-  <img src="images/mobile-bff-dd-seq-read.svg" alt="Identity resolution and aggregated read sequence">
-</p>
-
-```plantuml
-@startuml mobile-bff-dd-seq-read
-hide footbox
-skinparam backgroundColor white
-skinparam shadowing false
-skinparam defaultFontName SansSerif
-skinparam defaultFontSize 13
-skinparam titleFontSize 19
-skinparam titleFontColor #102F47
-skinparam sequence {
-  ArrowColor #156A78
-  LifeLineBorderColor #92A8B0
-  ParticipantBackgroundColor #EDF7F6
-  ParticipantBorderColor #337B7B
-  ParticipantFontColor #15394C
-  ParticipantFontStyle bold
-  GroupHeaderFontColor #173450
-  GroupBackgroundColor #F3F6FA
-}
-title Customer identity and program-scoped balance
-actor Customer
-participant "Mobile BFF" as Mobile
-participant "Bank IAM" as IAM
-participant Core
-Customer -> Mobile : GET /v2/me/programs/{programId}/balance
-Mobile -> IAM : Check bearer credential in protected mode
-IAM --> Mobile : Customer pair and allowed programs
-Mobile -> Mobile : Verify both headers and program
-Mobile -> Core : Look up source and external ID
-Core --> Mobile : Internal customer key
-Mobile -> Core : Resolve program membership
-Core --> Mobile : Member ID
-Mobile -> Core : Read member projection for program
-Core --> Mobile : Booked points, available points and tier
-Mobile --> Customer : Balance for authorized program
-@enduml
+```mermaid
+sequenceDiagram
+    actor Customer as Customer
+    participant Mobile as Mobile BFF
+    participant IAM as Bank IAM
+    participant Core as Core
+    Customer->>Mobile: GET /v2/me/programs/{programId}/balance
+    Mobile->>IAM: Check bearer credential in protected mode
+    IAM-->>Mobile: Customer pair and allowed programs
+    Mobile->>Mobile: Verify both headers and program
+    Mobile->>Core: Look up source and external ID
+    Core-->>Mobile: Internal customer key
+    Mobile->>Core: Resolve program membership
+    Core-->>Mobile: Member ID
+    Mobile->>Core: Read member projection for program
+    Core-->>Mobile: Booked points, available points and tier
+    Mobile-->>Customer: Balance for authorized program
 ```
 
-```
-GET /me/programs/{id}/balance?customerId=42   (token already verified by the Auth Service)
-  ├─ gateway / Auth Service: verify token, inject customerId, strip prefix
-  ├─ ProgramController: @RequestParam long customerId   (400 if absent — no 401 here)
-  ├─ CoreClient: member lookup → core GET /members/{memberId}/programs/{id}/projection
-  └─ 200 Balance (pass-through)
+```mermaid
+sequenceDiagram
+    participant Gateway
+    participant Controller as ProgramController
+    participant Client as CoreClient
+    participant Core
+    Gateway->>Controller: GET /me/programs/{id}/balance with verified customer ID
+    alt Missing customerId on legacy route
+        Controller-->>Gateway: 400
+    else Identified customer
+        Controller->>Client: Resolve the member
+        Client->>Core: GET /members/{memberId}/programs/{id}/projection
+        Core-->>Client: Balance projection
+        Client-->>Controller: Balance
+        Controller-->>Gateway: 200
+    end
 ```
 
 ---
 
 ## 4. The redemption flow
+
+Read `GET /v2/me/programs/{programId}/rewards` first. Display the point cost and
+send the confirmed `rewardRevision` on `POST /v2/redemptions`. Omitting the revision
+selects version 1. On `409 QUOTE_CHANGED` refresh the catalogue, reconfirm and obtain
+fresh step-up evidence for protected cashback. If a response was lost, retry with
+the original key and terms to recover the accepted order.
+
 
 Forward the requested program, reward and target account together with the idempotency key
 and step-up proof. Resolve the customer and program-specific member IDs first. For a 202
@@ -116,63 +113,41 @@ response poll the existing redemption. On v2, the status route includes the prog
 requires ownership. The BFF maps `RECONCILING` to `PENDING`, `COMMITTED` to `COMPLETED`
 and `RELEASED` to `FAILED`.
 
-<p align="center">
-  <img src="images/mobile-bff-dd-seq-redeem.svg" alt="Two-phase redemption submit and poll sequence">
-</p>
-
-```plantuml
-@startuml mobile-bff-dd-seq-redeem
-hide footbox
-skinparam backgroundColor white
-skinparam shadowing false
-skinparam defaultFontName SansSerif
-skinparam defaultFontSize 13
-skinparam titleFontSize 19
-skinparam titleFontColor #102F47
-skinparam sequence {
-  ArrowColor #156A78
-  LifeLineBorderColor #92A8B0
-  ParticipantBackgroundColor #EDF7F6
-  ParticipantBorderColor #337B7B
-  ParticipantFontColor #15394C
-  ParticipantFontStyle bold
-  GroupHeaderFontColor #173450
-  GroupBackgroundColor #F3F6FA
-}
-title Submit a protected redemption and check status
-actor Customer
-participant "Mobile BFF" as Mobile
-participant Core
-participant Redemption
-Customer -> Mobile : POST /v2/redemptions with key and proof
-Mobile -> Mobile : Match identity and program
-Mobile -> Core : Resolve customer and member keys
-Mobile -> Redemption : Submit with original idempotency key
-alt Synchronous commitment
-  Redemption --> Mobile : COMMITTED
-  Mobile --> Customer : 200 COMPLETED
-else Bank result still unknown
-  Redemption --> Mobile : RECONCILING
-  Mobile --> Customer : 202 PENDING
-  Customer -> Mobile : GET /v2/me/programs/{programId}/redemptions/{id}
-  Mobile -> Redemption : Read status
-  Mobile -> Mobile : Check membership and ownership
-  Mobile --> Customer : Current customer-visible result
-else Voucher awaiting partner
-  Redemption --> Mobile : FULFILLING
-  Mobile --> Customer : 202 FULFILLING
-end
-@enduml
+```mermaid
+sequenceDiagram
+    actor Customer as Customer
+    participant Mobile as Mobile BFF
+    participant Core as Core
+    participant Redemption as Redemption
+    Customer->>Mobile: POST /v2/redemptions with key and proof
+    Mobile->>Mobile: Match identity and program
+    Mobile->>Core: Resolve customer and member keys
+    Mobile->>Redemption: Submit with original idempotency key
+    alt Synchronous commitment
+        Redemption-->>Mobile: COMMITTED
+        Mobile-->>Customer: 200 COMPLETED
+    else Bank result still unknown
+        Redemption-->>Mobile: RECONCILING
+        Mobile-->>Customer: 202 PENDING
+        Customer->>Mobile: GET /v2/me/programs/{programId}/redemptions/{id}
+        Mobile->>Redemption: Read status
+        Mobile->>Mobile: Check membership and ownership
+        Mobile-->>Customer: Current customer-visible result
+    else Voucher awaiting partner
+        Redemption-->>Mobile: FULFILLING
+        Mobile-->>Customer: 202 FULFILLING
+    end
 ```
 
-```
-POST /redemptions {customerId, accountNumber, programId, rewardId}  (Idempotency-Key, X-Step-Up-Token?)
-  ├─ RewardController: customerId from body
-  ├─ RedemptionClient → redemption POST /redemptions {memberId, customerId, accountNumber, ...}  (Idempotency-Key forwarded)
-  │     ├─ 200 COMMITTED → mapStatus → COMPLETED → 200
-  │     ├─ 202 FULFILLING → 202  (app polls GET /redemptions/{id})
-  │     └─ 4xx {code}  → UpstreamErrorHandler → same status + code
-  └─ (poll) GET /redemptions/{id} → mapStatus → 200 {status, externalRef}
+```mermaid
+flowchart TD
+    A["POST /redemptions with idempotency key"] --> B["RewardController resolves member and proof"]
+    B --> C["RedemptionClient forwards order and key"]
+    C --> D{"Service result"}
+    D -->|COMMITTED| E["200 COMPLETED"]
+    D -->|Pending| F["202 · Poll GET /redemptions/{id}"]
+    F --> G["200 · Mapped status and external reference"]
+    D -->|4xx| H["Preserve status and error code"]
 ```
 
 The **status mapping** is the only domain logic the BFF carries; it is unit-tested independent of HTTP
@@ -182,49 +157,32 @@ The **status mapping** is the only domain logic the BFF carries; it is unit-test
 
 ## 5. Campaigns & sweepstakes
 
-Two reads from `loyalty-campaign`: the **live** campaigns a member is eligible for (the BFF fixes
+The local v1 surface provides two reads from `loyalty-campaign`, the **live** campaigns a member is eligible for (the BFF fixes
 `status=LIVE` upstream), and the member's own sweepstakes **entries** + winner status. Entering a
 sweepstakes is *not* here — it is a `POST /redemptions` with a sweepstakes-entry reward (§4), so the
 campaign surface is read-only.
 
-<p align="center">
-  <img src="images/mobile-bff-dd-seq-campaigns.svg" alt="Live campaigns and sweepstakes entries sequence">
-</p>
-
-```plantuml
-@startuml mobile-bff-dd-seq-campaigns
-title loyalty-mobile-bff — Campaigns & sweepstakes (read-only)
-
-actor       app    as "RDB Mobile App"
-participant ctl    as "CampaignController"
-participant client as "CampaignClient"
-participant camp   as "loyalty-campaign"
-
-== Live campaigns ==
-app -> ctl : GET /me/programs/{id}/campaigns
-activate ctl
-ctl -> client : listLiveCampaigns(programId)
-client -> camp : GET /programs/{id}/campaigns?status=LIVE
-camp --> client : [CampaignSummary]
-client --> ctl : [CampaignSummary]
-ctl --> app : 200 OK [campaigns]
-deactivate ctl
-
-== My sweepstakes entries ==
-app -> ctl : GET /me/programs/{id}/drawing-entries?customerId=42
-activate ctl
-ctl -> client : listMyDrawingEntries(customerId, programId)
-client -> camp : GET /members/{memberId}/programs/{id}/drawing-entries\n(memberId from Core lookup)
-camp --> client : [DrawingEntry {drawingId, isWinner, drawnAt}]
-client --> ctl : [DrawingEntry]
-ctl --> app : 200 OK [entries]
-deactivate ctl
-
-note over app, camp
-  Entering a sweepstakes is performed via POST /redemptions with a
-  sweepstakes-entry reward (Arch §4.6.5), not on this surface.
-end note
-@enduml
+```mermaid
+sequenceDiagram
+    actor app as RDB Mobile App
+    participant ctl as CampaignController
+    participant client as CampaignClient
+    participant camp as loyalty-campaign
+    Note over app,camp: Live campaigns
+    app->>ctl: GET /me/programs/{id}/campaigns
+    ctl->>client: listLiveCampaigns(programId)
+    client->>camp: GET /programs/{id}/campaigns?status=LIVE
+    camp-->>client: [CampaignSummary]
+    client-->>ctl: [CampaignSummary]
+    ctl-->>app: 200 OK [campaigns]
+    Note over app,app: My sweepstakes entries
+    app->>ctl: GET /me/programs/{id}/drawing-entries?customerId=42
+    ctl->>client: listMyDrawingEntries(customerId, programId)
+    client->>camp: GET<br/>/members/{memberId}/programs/{id}/drawing-entries<br/>(memberId from Core lookup)
+    camp-->>client: [DrawingEntry {drawingId, isWinner, drawnAt}]
+    client-->>ctl: [DrawingEntry]
+    ctl-->>app: 200 OK [entries]
+    Note over app,camp: Entering a sweepstakes is performed via POST<br/>/redemptions with a sweepstakes-entry reward<br/>(Arch §4.6.5), not on this surface.
 ```
 
 ---
@@ -232,7 +190,7 @@ end note
 ## 6. Error translation
 
 Every outbound `RestClient` registers
-[`UpstreamErrorHandler`](src/main/java/io/github/batnam/loyalty/mobilebff/client/UpstreamErrorHandler.java) via
+[`UpstreamErrorHandler`](https://github.com/batnam/rochallor-loyalty/blob/main/src/loyalty-mobile-bff/src/main/java/io/github/batnam/loyalty/mobilebff/client/UpstreamErrorHandler.java) via
 `defaultStatusHandler(HttpStatusCode::isError, …)`. On an upstream `4xx/5xx` it reads the RFC-7807 body,
 lifts the `code` + `detail`, and throws a `BffException` carrying the **same status** — so a redemption
 `409 INSUFFICIENT_BALANCE` surfaces at the edge as `409 {code: INSUFFICIENT_BALANCE}`, never a blanket
@@ -262,7 +220,7 @@ mapping and the profile suite for real ownership and status checks against Core.
 ## 9. Run & operate
 
 ```bash
-./gradlew test     # 10 tests: 6 WireMock IT (all upstreams stubbed) + 4 unit (status mapping)
+./gradlew test     # WireMock integration tests and unit tests for response mapping
 ./gradlew bootRun  # needs core ($CORE_BASE_URL), redemption ($REDEMPTION_BASE_URL), campaign ($CAMPAIGN_BASE_URL)
 ```
 

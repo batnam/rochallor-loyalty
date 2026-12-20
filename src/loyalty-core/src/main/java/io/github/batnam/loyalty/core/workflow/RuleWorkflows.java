@@ -27,6 +27,8 @@ public class RuleWorkflows {
     private final int alertSeconds;
     @Value("${bank.workflow.allow-coordination:false}")
     private boolean coordination;
+    @Value("${bank.workflow.observe-program:0}")
+    private long observeProgram;
 
     public RuleWorkflows(JdbcTemplate db, AuditLogWriter audit, @Value("${bank.id:local}") String bank,
                          @Value("${bank.workflow.key:}") String key,
@@ -63,18 +65,22 @@ public class RuleWorkflows {
 
     public void enqueue(ApprovalRequest request) {
         if (!"RULE_ACTIVATION".equals(request.getRequestType())) return;
-        db.query("""
+        var routes = db.query("""
                 select mode,owner,definition_version from rule_workflow_route
-                 where bank=? and program_id=? and mode<>'OFF' for share
-                """, rs -> {
-            if ("PAUSED".equals(rs.getString(1)) || key.isBlank() && "COORDINATE".equals(rs.getString(1)))
-                throw CoreException.conflict("WORKFLOW_PAUSED", "new proposals paused");
-            db.update("""
-                    insert into rule_workflow(request_id,bank,program_id,mode,owner,definition_id,definition_version)
-                    values(?,?,?,?,?,'loyalty-rule',?)
-                    """, request.getApprovalRequestId(), bank, request.getProgramId(),
-                    rs.getString(1), rs.getString(2), rs.getInt(3));
-        }, bank, request.getProgramId());
+                 where bank=? and program_id=? for share
+                """, (rs, n) -> new Route(Mode.valueOf(rs.getString(1)), Owner.valueOf(rs.getString(2)),
+                rs.getInt(3)), bank, request.getProgramId());
+        if (routes.isEmpty() && request.getProgramId() != observeProgram) return;
+        // A saved route (including OFF) overrides the local Compose default.
+        Route route = routes.isEmpty() ? new Route(Mode.OBSERVE, Owner.ROCHALLOR, 1) : routes.getFirst();
+        if (route.mode() == Mode.OFF) return;
+        if (route.mode() == Mode.PAUSED || key.isBlank() && route.mode() == Mode.COORDINATE)
+            throw CoreException.conflict("WORKFLOW_PAUSED", "new proposals paused");
+        db.update("""
+                insert into rule_workflow(request_id,bank,program_id,mode,owner,definition_id,definition_version)
+                values(?,?,?,?,?,'loyalty-rule',?)
+                """, request.getApprovalRequestId(), bank, request.getProgramId(),
+                route.mode().name(), route.owner().name(), route.version());
     }
 
     public Case get(long program, long request) {

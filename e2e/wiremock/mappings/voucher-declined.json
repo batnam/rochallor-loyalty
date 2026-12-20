@@ -1,0 +1,13 @@
+{
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPath": "/provision",
+    "bodyPatterns": [{"matchesJsonPath": "$[?(@.sku == 'E2E-DECLINED')]"}]
+  },
+  "response": {
+    "status": 202,
+    "headers": {"Content-Type": "application/json"},
+    "jsonBody": {"externalRef": "VPREF-DECLINED"}
+  }
+}

@@ -2,11 +2,11 @@
 
 | Field | Value |
 |---|---|
-| Version | 0.1 — Initial Draft |
-| Status | DRAFT |
-| Last updated | 2026-12-19 |
+| Platform version | 1.0.0 |
+| Status | Reference design and lab implementation |
+| Last updated | 2026-12-20 |
 | Author | Nam Vu |
-| Companion doc | [`docs/enterprise-architect.md`](../enterprise-architect.md) §11.3 |
+| Companion doc | [`docs/enterprise-architect.md`](../enterprise-architect.md) §10.3 |
 | Preceding view | [`level-2-containers.md`](level-2-containers.md) |
 | Glossary | [`CONTEXT.md`](../domain-context.md) |
 
@@ -26,7 +26,7 @@ It zooms inside the single `loyalty-core` rectangle drawn at [L2 §3.1](level-2-
 
 **In scope:**
 
-- The application-level components inside `loyalty-core` (Java 21 + Spring Boot 4 modules / packages).
+- The application-level components inside `loyalty-core` (Java 25 + Spring Boot 4 modules / packages).
 - The tables in `loyalty-core RDS` that each component owns or projects.
 - Internal sync collaboration on the request-response write path (e.g. `reserve()` → balance check → reservation row insert).
 - Background jobs that run inside the same deployable (Expiry Job, Reservation TTL Sweeper).
@@ -34,10 +34,10 @@ It zooms inside the single `loyalty-core` rectangle drawn at [L2 §3.1](level-2-
 
 **Out of scope (deliberately):**
 
-- Inter-service mechanism — REST URIs, payload shapes, Kafka topic schemas. Those live in the OpenAPI / AsyncAPI catalogues per [`Digital-Loyalty-Arch.md`](../enterprise-architect.md) §11.4 and are summarised on the L2 edges.
+- Inter-service mechanism — REST URIs, payload shapes, Kafka topic schemas. Those live in the OpenAPI / AsyncAPI catalogues per [Enterprise architecture](../enterprise-architect.md) §10.4 and are summarised on the L2 edges.
 - Other services' internals — `loyalty-earning`'s Rule Engine, `loyalty-redemption`'s Saga Orchestrator, etc. Each has its own L3 file.
-- Detailed DDL — column types, indexes, partitioning strategy. See §11.4 Data Catalogue (planned).
-- Deployment topology — node groups, replica counts, HPA policies. See [`Digital-Loyalty-Arch.md`](../enterprise-architect.md) §6.2.
+- For table definitions, keys, indexes and migration order, see the [data catalogue](../supporting-artifacts/data-catalogue.md).
+- Deployment topology — node groups, replica counts, HPA policies. See [Enterprise architecture](../enterprise-architect.md) §6.2.
 - The `loyalty-core RDS` Multi-AZ standby and cross-region replica — drawn as one logical box; HA detail belongs to deployment view.
 
 ---
@@ -56,315 +56,192 @@ It zooms inside the single `loyalty-core` rectangle drawn at [L2 §3.1](level-2-
 
 | Shape | Meaning |
 |---|---|
-| Filled dark-blue rectangle | **Application component** — a Spring Boot module/package inside the `loyalty-core` deployable. Not independently deployable. |
-| Filled slate rectangle | **Database table** in `loyalty-core RDS` (Postgres). Owned by exactly one writer component (P5). |
-| Filled mid-grey rectangle | **External actor** (sibling Loyalty service or shared infra) — drawn for boundary clarity; detail is at L2. |
-| Dashed rectangle (`loyalty-core`) | The service boundary. |
+| Blue outline | **Application component** — a Spring Boot module/package inside the `loyalty-core` deployable. Not independently deployable. |
+| Purple outline | **Database table** in `loyalty-core RDS` (Postgres). Owned by exactly one writer component (P5). |
+| Grey outline | **External actor** (sibling Loyalty service or shared infra) — drawn for boundary clarity; detail is at L2. |
+| Named boundary (`loyalty-core`) | The service boundary. |
 
 **Conventions:**
 
 - A solid arrow `A → B` means *A calls B in-process* (Spring bean call) or *A writes B* (component → table).
-- A dashed arrow `A ⇢ B` means *A publishes to B via the Outbox Relay* (asynchronous, eventually-consistent).
-- Components inside the dashed `loyalty-core` boundary share a **single JVM, single connection pool, and single transactional context**. Cross-component calls do not cross a network — they are method calls.
+- Topic labels identify Kafka publications and subscriptions. A dashed line shows an indirect dependency.
+- Components inside the named `loyalty-core` boundary share a **single JVM, single connection pool, and single transactional context**. Cross-component calls do not cross a network — they are method calls.
 - Every Ledger write happens **inside the same DB transaction** as the projection update it implies (single-writer invariant, [§7.4 of Arch doc](../enterprise-architect.md#74-fraud-audit)).
 
 ---
 
 ## 3. The Diagrams
 
+The static view shows the reference topology. See the [service guide](../services/loyalty-core.md) and the component inventory in §4 for the current implementation.
+
+
 ### 3.1 Static Topology
 
 Inventory only — what components exist, which tables each one owns, and which sibling services they expose APIs to. No verbs on the edges yet (those are in §3.2 / §3.3).
 
-<p align="center">
-  <img src="../images/level-3-loyalty-core.svg" alt="">
-</p>
-
-```plantuml
-@startuml level-3-loyalty-core
-title C4 Level 3 — loyalty-core — Static Topology
-
-skinparam shadowing false
-skinparam defaultTextAlignment center
-skinparam nodesep 28
-skinparam ranksep 45
-
-skinparam rectangle {
-    roundCorner<<svc>>          20
-    BorderStyle<<svc>>          dashed
-    BackgroundColor<<svc>>      #f0f7ff
-    BorderColor<<svc>>          #0b4884
-
-    BackgroundColor<<component>> #0b4884
-    FontColor<<component>>       #ffffff
-    BorderColor<<component>>     #073661
-
-    BackgroundColor<<data>>      #5d7a99
-    FontColor<<data>>            #ffffff
-    BorderColor<<data>>          #3d5470
-
-    BackgroundColor<<ext>>       #b0bec5
-    FontColor<<ext>>             #000000
-    BorderColor<<ext>>           #78909c
-}
-
-skinparam package {
-    BackgroundColor #fafafa
-    BorderColor     #9e9e9e
-    FontStyle       italic
-}
-
-' External neighbours (re-exposed from L2)
-rectangle "loyalty-mobile-bff" <<ext>> as mbff
-rectangle "loyalty-admin-bff"  <<ext>> as abff
-rectangle "loyalty-earning"    <<ext>> as earn
-rectangle "loyalty-redemption" <<ext>> as redm
-rectangle "Shared MSK Kafka"   <<ext>> as msk
-
-' loyalty-core boundary
-rectangle "**loyalty-core**" <<svc>> {
-
-  package "Inbound API" {
-    rectangle "REST API Layer"        <<component>> as api
-  }
-
-  package "Application Components" {
-    rectangle "Membership Aggregate"  <<component>> as memb
-    rectangle "Tier Projection"       <<component>> as tier
-    rectangle "Ledger Service (Write)" <<component>> as lwrite
-    rectangle "Balance Projection"    <<component>> as bproj
-    rectangle "Reservation Manager"   <<component>> as resv
-    rectangle "Cohort Projection"     <<component>> as cohort
-    rectangle "Approval Request Store" <<component>> as adj
-    rectangle "Audit Log Writer"      <<component>> as audit
-  }
-
-  package "Background Jobs" {
-    rectangle "Expiry Job"            <<component>> as expj
-    rectangle "Reservation TTL Sweeper" <<component>> as sweep
-  }
-
-  package "Outbound" {
-    rectangle "Outbox Relay"          <<component>> as relay
-    rectangle "Member-Lifecycle Consumer" <<component>> as lifecycle
-  }
-
-  package "Data Tier (loyalty-core RDS)" {
-    rectangle "member"               <<data>> as t_member
-    rectangle "point_ledger"         <<data>> as t_ledger
-    rectangle "point_reservation"    <<data>> as t_resv
-    rectangle "point_cohort"         <<data>> as t_cohort
-    rectangle "approval_request"     <<data>> as t_adj
-    rectangle "core_audit_log"       <<data>> as t_audit
-    rectangle "outbox"               <<data>> as t_outbox
-  }
-}
-
-' Inbound edges
-mbff --> api
-abff --> api
-earn --> api
-redm --> api
-
-' API → components
-api --> memb
-api --> lwrite
-api --> resv
-api --> adj
-
-' Component → table ownership (single-writer per table)
-memb     --> t_member
-tier     --> t_member
-lwrite   --> t_ledger
-bproj    --> t_member
-resv     --> t_resv
-cohort   --> t_cohort
-adj      --> t_adj
-audit    --> t_audit
-relay    --> t_outbox
-
-' Component-to-component (in-process; verbs in §3.2)
-lwrite -[hidden]- bproj
-lwrite -[hidden]- cohort
-resv   -[hidden]- lwrite
-expj   -[hidden]- lwrite
-sweep  -[hidden]- resv
-
-' Outbound to MSK
-relay     --> msk
-lifecycle <-- msk
-
-' Hidden alignment hints
-mbff   -[hidden]- abff
-abff   -[hidden]- earn
-earn   -[hidden]- redm
-
-@enduml
+```mermaid
+flowchart TB
+    n_mbff["loyalty-mobile-bff"]
+    n_abff["loyalty-admin-bff"]
+    n_earn["loyalty-earning"]
+    n_redm["loyalty-redemption"]
+    n_msk["Shared MSK Kafka"]
+    n_iam["Bank IAM"]
+    n_provider["Rochallor Engine<br/>or bank BPM gateway"]
+    subgraph section1["loyalty-core"]
+        subgraph section2["Inbound API"]
+            n_api["REST API Layer"]
+        end
+        subgraph section3["Application Components"]
+            n_memb["Membership Aggregate"]
+            n_tier["Tier Projection"]
+            n_lwrite["Ledger Service (Write)"]
+            n_bproj["Balance Projection"]
+            n_resv["Reservation Manager"]
+            n_cohort["Cohort Projection"]
+            n_adj["Approval Requests"]
+            n_workflow["Rule Workflows<br/>and relay"]
+            n_audit["Audit Log Writer"]
+        end
+        subgraph section4["Background Jobs"]
+            n_expj["Expiry Job"]
+            n_sweep["Reservation TTL Sweeper"]
+        end
+        subgraph section5["Outbound"]
+            n_relay["Outbox Relay"]
+            n_lifecycle["Lifecycle, refund and<br/>fraud consumers"]
+        end
+        subgraph section6["Data Tier (loyalty-core RDS)"]
+            n_t_member[("member")]
+            n_t_ledger[("point_ledger")]
+            n_t_resv[("point_reservation")]
+            n_t_cohort[("point_cohort")]
+            n_t_adj[("approval_request")]
+            n_t_workflow[("rule_workflow<br/>rule_workflow_route")]
+            n_t_audit[("core_audit_log")]
+            n_t_outbox[("outbox")]
+        end
+    end
+    n_mbff --> n_api
+    n_abff --> n_api
+    n_earn --> n_api
+    n_redm --> n_api
+    n_api --> n_memb
+    n_api --> n_lwrite
+    n_api --> n_resv
+    n_api --> n_adj
+    n_memb --> n_t_member
+    n_tier --> n_t_member
+    n_lwrite --> n_t_ledger
+    n_bproj --> n_t_member
+    n_resv --> n_t_resv
+    n_cohort --> n_t_cohort
+    n_adj --> n_t_adj
+    n_adj -->|"verify proof"| n_iam
+    n_adj -->|"rule proposals"| n_workflow
+    n_workflow --> n_t_workflow
+    n_workflow -->|"WorkflowEngine port"| n_adapter["RochallorEngineAdapter"]
+    n_adapter -->|"REST · inspect and signal"| n_provider
+    class n_adapter service
+    n_audit --> n_t_audit
+    n_relay --> n_t_outbox
+    n_relay --> n_msk
+    n_msk --> n_lifecycle
+    classDef external fill:#181E281C,stroke:#8491A2,stroke-width:2px
+    class n_mbff,n_abff,n_earn,n_redm,n_msk,n_iam,n_provider external
+    classDef service fill:#00164022,stroke:#2684CA,stroke-width:2px
+    class n_api,n_memb,n_tier,n_lwrite,n_bproj,n_resv,n_cohort,n_adj,n_workflow,n_audit,n_expj,n_sweep,n_relay,n_lifecycle service
+    classDef storage fill:#26084720,stroke:#9271C6,stroke-width:2px
+    class n_t_member,n_t_ledger,n_t_resv,n_t_cohort,n_t_adj,n_t_workflow,n_t_audit,n_t_outbox storage
 ```
 
 ### 3.2 Request-Driven Write Path
 
-The hottest path in the platform: `loyalty-redemption` calling `loyalty-core` to **reserve** then **commit** a redemption. Every numbered step runs inside a single Postgres transaction unless explicitly noted. This view is layered top-down: caller → API → orchestrating component → ledger write → projection updates → outbox.
+The hottest path in the platform: `loyalty-redemption` calling `loyalty-core` to **reserve** then **commit** a redemption. Reservation and commit run in separate local transactions. The outbox relay runs after commit. This view is layered top-down: caller → API → orchestrating component → ledger write → projection updates → outbox.
 
-<p align="center">
-  <img src="../images/level-3-loyalty-core-write-path.svg" alt="">
-</p>
-
-```plantuml
-@startuml level-3-loyalty-core-write-path
-title C4 Level 3 — loyalty-core — Redemption commit() write path
-
-skinparam sequence {
-  ArrowColor       #073661
-  LifeLineBorderColor #073661
-  ParticipantBorderColor #073661
-  ParticipantBackgroundColor #e8f0fe
-  ParticipantFontColor #073661
-}
-
-participant "loyalty-redemption" as redm
-participant "REST API Layer" as api
-participant "Reservation Manager" as resv
-participant "Ledger Service (Write)" as lwrite
-participant "Balance Projection" as bproj
-participant "Cohort Projection" as cohort
-participant "Outbox Relay" as relay
-database  "loyalty-core RDS\n(single txn)" as db
-queue     "loyalty.ledger.*" as msk
-
-== Phase 1 — reserve() (already happened earlier) ==
-note over redm, resv
-  Reservation row already exists in HELD state
-  with idempotency key from the redemption Saga.
-end note
-
-== Phase 2 — commit(reservationId, externalRef) ==
-
-redm -> api : POST /reservations/{id}/commit\n{externalRef, idempotencyKey}
-activate api
-api -> resv : commit(reservationId, externalRef, idempKey)
-activate resv
-
-resv -> db : BEGIN TX
-resv -> resv : Load reservation row\n(SELECT … FOR UPDATE)
-note right
-  Reject if status ≠ HELD
-  (idempotent replay: if COMMITTED
-   with same idempKey → return success)
-end note
-
-resv -> lwrite : appendRedeemedEntry(\n  memberId, programId,\n  redeemable_delta = −N,\n  qualifying_delta = 0,\n  sourceRef = reservationId,\n  entryType = Redeemed)
-activate lwrite
-
-lwrite -> lwrite : Check (sourceRef, entryType)\nuniqueness — silent no-op on replay
-lwrite -> db : INSERT point_ledger
-lwrite -> bproj : applyDelta(memberId, redeemable=−N, qualifying=0)
-activate bproj
-bproj -> db : UPDATE member\nSET redeemable_balance =\n redeemable_balance − N
-deactivate bproj
-
-lwrite -> cohort : consumeFIFO(memberId, N)
-activate cohort
-cohort -> db : UPDATE point_cohort\nSET consumed_amount += k\nfor oldest unexpired cohorts
-deactivate cohort
-
-lwrite --> resv : ledgerEntryId
-deactivate lwrite
-
-resv -> db : UPDATE point_reservation\nSET status = COMMITTED,\n    external_ref = externalRef
-resv -> relay : enqueueEvent(\n  RedemptionCommitted,\n  payload)
-activate relay
-relay -> db : INSERT outbox\n(eventType, payload, status=PENDING)
-deactivate relay
-
-resv -> db : COMMIT TX
-deactivate resv
-api --> redm : 200 OK {ledgerEntryId}
-deactivate api
-
-== Async — Outbox Relay drains ==
-relay -> db : SELECT … FROM outbox\nWHERE status=PENDING
-relay -> msk : publish loyalty.ledger.RedemptionCommitted
-relay -> db : UPDATE outbox SET status=SENT
-
-@enduml
+```mermaid
+sequenceDiagram
+    participant redm as loyalty-redemption
+    participant api as REST API Layer
+    participant resv as Reservation Manager
+    participant lwrite as Ledger Service (Write)
+    participant bproj as Balance Projection
+    participant cohort as Cohort Projection
+    participant relay as Outbox Relay
+    participant db as loyalty-core RDS<br/>(single txn)
+    participant msk as loyalty.ledger.*
+    Note over redm,msk: Phase 1 — reserve() (already happened earlier)
+    Note over redm,resv: Reservation row already exists in HELD state<br/>with idempotency key from the redemption<br/>Saga.
+    Note over redm,msk: Phase 2 — commit(reservationId, externalRef)
+    redm->>api: POST /reservations/{id}/commit<br/>{externalRef, idempotencyKey}
+    api->>resv: commit(reservationId, externalRef, idempKey)
+    resv->>db: BEGIN TX
+    resv->>resv: Load reservation row<br/>(SELECT … FOR UPDATE)
+    Note right of resv: Reject if status ≠ HELD (idempotent replay:<br/>if COMMITTED with same idempKey → return<br/>success)
+    resv->>lwrite: appendRedeemedEntry(<br/>memberId, programId,<br/>redeemable_delta = −N,<br/>qualifying_delta = 0,<br/>sourceRef = reservationId,<br/>entryType = Redeemed)
+    lwrite->>lwrite: Check (sourceRef, entryType)<br/>uniqueness — silent no-op on replay
+    lwrite->>db: INSERT point_ledger
+    lwrite->>bproj: applyDelta(memberId, redeemable=−N, qualifying=0)
+    bproj->>db: UPDATE member<br/>SET redeemable_balance =<br/>redeemable_balance − N
+    lwrite->>cohort: consumeFIFO(memberId, N)
+    cohort->>db: UPDATE point_cohort<br/>SET consumed_amount += k<br/>for oldest unexpired cohorts
+    lwrite-->>resv: ledgerEntryId
+    resv->>db: UPDATE point_reservation<br/>SET status = COMMITTED,<br/>external_ref = externalRef
+    resv->>relay: enqueueEvent(<br/>RedemptionCommitted,<br/>payload)
+    relay->>db: INSERT outbox<br/>(eventType, payload, status=PENDING)
+    resv->>db: COMMIT TX
+    api-->>redm: 200 OK {ledgerEntryId}
+    Note over redm,redm: Async — Outbox Relay drains
+    relay->>db: SELECT … FROM outbox<br/>WHERE status=PENDING
+    relay->>msk: publish loyalty.ledger.v1
+    relay->>db: UPDATE outbox SET status=SENT
 ```
 
 **Why this matters:** the entire write — Ledger insert, Balance update, Cohort consumption, Reservation transition, and Outbox enqueue — is **one Postgres transaction**. If any step fails, all roll back, which is why Membership and Ledger had to be co-deployed. The Outbox Relay then publishes to MSK in a separate, retryable transaction — this is the standard transactional-outbox pattern that gives us "at-least-once delivery with same-transaction durability."
 
 ### 3.3 Scheduled & Async Paths
 
-`loyalty-core` runs two background jobs (Expiry, TTL Sweeper) and consumes one inbound topic (Member-Lifecycle). All three reuse the same Ledger Service / Reservation Manager / Outbox Relay path as request-driven writes — the only difference is who fires the trigger.
+This view follows cohort expiry, ordinary reservation expiry and member closure. Core also consumes payment reversals and fraud alerts, schedules tier and terms checks, relays outbox records and coordinates optional workflow requests. The [event catalogue](../supporting-artifacts/event-catalogue.md) lists the active topics.
 
-<p align="center">
-  <img src="../images/level-3-loyalty-core-async.svg" alt="">
-</p>
-
-```plantuml
-@startuml level-3-loyalty-core-async
-title C4 Level 3 — loyalty-core — Scheduled & Async Paths
-
-skinparam rectangle {
-    BackgroundColor<<component>> #0b4884
-    FontColor<<component>>       #ffffff
-    BorderColor<<component>>     #073661
-
-    BackgroundColor<<data>>      #5d7a99
-    FontColor<<data>>            #ffffff
-    BorderColor<<data>>          #3d5470
-
-    BackgroundColor<<ext>>       #b0bec5
-    BorderColor<<ext>>           #78909c
-
-    BackgroundColor<<sched>>     #00897b
-    FontColor<<sched>>           #ffffff
-    BorderColor<<sched>>         #00695c
-}
-
-skinparam shadowing false
-skinparam defaultTextAlignment center
-
-rectangle "Spring @Scheduled\n(in-pod, ShedLock-guarded)\nExpiry — nightly per Program" <<sched>> as cron1
-rectangle "Spring @Scheduled\n(in-pod, ShedLock-guarded)\nTTL Sweeper — every 60s"     <<sched>> as cron2
-rectangle "Shared MSK Kafka"                    <<ext>> as msk
-
-rectangle "Expiry Job"               <<component>> as expj
-rectangle "Reservation TTL Sweeper"  <<component>> as sweep
-rectangle "Cohort Projection"        <<component>> as cohort
-rectangle "Reservation Manager"      <<component>> as resv
-rectangle "Ledger Service (Write)"   <<component>> as lwrite
-rectangle "Outbox Relay"             <<component>> as relay
-rectangle "Member-Lifecycle Consumer" <<component>> as lifecycle
-rectangle "Membership Aggregate"     <<component>> as memb
-
-rectangle "point_cohort"        <<data>> as t_cohort
-rectangle "point_ledger"        <<data>> as t_ledger
-rectangle "point_reservation"   <<data>> as t_resv
-rectangle "member"              <<data>> as t_member
-rectangle "outbox"              <<data>> as t_outbox
-
-' Expiry pipeline
-cron1 --> expj          : trigger nightly
-expj  --> cohort        : findExpiringCohorts(now)
-cohort --> t_cohort     : SELECT WHERE expires_at < now\nAND consumed_amount < original_amount
-expj  --> lwrite        : appendExpiredEntry(\n  memberId, −unconsumed,\n  entryType=Expired)
-lwrite --> t_ledger
-lwrite --> relay        : enqueueEvent(PointsExpired)
-relay  --> t_outbox
-relay  --> msk          : loyalty.ledger.PointsExpired
-
-' TTL sweeper
-cron2 --> sweep         : trigger every 60s
-sweep --> resv          : sweepExpiredHolds()
-resv  --> t_resv        : UPDATE status = RELEASED\nWHERE status=HELD AND held_until < now
-resv  --> relay         : enqueueEvent(ReservationReleased)
-
-' Member-lifecycle consumer
-msk        --> lifecycle : loyalty.member.lifecycle.CustomerClosed
-lifecycle  --> memb      : closeMember(customerId, reason)
-memb       --> t_member  : UPDATE status = CLOSED
-
-@enduml
+```mermaid
+flowchart TB
+    n_cron1["Spring @Scheduled<br/>(in-pod, ShedLock-guarded)<br/>Expiry — nightly per Program"]
+    n_cron2["Spring @Scheduled<br/>(in-pod, ShedLock-guarded)<br/>TTL Sweeper — every 60s"]
+    n_msk["Shared MSK Kafka"]
+    n_expj["Expiry Job"]
+    n_sweep["Reservation TTL Sweeper"]
+    n_cohort["Cohort Projection"]
+    n_resv["Reservation Manager"]
+    n_lwrite["Ledger Service (Write)"]
+    n_relay["Outbox Relay"]
+    n_lifecycle["Member-Lifecycle Consumer"]
+    n_memb["Membership Aggregate"]
+    n_t_cohort[("point_cohort")]
+    n_t_ledger[("point_ledger")]
+    n_t_resv[("point_reservation")]
+    n_t_member[("member")]
+    n_t_outbox[("outbox")]
+    n_cron1 -->|"trigger nightly"| n_expj
+    n_expj -->|"findExpiringCohorts(now)"| n_cohort
+    n_cohort -->|"SELECT WHERE expires_at less than now<br/>AND consumed_amount less than<br/>original_amount"| n_t_cohort
+    n_expj -->|"appendExpiredEntry(<br/>memberId, −unconsumed,<br/>entryType=Expired)"| n_lwrite
+    n_lwrite --> n_t_ledger
+    n_lwrite -->|"enqueueEvent(PointsExpired)"| n_relay
+    n_relay --> n_t_outbox
+    n_relay -->|"loyalty.ledger.v1"| n_msk
+    n_cron2 -->|"trigger every 60s"| n_sweep
+    n_sweep -->|"sweepExpiredHolds()"| n_resv
+    n_resv -->|"UPDATE status = RELEASED<br/>WHERE status=HELD AND held_until<br/>before now"| n_t_resv
+    n_resv -->|"enqueueEvent(ReservationReleased)"| n_relay
+    n_msk -->|"loyalty.member.lifecycle.v1"| n_lifecycle
+    n_lifecycle -->|"closeMember(customerId, reason)"| n_memb
+    n_memb -->|"UPDATE status = CLOSED"| n_t_member
+    classDef external fill:#181E281C,stroke:#8491A2,stroke-width:2px
+    class n_msk external
+    classDef service fill:#00164022,stroke:#2684CA,stroke-width:2px
+    class n_expj,n_sweep,n_cohort,n_resv,n_lwrite,n_relay,n_lifecycle,n_memb service
+    classDef storage fill:#26084720,stroke:#9271C6,stroke-width:2px
+    class n_t_cohort,n_t_ledger,n_t_resv,n_t_member,n_t_outbox storage
 ```
 
 **Notes on scheduled execution:**
@@ -397,10 +274,13 @@ The 13 components inside `loyalty-core`. Each is a Spring Boot `@Component` / `@
 | 11 | **Reservation TTL Sweeper** | Ledger | — (calls Reservation Manager) | `point_reservation` | Spring `@Scheduled` in-pod, ShedLock-guarded, every 60s |
 | 12 | **Outbox Relay** | (Cross-cutting) | `outbox` (status transitions) | `outbox` | Internal scheduler (1s tick); publishes to MSK |
 | 13 | **Member-Lifecycle Consumer** | Membership | — (calls Membership Aggregate) | — | MSK topic `loyalty.member.lifecycle.*` (from `loyalty-integration-bridge`) |
+| 14 | **RuleWorkflows** | Approval coordination | `rule_workflow_route` and `rule_workflow` | Program route, approval | Admin route change or keyed rule proposal |
+| 15 | **WorkflowRelay** | Provider reconciliation | Workflow link and state | Frozen definition and Core decision | Scheduled polling and coordinated checker gate |
+| 16 | **ExpiryConversions** | Cohort expiry | `expiry_conversion` and eligible cohort dates | Cohort, approval, notice | Proposal, checker, notifier and expiry processing |
 
 **Notes on the inventory:**
 
-- The **8→7 collapse** shows here as the dotted line between **Membership Aggregate** (Membership context) and **Ledger Service / Balance Projection / Reservation Manager** (Ledger context) — they are *different* contexts but share a JVM and a DB transaction, which is the entire point of co-deploying them. Tier Projection is the bridge bean: it reads Ledger sums and writes Membership columns.
+- Core combines **Membership** and **Ledger** in one service so they can share a local transaction. Tier Projection is the bridge bean: it reads Ledger sums and writes Membership columns.
 - There is deliberately **no** `Tier Service` — Tier is a *projection*, not an aggregate. It has no independent state machine; it is recomputed any time Qualifying Balance moves. (Glossary entry "Tier" in [`CONTEXT.md`](../domain-context.md).)
 - **Why an Outbox Relay and not direct MSK publish?** The transactional-outbox pattern is the cheapest way to give "ledger insert and event publish must succeed together" without a distributed transaction across Postgres and Kafka. It's the operational complement to the single-writer invariant.
 - **Approval requests live in Core.** A checker must differ from the maker. When IAM is enabled Core verifies the decision against bank evidence. Adjustments and the linked ledger entry commit locally. Activation crosses a service boundary and may need recovery.
@@ -408,6 +288,13 @@ The 13 components inside `loyalty-core`. Each is a Spring Boot `@Component` / `@
 ---
 
 ## 5. Loyalty-Owned Tables in `loyalty-core RDS`
+
+The [data catalogue](../supporting-artifacts/data-catalogue.md#3-loyalty-core) covers
+the full schema through V25. V23–V25 add bank-scoped submission keys, frozen rule
+requirements and a transactional workflow outbox. Each case keeps its provider,
+business key, definition version, instance and WAIT execution across route changes.
+`MATCHED` records reconciliation. Core remains the authority for the decision.
+
 
 These are the tables `loyalty-core` exclusively owns. No other service has direct JDBC access.
 
@@ -418,8 +305,8 @@ These are the tables `loyalty-core` exclusively owns. No other service has direc
 | **`point_reservation`** | Ordinary `HELD` and protected `RECONCILING` holds, then `COMMITTED` or `RELEASED`. | Expiry sweeps only ordinary holds. Uncertain bank transfers require an explicit settlement decision. |
 | **`point_cohort`** | Per-`Earned`-entry consumption tracker for FIFO expiry. | Rebuildable projection. Loss does not destroy the Ledger. |
 | **`approval_request`** | Maker, checker, target, decision evidence and lifecycle. | `PENDING`, `APPLYING`, `APPLIED`, `REJECTED` or `REVIEW`. Public references use `approval-<id>`. The raw bank proof is never a response field. |
-| **`core_audit_log`** | Per-service audit trail for every BEP-originated write. | `{actor_keycloak_id, action, entity_type, entity_id, before_json, after_json, occurred_at, prev_hash, row_hash}`. ≥ 7-year retention. **Tamper-evident**: hash-chained + DB-immutable in Postgres, nightly-sealed to S3 Object Lock WORM (`loyalty-audit-archive-*`). |
-| **`outbox`** | Transactional-outbox staging for `loyalty.member.*` and `loyalty.ledger.*` events. | Inserted in the same txn as the business write; drained by Outbox Relay; rows TTL-purged after `SENT + 7d`. |
+| **`core_audit_log`** | Per-service audit trail for every BEP-originated write. | `{actor_keycloak_id, action, entity_type, entity_id, before_json, after_json, occurred_at, prev_hash, row_hash}`. PostgreSQL enforces insert-only audit rows with hash links. Independent WORM archival and retention require deployment controls. |
+| **`outbox`** | Transactional-outbox staging for `loyalty.member.*` and `loyalty.ledger.*` events. | Core stages each event with the business write. The relay marks it sent after broker acknowledgement. |
 | **`shedlock`** | ShedLock distributed-lock table: one row per `@Scheduled` method name with `lock_until`, `locked_at`, `locked_by` columns. | Owned by the ShedLock library; not domain data. Required because `loyalty-core` runs multi-Pod and must serialise scheduled-job execution. |
 
 ---
@@ -432,6 +319,10 @@ These are the edges `loyalty-core` exposes at the L2 boundary. They are reproduc
 |---|---|---|---|
 | Sync inbound | `loyalty-mobile-bff` | REST/JSON via mTLS | REST API Layer → Membership Aggregate / Tier Projection (read) |
 | Sync inbound | `loyalty-admin-bff` | REST/JSON via mTLS | REST API Layer → Approval Request Store, Membership Aggregate, Audit Log Writer |
+| Sync inbound | Bridge | `POST /v2/customer-identities/lookup` | Resolve customer before v2 translation |
+| Sync outbound | Earning and Redemption | REST | Check approved target and match activation receipt |
+| Sync outbound | Bank IAM and assigned workflow provider | REST | Verify proof and reconcile linked cases |
+| Async inbound | Bridge reversals and fraud alerts | Kafka | Grant recovery and scoped fraud projection |
 | Sync inbound | `loyalty-earning` | REST/JSON via mTLS | REST API Layer → Ledger Service (`earn()` writes) |
 | Sync inbound | `loyalty-redemption` | REST/JSON via mTLS | REST API Layer → Reservation Manager (`reserve`/`commit`/`release`) |
 | Async outbound | Shared MSK Kafka — `loyalty.member.*`, `loyalty.ledger.*` | Kafka producer (Outbox Relay) | Outbox Relay |
@@ -450,6 +341,7 @@ The reasons `loyalty-core` exists as one deployable and not several:
 - **Idempotency on every Ledger write** — `(sourceRef, entryType)` uniqueness. Replays of an `EarnEvent`, a `commit()`, or an `Expired` cohort are silent no-ops.
 - **Two-phase redemption with separate Reservation table.** Reservation state changes are mutable; Ledger state is not. Mixing them would break the immutability invariant.
 - **FIFO consumption from earn date.** Cohort Projection enforces FIFO and is the only legal way to mark Earned points as consumed.
+- **Workflow routing.** [Base Compose](../guides/workflow-engine.md) observes rule proposals for Program 1 through `loyalty-rule` v1. Bank profiles require explicit routes. New rule proposals follow `OFF`, `OBSERVE`, `COORDINATE` or `PAUSED`. Only coordination gates the first decision on a verified live WAIT. Ambiguous instances or conflicting history require [operator review](../supporting-artifacts/extension-lab.md).
 - **Approval recovery.** Confirm with the original checker and proof after a lost response. Core checks the owning service’s activation receipt and expected revision before another attempt. A conflicting outcome goes to review.
 - **Transactional outbox for outbound events** — keeps "ledger insert" and "event publish" in the same Postgres transaction without a distributed transaction across Postgres and Kafka.
 

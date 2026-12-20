@@ -1,30 +1,18 @@
-"""Isolated extension lab. Mount a pinned Linux Rochallor binary. Never contact a bank BPM."""
-from pathlib import Path
-import os
+"""Use the deployed Engine image and a disposable proxy to exercise fault recovery."""
 import secrets
 
 
 def extend(overlay, env, offset):
-    engine = Path(os.environ["LAB_ENGINE_BINARY"]).resolve(strict=True)
     services = overlay["services"]
     env["LAB_WORKFLOW_SERVICE"] = secrets.token_urlsafe(32)
     env["LAB_ROCHALLOR_KEY"] = secrets.token_urlsafe(32)
     env["LAB_BPM_KEY"] = secrets.token_urlsafe(32)
     env["LAB_WORKFLOW_FIXTURE"] = secrets.token_urlsafe(32)
     env["LAB_MODULE_SERVICE"] = secrets.token_urlsafe(32)
-    db = "postgres://workflow:workflow@workflow-db:5432/workflow?sslmode=disable"
-    overlay.setdefault("networks", {})["engine"] = {"internal": True}
-    services["workflow-db"] = {
-        "image": "postgres:16-alpine", "networks": ["engine"],
-        "environment": {"POSTGRES_USER": "workflow", "POSTGRES_PASSWORD": "workflow"},
-        "healthcheck": {"test": ["CMD", "pg_isready", "-U", "workflow"], "interval": "2s"}}
-    services["rochallor"] = {
-        "image": "python:3.12-slim", "networks": ["engine"], "user": "65534:65534",
-        "depends_on": {"workflow-db": {"condition": "service_healthy"}},
-        "volumes": [f"{engine}:/engine:ro"], "entrypoint": ["/engine"],
-        "environment": {"WE_POSTGRES_DSN": db, "WE_DISPATCH_MODE": "polling"}}
+    overlay.setdefault("networks", {})
     services["workflow-gateway"] = {
-        "image": "python:3.12-slim", "networks": ["default", "engine"],
+        "image": "python:3.12-slim", "networks": ["default", "workflow"],
+        "depends_on": {"workflow-init": {"condition": "service_completed_successfully"}},
         "volumes": ["../simulators/workflow_gateway.py:/gateway.py:ro"],
         "command": ["python", "/gateway.py"],
         "ports": [f"127.0.0.1:{9305 + offset}:8080"],

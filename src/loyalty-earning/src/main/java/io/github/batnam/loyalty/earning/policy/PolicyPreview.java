@@ -1,10 +1,8 @@
 package io.github.batnam.loyalty.earning.policy;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.github.batnam.loyalty.earning.api.dto.EarningDtos.DryRunReport;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.batnam.loyalty.earning.source.PolicyCodec;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -25,7 +23,7 @@ public class PolicyPreview {
                          List<Awards.Result> samples, int matched, List<DryRunReport.Sample> examples, List<Change> changes, long affectedPoints,
                          java.math.BigDecimal affectedAmount, String currency, List<ModuleRunner.Evidence> modules) {}
 
-    private final JdbcTemplate db;
+    private final PolicyDelivery delivery;
     private final ObjectMapper mapper;
 
     private final SourceCaps caps;
@@ -34,65 +32,13 @@ public class PolicyPreview {
     private final PolicyFacts observations;
     private final BankModules modules;
 
-    public PolicyPreview(JdbcTemplate db, ObjectMapper mapper, SourceCaps caps, PolicySettings settings, PolicyFacts observations, BankModules modules) {
+    public PolicyPreview(PolicyDelivery delivery, ObjectMapper mapper, SourceCaps caps, PolicySettings settings, PolicyFacts observations, BankModules modules) {
         this.modules = modules;
         this.observations = observations;
         this.settings = settings;
         this.caps = caps;
-        this.db = db;
+        this.delivery = delivery;
         this.mapper = mapper;
-    }
-
-    public record Queue(long pending, long oldestSeconds, boolean warning) {}
-
-    public Queue queue(long program, io.github.batnam.loyalty.earning.config.EarningProperties.Recovery bounds) {
-        return db.queryForObject("""
-                select count(*), coalesce(greatest(0,extract(epoch from now()-min(started))),0)::bigint
-                from (
-                    select l.received_at as started from policy_decision d join earn_event_log l using(event_id)
-                    where d.program_id=? and d.state in ('WAITING_FACTS','WAITING_CLOSE','REVIEW_LATE')
-                    union all
-                    select processed_at from idempotency_key where program_id=? and pending_request is not null
-                ) outstanding
-                """, (rs,n) -> new Queue(rs.getLong(1), rs.getLong(2),
-                        rs.getLong(1) >= bounds.warningCount() || rs.getLong(2) >= 3600L * bounds.warningHours()), program, program);
-    }
-
-    public record Decision(String eventId, long ruleId, long epoch, String period, String state,
-                           Awards.Result result, long qualifying, long redeemable, boolean deliveryPending, Instant retainUntil, ModuleRunner.Evidence module,
-                           Map<String,PolicyFacts.Evidence> observations, Long activationRequestId,
-                           Instant occurredAt, boolean evidenceMissing) {}
-
-    @Transactional(readOnly = true)
-    public Decision decision(long program, String eventId) {
-        return db.query("""
-                select d.rule_id,d.epoch,d.period,d.state,d.result::text,
-                       coalesce((select sum((g->>'qualifyingDelta')::bigint)
-                                   from jsonb_array_elements(coalesce(k.evaluation::jsonb,d.delivered_partial)->'grants') g),0),
-                       coalesce((select sum((g->>'redeemableDelta')::bigint)
-                                   from jsonb_array_elements(coalesce(k.evaluation::jsonb,d.delivered_partial)->'grants') g),0),
-                       k.pending_request is not null or (d.state='WAITING_FACTS'
-                           and d.partial_request is distinct from d.delivered_partial), d.retain_until, (d.facts->'_module.evidence')::text,
-                       (select coalesce(jsonb_object_agg(substr(key,9),value),'{}')::text
-                          from jsonb_each(d.facts) where starts_with(key,'_source.')),
-                       r.activation_request_id,l.occurred_at,
-                       r.dsl_json->'module'->>'digest' is distinct from d.facts->'_module.evidence'->>'digest'
-                  from policy_decision d left join idempotency_key k using(event_id,program_id)
-                  join earning_rule r on r.rule_id=d.rule_id left join earn_event_log l on l.event_id=d.event_id
-                 where d.program_id=? and d.event_id=?
-                """, (rs,n) -> {
-            try {
-                return new Decision(eventId, rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getString(4),
-                        mapper.readValue(rs.getString(5), Awards.Result.class), rs.getLong(6), rs.getLong(7), rs.getBoolean(8),
-                        rs.getTimestamp(9) == null ? null : rs.getTimestamp(9).toInstant(),
-                        rs.getString(10) == null ? null : mapper.readValue(rs.getString(10), ModuleRunner.Evidence.class),
-                        mapper.readValue(rs.getString(11),new TypeReference<>() {}),rs.getObject(12, Long.class),
-                        rs.getTimestamp(13) == null ? null : rs.getTimestamp(13).toInstant(),rs.getBoolean(14));
-            } catch (java.io.IOException ex) {
-                throw new IllegalStateException("invalid saved decision", ex);
-            }
-        }, program, eventId).stream().findFirst().orElseThrow(() ->
-                io.github.batnam.loyalty.earning.error.EarningException.notFound("DECISION_NOT_FOUND", "no decision"));
     }
 
     @Transactional
@@ -114,43 +60,18 @@ public class PolicyPreview {
     public Report history(long program, Policy policy, Instant from, Instant to) {
         if (from == null || to == null || !from.isBefore(to)) throw new IllegalArgumentException("expected from < to");
         var run = new Run(program, policy, caps.findForSource(program, policy.earnSource()).orElse(null));
-        db.query("""
-                select coalesce(k.member_id,d.member_id), l.occurred_at, coalesce(d.facts,l.payload)::text,
-                       coalesce(k.evaluation,d.delivered_partial::text), l.event_id, l.customer_id, r.dsl_json::text,
-                       d.state='WAITING_FACTS' or k.pending_request is not null
-                  from earn_event_log l
-                  left join idempotency_key k on k.event_id=l.event_id and k.program_id=?
-                  left join policy_decision d on d.event_id=l.event_id and d.program_id=?
-                  left join earning_rule r on r.rule_id=d.rule_id
-                 where l.source=? and l.occurred_at>=? and l.occurred_at<? and (k.event_id is not null or d.event_id is not null)
-                 order by case when ? then l.occurred_at else coalesce(k.processed_at,d.evaluated_at) end,l.event_id limit 10001
-                """, rs -> {
+        delivery.history(program, policy, from, to, row -> {
             if (run.evaluated >= 10000) throw new IllegalArgumentException("narrow the simulation interval");
-            try {
-                Map<String,Object> facts = mapper.readValue(rs.getString(3), new TypeReference<>() {});
-                if (policy.facts().stream().anyMatch(f -> f.source() != null)) {
-                    var original = rs.getString(7) == null ? List.<Policy.Fact>of() : PolicyCodec.read(rs.getString(7)).facts();
-                    var event = new io.github.batnam.loyalty.earning.consume.EarnEvent(rs.getString(5),"history",
-                            rs.getTimestamp(2).toInstant(),1,rs.getLong(6),policy.earnSource(),facts);
-                    var mapped = new HashMap<String,Object>();
-                    observations.populate(program,event,policy,mapped);
-                    for (var fact : policy.facts()) {
-                        if (fact.source() != null && !original.contains(fact)) facts.put(fact.name(),mapped.get(fact.name()));
-                    }
-                }
-                var previous = mapper.readTree(rs.getString(4) == null ? "{}" : rs.getString(4));
-                long q = 0, r = 0;
-                for (var grant : previous.path("grants")) {
-                    q = Math.addExact(q, grant.path("qualifyingDelta").asLong());
-                    r = Math.addExact(r, grant.path("redeemableDelta").asLong());
-                }
-                int missing = run.missing;
-                run.add(new Sample(rs.getString(1), rs.getTimestamp(2).toInstant().atZone(java.time.ZoneId.of(zone)).toLocalDate(), facts), q, r, rs.getString(5));
-                if (missing == run.missing && (rs.getBoolean(8) || rs.getString(4) == null)) run.missing++;
-            } catch (java.io.IOException ex) {
-                throw new IllegalStateException("bad simulation input", ex);
+            if (policy.facts().stream().anyMatch(f -> f.source() != null)) {
+                var original = row.dsl() == null ? List.<Policy.Fact>of() : PolicyCodec.read(row.dsl()).facts();
+                observations.resolve(program, row.customerId(), row.occurredAt(), policy, original, row.facts());
             }
-        }, program, program, policy.earnSource(), java.sql.Timestamp.from(from), java.sql.Timestamp.from(to), policy.closeAfterHours() > 0);
+            int missing = run.missing;
+            var day = row.occurredAt().atZone(java.time.ZoneId.of(zone)).toLocalDate();
+            var previous = row.progress();
+            run.add(new Sample(row.subject(), day, row.facts()), previous.qualifying(), previous.redeemable(), row.eventId());
+            if (missing == run.missing && previous.incomplete()) run.missing++;
+        });
         return run.report();
     }
 

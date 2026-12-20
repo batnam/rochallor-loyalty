@@ -2,7 +2,7 @@
 
 ## Policy regression
 
-`test_policy.py` runs in the standard suite and checks preview, approval, real Kafka delivery, refunds and shared facts. The browser check uses the running isolated stack, Chrome and `playwright-core`. The test injects a synthetic read-only identity for calls to the local gateway.
+`test_policy.py` runs in the standard suite and checks preview, approval, real Kafka delivery, refunds and shared facts. The optional browser check uses the running isolated stack, Chrome and `playwright-core`. The test injects a synthetic read-only identity for calls to the local gateway.
 
 ```bash
 E2E_KEEP_STACK=1 python -m pytest -q
@@ -12,7 +12,14 @@ NODE_PATH="${TMPDIR:-/tmp}/loyalty-ui/node_modules" node policy_studio.cjs
 
 Use the [operator instructions](../docs/dsl/business-policies.md) to exercise the editor. Each full run resets its dedicated Compose project.
 
-Pytest starts seven Spring Boot services, PostgreSQL, Kafka, WireMock and a test Payment Hub.
+To check delayed replies with Chrome alone, run these commands from `e2e/`. The test loads the local Studio page and supplies simulated API responses. It checks edits, overlapping previews and Program changes without credentials or a running gateway.
+
+```bash
+npm install --no-save --prefix "${TMPDIR:-/tmp}/loyalty-ui" playwright-core
+NODE_PATH="${TMPDIR:-/tmp}/loyalty-ui/node_modules" node policy_studio_previews.cjs
+```
+
+Pytest starts seven Spring Boot services, PostgreSQL, Kafka, Rochallor Engine with private storage, WireMock and a test Payment Hub.
 The test Payment Hub keeps a separate statement. A proxy injects failures at service boundaries. All test customers, accounts,
 payments and provider references are synthetic.
 
@@ -141,4 +148,14 @@ latency and drain time separately. A short demonstration cannot establish a sust
 
 ## Bank modules and workflow
 
-Follow the [extension lab runbook](../docs/supporting-artifacts/extension-lab.md). The separate `--extensions` matrix requires Chrome, the SDK archive and a pinned Linux engine binary. It uses disposable profiles and intentionally stops the runner and restarts services.
+The ordinary suite requires `workflow-init` to publish the checked-in definitions.
+It checks rule reconciliation and verifies the real Engine step history for issued,
+declined and expired vouchers. See [Engine operations](../docs/guides/workflow-engine.md).
+
+Follow the [extension lab runbook](../docs/supporting-artifacts/extension-lab.md). The separate `--extensions` matrix requires Chrome, the SDK archive and the same pinned GHCR Engine image. It uses disposable profiles and intentionally stops the runner and restarts services.
+
+Keep the extension reports separate from the journey and controls reports. Schedule one
+suite at a time for a given bank because its local ports overlap. The final revocation
+drill leaves one held source per profile. Verify the saved decision, balances and
+receipts twice. Any other discrepancy requires investigation. The ordinary release
+checks still require a clean reconciliation.

@@ -11,6 +11,7 @@ import jakarta.persistence.Table;
 import org.hibernate.annotations.Immutable;
 
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 
 /**
  * One immutable row in the Point Ledger (CONTEXT.md "Point Ledger Entry"). Source of truth.
@@ -63,8 +64,9 @@ public class PointLedgerEntry {
     @Column(name = "occurred_at")
     private Instant occurredAt;
 
+    // Match PostgreSQL precision so the first receipt and its replay have the same timestamp.
     @Column(name = "created_at", nullable = false, updatable = false)
-    private Instant createdAt = Instant.now();
+    private Instant createdAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
 
     protected PointLedgerEntry() {
     }

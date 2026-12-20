@@ -13,6 +13,7 @@ import io.github.batnam.loyalty.redemption.reward.RewardEligibilityRepository;
 import io.github.batnam.loyalty.redemption.reward.RewardInventoryRepository;
 import io.github.batnam.loyalty.redemption.reward.RewardRepository;
 import io.github.batnam.loyalty.redemption.reward.RewardStatus;
+import io.github.batnam.loyalty.redemption.saga.CashbackRecovery;
 import io.github.batnam.loyalty.redemption.saga.RedemptionIdempotencyRepository;
 import io.github.batnam.loyalty.redemption.saga.SagaRepository;
 import io.github.batnam.loyalty.redemption.saga.SagaStatus;
@@ -23,6 +24,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.core.env.Environment;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -109,6 +111,8 @@ class RedemptionIntegrationTest {
 
     @Autowired RewardCatalogue catalogue;
     @Autowired SagaRepository sagas;
+    @Autowired CashbackRecovery recovery;
+    @Autowired JdbcTemplate db;
     @Autowired RedemptionIdempotencyRepository idempotency;
     @Autowired OutboxRepository outbox;
     @Autowired RedemptionProperties properties;
@@ -253,6 +257,33 @@ class RedemptionIntegrationTest {
         assertThat(postJson("/redemptions", redemption(reward), Map.of("Idempotency-Key", "hybrid"), body))
                 .isEqualTo(202);
         assertThat(body.toString()).contains("RECONCILING");
+    }
+
+    @Test
+    void twoRecoveryWorkersSettleOnceDespiteAnAbandonedSchedulerLock() {
+        long reward = activeReward("CASHBACK", 5000, "{\"amount\":50000,\"currency\":\"VND\"}", 1L);
+        var commit = urlEqualTo("/reservations/" + RESERVATION + "/commit");
+        var unavailable = STUBS.stubFor(post(commit).willReturn(aResponse().withStatus(503)));
+        assertThat(postJson("/redemptions", redemption(reward), Map.of("Idempotency-Key", "recover"),
+                new StringBuilder())).isEqualTo(202);
+        STUBS.removeStub(unavailable);
+
+        // A prior deployment died after taking its five-minute batch lock.
+        db.update("""
+                insert into shedlock(name, lock_until, locked_at, locked_by)
+                values ('cashbackRecovery', now() + interval '5 minutes', now(), 'stopped')
+                on conflict(name) do update set lock_until=excluded.lock_until, locked_by=excluded.locked_by
+                """);
+        db.update("update redemption_saga set next_check=now()-interval '1 second' where reward_id=?", reward);
+        CompletableFuture.allOf(CompletableFuture.runAsync(recovery::reconcile),
+                CompletableFuture.runAsync(recovery::reconcile)).join();
+
+        long id = sagas.findAll().getFirst().getSagaId();
+        assertThat(awaitSagaStatus(id)).isEqualTo(SagaStatus.COMMITTED);
+        assertThat(sagas.findById(id).orElseThrow().getCashback().checkCount()).isOne();
+        assertThat(STUBS.findAll(postRequestedFor(urlEqualTo("/disbursements")))).hasSize(1);
+        assertThat(STUBS.findAll(postRequestedFor(commit))).hasSize(2);
+        assertThat(outbox.count()).isOne();
     }
 
     @Test

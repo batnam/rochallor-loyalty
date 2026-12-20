@@ -5,7 +5,7 @@
 | Service | `loyalty-core` |
 | Bounded contexts | Membership + Ledger (Shared Kernel) |
 | Companion views | [C4 L3 `loyalty-core`](../../docs/c4/level-3-loyalty-core.md) · [C4 L2](../../docs/c4/level-2-containers.md) · [internal OpenAPI](../../docs/openapi/internal/loyalty-core.yaml) |
-| Glossary | [`CONTEXT.md`](../../CONTEXT.md) |
+| Glossary | [`CONTEXT.md`](../../docs/domain-context.md) |
 
 ---
 
@@ -24,16 +24,16 @@ Top to bottom is the intended order: what the service *is*, *why* it exists, the
 consequences — the redeemable/qualifying balance update, FIFO cohort consumption, Tier
 re-evaluation, any Reservation state change, and the outbound-event enqueue — happen inside a
 **single Postgres transaction**. It exposes internal REST APIs (Ledger, Reservations, Projection,
-Membership, Approval), consumes `loyalty.member.lifecycle.v1` from the integration bridge, runs two
-in-pod scheduled jobs (Expiry, TTL Sweeper), and publishes `loyalty.ledger.*` / `loyalty.member.*`
-through a transactional outbox.
+Membership, Approval), consumes lifecycle, reversal and fraud events, and publishes
+member and ledger events through a transactional outbox. Scheduled jobs handle
+expiry, holds, terms, tier review and optional rule workflow reconciliation.
 
 ## 2. Why it exists — the context
 
 ### 2.1 The problem it solves
 
 Points are money-like. The platform's correctness rests on a handful of invariants
-([`CONTEXT.md` §Invariants](../../CONTEXT.md)): the Ledger is append-only, every entry is
+([`CONTEXT.md` §Invariants](../../docs/domain-context.md)): the Ledger is append-only, every entry is
 idempotency-keyed, and the denormalized balance is written by exactly one component in the same
 transaction as the entry it reflects. Those guarantees are only cheap if Membership and Ledger share
 a transaction boundary — otherwise they would need a distributed transaction or a saga over what is
@@ -54,17 +54,20 @@ Three patterns do the heavy lifting:
 
 ### 2.3 Where it sits
 
-```
-loyalty-earning ──earn()──▶ ┌───────────────┐ ──loyalty.ledger.*──▶ MSK ──▶ notification-service
-loyalty-redemption ─reserve/commit/release─▶ │  loyalty-core │ ──loyalty.member.*─▶ MSK
-mobile-bff / admin-bff ──read / admin──▶     └───────────────┘ ◀─loyalty.member.lifecycle.v1── bridge
-                                                     │
-                                              loyalty-core RDS (Postgres)
+```mermaid
+flowchart LR
+    E["Earning"] -->|Earn| C["Core"]
+    R["Redemption"] -->|Reserve, commit, release| C
+    B["Mobile and Admin BFFs"] -->|Reads and admin| C
+    T["Bridge"] -->|loyalty.member.lifecycle.v1| C
+    C --> DB[("Core PostgreSQL")]
+    C -->|Ledger and member events| K["Kafka"]
+    K --> N["Notification consumer"]
 ```
 
 ## 3. Vocabulary you need first
 
-Defined fully in [`CONTEXT.md`](../../CONTEXT.md); the ones you must hold in your head here:
+Defined fully in [`CONTEXT.md`](../../docs/domain-context.md); the ones you must hold in your head here:
 
 - **Member** — one per `(programId, customerId)`; owns balances, tier, lifecycle status. PII-free.
 - **Point Ledger Entry** — one immutable row; carries `qualifying_delta`, `redeemable_delta`,
@@ -77,10 +80,9 @@ Defined fully in [`CONTEXT.md`](../../CONTEXT.md); the ones you must hold in you
 
 ## 4. The runtime shape
 
-### 4.1 Components (13)
+### 4.1 Components
 
-Mirrors [L3 §4](../../docs/c4/level-3-loyalty-core.md#4-component-inventory). Each is one Spring bean
-with one job and one table it is allowed to write:
+The table summarizes the posting path. The [data catalogue](../../docs/supporting-artifacts/data-catalogue.md#3-loyalty-core) lists the full storage model.
 
 | Component | Package | Writes |
 |---|---|---|
@@ -92,6 +94,8 @@ with one job and one table it is allowed to write:
 | Reservation Manager | `reservation` | `point_reservation` |
 | Cohort Projection | `cohort` | `point_cohort` |
 | Approval Request Store | `approval` | `approval_request` |
+| Expiry Conversions | `approval` | `expiry_conversion`, approved cohort due dates |
+| Rule Workflows and Workflow Relay | `workflow` | `rule_workflow_route`, `rule_workflow` |
 | Audit Log Writer | `audit` | `core_audit_log` |
 | Outbox Relay | `outbox` | `outbox` |
 | Expiry Job + Processor | `job` | — (calls Ledger) |
@@ -115,51 +119,28 @@ Each rule has its own ledger reference. A zero-grant evaluation still has a rece
 cannot prove the complete amount or rule set for a partial refund. A conflicting retry
 requires reconciliation before any additional posting.
 
-<p align="center">
-  <img src="images/loyalty-core-flow-earn.svg" alt="Earn flow sequence diagram">
-</p>
-
-```plantuml
-@startuml loyalty-core-flow-earn
-hide footbox
-skinparam backgroundColor white
-skinparam shadowing false
-skinparam defaultFontName SansSerif
-skinparam defaultFontSize 13
-skinparam titleFontSize 19
-skinparam titleFontColor #102F47
-skinparam sequence {
-  ArrowColor #156A78
-  LifeLineBorderColor #92A8B0
-  ParticipantBackgroundColor #EDF7F6
-  ParticipantBorderColor #337B7B
-  ParticipantFontColor #15394C
-  ParticipantFontStyle bold
-  GroupHeaderFontColor #173450
-  GroupBackgroundColor #F3F6FA
-}
-title One earn receipt per source event and program
-participant Earning
-participant "Core API" as Core
-database PostgreSQL as DB
-queue Kafka
-Earning -> Core : POST /ledger/earn-events with complete grant set
-Core -> DB : Lock source, validate target and prior evidence
-alt Identical committed request
-  Core --> Earning : Return original receipt
-else Conflicting evaluation
-  Core --> Earning : 409 conflict
-else New target
-  Core -> DB : Check member, source and program
-  loop Each posted rule grant
-    Core -> DB : Append ledger, update projections, cohort and outbox
-  end
-  Core -> DB : Save receipt including zero, apply waiting refunds
-  Core -> DB : Commit
-  Core --> Earning : Entry IDs
-  Core -> Kafka : Relay outbox and wait for acknowledgment
-end
-@enduml
+```mermaid
+sequenceDiagram
+    participant Earning as Earning
+    participant Core as Core API
+    participant DB as PostgreSQL
+    participant Kafka as Kafka
+    Earning->>Core: POST /ledger/earn-events with complete grant set
+    Core->>DB: Lock source, validate target and prior evidence
+    alt Identical committed request
+        Core-->>Earning: Return original receipt
+    else Conflicting evaluation
+        Core-->>Earning: 409 conflict
+    else New target
+        Core->>DB: Check member, source and program
+        loop Each posted rule grant
+            Core->>DB: Append ledger, update projections, cohort and outbox
+        end
+        Core->>DB: Save receipt including zero, apply waiting refunds
+        Core->>DB: Commit
+        Core-->>Earning: Entry IDs
+        Core->>Kafka: Relay outbox and wait for acknowledgment
+    end
 ```
 
 ### 5.2 Redemption — reserve → commit / release
@@ -171,59 +152,49 @@ Commit or release requires the matching order. The ordinary reservation path bel
 applies to voucher expiry.
 
 `loyalty-redemption`'s Saga. The reserve gate checks the **Effective** balance; the HELD hold does
-**not** mutate `redeemable_balance` (per [`CONTEXT.md` "Reservation"](../../CONTEXT.md)). Only
+**not** mutate `redeemable_balance` (per [`CONTEXT.md` "Reservation"](../../docs/domain-context.md)). Only
 `commit` writes the `Redeemed` entry and consumes cohorts FIFO.
 
-<p align="center">
-  <img src="images/loyalty-core-flow-redemption.svg" alt="Redemption reserve/commit/release sequence diagram">
-</p>
-
-```plantuml
-@startuml loyalty-core-flow-redemption
-participant redm as "loyalty-redemption"
-participant rm as "ReservationManager"
-participant svc as "LedgerService"
-database db as "core RDS"
-
-== reserve ==
-redm -> rm : POST /reservations {points}  (Idempotency-Key)
-rm -> db : effective = redeemable_balance − SUM(active HELD)
-rm -> db : if effective < points -> 409 BALANCE_INSUFFICIENT
-rm -> db : INSERT point_reservation (HELD, held_until = now + ttl)
-
-== commit ==
-redm -> rm : POST /reservations/{id}/commit {externalRef}
-rm -> db : reservation FOR UPDATE; HELD? (COMMITTED -> idempotent return)
-rm -> svc : appendRedeemed(points, sourceRef = reservation-{id})
-svc -> db : INSERT Redeemed (0, −points) + UPDATE balance + consume cohorts FIFO
-rm -> db : UPDATE reservation = COMMITTED, external_ref
-rm -> db : enqueue loyalty.ledger.RedemptionCommitted
-
-== release (failure / TTL) ==
-redm -> rm : POST /reservations/{id}/release
-rm -> db : UPDATE reservation = RELEASED  (no Ledger entry; balance never moved)
-@enduml
+```mermaid
+sequenceDiagram
+    participant redm as loyalty-redemption
+    participant rm as ReservationManager
+    participant svc as LedgerService
+    participant db as core RDS
+    Note over redm,db: reserve
+    redm->>rm: POST /reservations {points} (Idempotency-Key)
+    rm->>db: effective = redeemable_balance − SUM(active HELD)
+    rm->>db: if effective less than points → 409 BALANCE_INSUFFICIENT
+    rm->>db: INSERT point_reservation (HELD, held_until = now +<br/>ttl)
+    Note over redm,db: commit
+    redm->>rm: POST /reservations/{id}/commit {externalRef}
+    rm->>db: reservation FOR UPDATE, HELD? (COMMITTED →<br/>idempotent return)
+    rm->>svc: appendRedeemed(points, sourceRef = reservation-{id})
+    svc->>db: INSERT Redeemed (0, −points) + UPDATE balance +<br/>consume cohorts FIFO
+    rm->>db: UPDATE reservation = COMMITTED, external_ref
+    rm->>db: enqueue loyalty.ledger.v1
+    Note over redm,db: release (failure / TTL)
+    redm->>rm: POST /reservations/{id}/release
+    rm->>db: UPDATE reservation = RELEASED (no Ledger entry,<br/>balance never moved)
 ```
 
 ### 5.3 Member lifecycle — `loyalty.member.lifecycle.v1` → close
 
-The bridge republishes `customer.closed.v1` as this canonical event (keyed on `customerId`). v1 carries
-one `lifecycleType`: `CUSTOMER_CLOSED`. The consumer closes **every** Member the Customer holds.
+Bridge translates v1 or v2 closure ingress to `loyalty.member.lifecycle.v1`. Core closes
+the customer's memberships and retains historical intervals, including late closures.
+The identity service must submit fresh evidence at `POST /members/reverification` before
+a new opt-in. Verification alone leaves the membership closed. On return, Core locks
+the member, processes due expiry and recomputes the tier before reporting the balance.
 
-<p align="center">
-  <img src="images/loyalty-core-flow-lifecycle.svg" alt="Member lifecycle close sequence diagram">
-</p>
-
-```plantuml
-@startuml loyalty-core-flow-lifecycle
-queue msk as "loyalty.member.lifecycle.v1"
-participant c as "MemberLifecycleConsumer"
-participant ma as "MembershipAggregate"
-database db as "core RDS"
-msk -> c : {customerId, lifecycleType=CUSTOMER_CLOSED}
-c -> ma : closeForCustomer(customerId)
-ma -> db : for each member -> UPDATE status = CLOSED + enqueue loyalty.member.MemberClosed
-@enduml
+```mermaid
+sequenceDiagram
+    participant msk as loyalty.member.lifecycle.v1
+    participant c as MemberLifecycleConsumer
+    participant ma as MembershipAggregate
+    participant db as core RDS
+    msk->>c: {customerId, lifecycleType=CUSTOMER_CLOSED}
+    c->>ma: closeForCustomer(customerId)
+    ma->>db: for each member → UPDATE status = CLOSED + enqueue<br/>loyalty.member.v1
 ```
 
 ### 5.4 Expiry (scheduled) — unconsumed cohorts → `Expired` entries
@@ -231,43 +202,30 @@ ma -> db : for each member -> UPDATE status = CLOSED + enqueue loyalty.member.Me
 Nightly, ShedLock so one pod runs; each Program processed under a `pg_try_advisory_xact_lock(programId)`.
 Each expired-but-unconsumed cohort yields one `Expired(−N,−N)` entry, idempotency-keyed by cohort id.
 
-<p align="center">
-  <img src="images/loyalty-core-flow-expiry.svg" alt="Nightly expiry sweep sequence diagram">
-</p>
-
-```plantuml
-@startuml loyalty-core-flow-expiry
-participant sched as "Scheduler\n(core.expiry.cron, nightly)"
-participant job as "ExpiryJob"
-participant proc as "ProgramExpiryProcessor"
-participant svc as "LedgerService"
-database db as "core RDS"
-
-sched -> job : run()   [ShedLock "pointExpiry" — one pod/tick]
-activate job
-job -> db : SELECT program (all)
-loop each Program
-  job -> proc : expireProgram(programId, now)   [own txn]
-  activate proc
-  proc -> db : pg_try_advisory_xact_lock(programId)
-  alt lock held elsewhere
-    proc --> job : 0 (skip this Program)
-  end
-  proc -> db : SELECT cohort WHERE expires_at < now\n ORDER BY earned_at ASC
-  loop each unconsumed expired cohort
-    proc -> db : cohort.expire(remaining)
-    proc -> svc : appendExpired(memberId, programId, remaining,\n sourceRef = "expiry-cohort-{id}")
-    svc -> db : find (sourceRef, Expired) — replay? skip
-    svc -> db : Member FOR UPDATE; INSERT Expired(-N,-N);\n UPDATE balance; recompute tier;\n enqueue loyalty.ledger.PointsExpired
-  end
-  deactivate proc
-end
-deactivate job
-note right of svc
-  One Expired entry per cohort, idempotency-keyed by
-  cohort id. Same single-transaction shape as Earn (§5.1).
-end note
-@enduml
+```mermaid
+sequenceDiagram
+    participant sched as Scheduler<br/>(core.expiry.cron,<br/>nightly)
+    participant job as ExpiryJob
+    participant proc as ProgramExpiryProcessor
+    participant svc as LedgerService
+    participant db as core RDS
+    sched->>job: run() [ShedLock 'pointExpiry' — one pod/tick]
+    job->>db: SELECT program (all)
+    loop each Program
+        job->>proc: expireProgram(programId, now) [own txn]
+        proc->>db: pg_try_advisory_xact_lock(programId)
+        alt lock held elsewhere
+            proc-->>job: 0 (skip this Program)
+        end
+        proc->>db: SELECT cohort WHERE expires_at less than now<br/>ORDER BY earned_at ASC
+        loop each unconsumed expired cohort
+            proc->>db: cohort.expire(remaining)
+            proc->>svc: appendExpired(memberId, programId, remaining,<br/>sourceRef = 'expiry-cohort-{id}')
+            svc->>db: find (sourceRef, Expired) — replay? skip
+            svc->>db: Member FOR UPDATE, INSERT Expired(-N,-N),<br/>UPDATE balance, recompute tier,<br/>enqueue loyalty.ledger.v1
+        end
+    end
+    Note right of svc: One Expired entry per cohort,<br/>idempotency-keyed by cohort id. Same<br/>single-transaction shape as Earn (§5.1).
 ```
 
 ### 5.5 Reservation TTL sweep (scheduled) — stale HELD → RELEASED
@@ -275,35 +233,24 @@ end note
 Every 60s, ShedLock-guarded, batched (LIMIT 500). Reuses `ReservationManager.release`; a hold that
 was committed/released in the race is skipped.
 
-<p align="center">
-  <img src="images/loyalty-core-flow-ttl-sweep.svg" alt="Reservation TTL sweep sequence diagram">
-</p>
-
-```plantuml
-@startuml loyalty-core-flow-ttl-sweep
-participant sched as "Scheduler\n(every 60s)"
-participant sweep as "ReservationTtlSweeper"
-participant rm as "ReservationManager"
-database db as "core RDS"
-
-sched -> sweep : sweep()   [ShedLock "reservationTtlSweeper" — one pod/tick]
-activate sweep
-sweep -> db : findExpiredHeld(now, LIMIT 500)
-loop each stale HELD reservation
-  sweep -> rm : release(reservationId, "TTL_EXPIRED")
-  rm -> db : reservation FOR UPDATE
-  alt still HELD
-    rm -> db : UPDATE reservation = RELEASED\n (no Ledger entry; balance never moved)
-  else committed / released in the race
-    rm --> sweep : CoreException -> skip
-  end
-end
-note right of sweep
-  Batched at 500 to keep the txn bounded;
-  any remaining stale holds are picked up next tick.
-end note
-deactivate sweep
-@enduml
+```mermaid
+sequenceDiagram
+    participant sched as Scheduler<br/>(every 60s)
+    participant sweep as ReservationTtlSweeper
+    participant rm as ReservationManager
+    participant db as core RDS
+    sched->>sweep: sweep() [ShedLock 'reservationTtlSweeper' — one<br/>pod/tick]
+    sweep->>db: findExpiredHeld(now, LIMIT 500)
+    loop each stale HELD reservation
+        sweep->>rm: release(reservationId, 'TTL_EXPIRED')
+        rm->>db: reservation FOR UPDATE
+        alt still HELD
+            rm->>db: UPDATE reservation = RELEASED<br/>(no Ledger entry, balance never moved)
+        else committed / released in the race
+            rm-->>sweep: CoreException → skip
+        end
+    end
+    Note right of sweep: Batched at 500 to keep the txn bounded, any<br/>remaining stale holds are picked up next<br/>tick.
 ```
 
 ### 5.6 Manual adjustment — approval → `Adjusted` entry
@@ -312,69 +259,75 @@ Maker creates an `approval_request` (PENDING). The 4-eyes runs in **BEP's Approv
 `confirm` requires a `bepApprovalRef` and is the only path that writes an `Adjusted` entry (linked back
 via `point_ledger.approval_request_id`). Every step is recorded in the hash-chained `core_audit_log`.
 
-<p align="center">
-  <img src="images/loyalty-core-flow-adjustment.svg" alt="Manual adjustment approval sequence diagram">
-</p>
-
-```plantuml
-@startuml loyalty-core-flow-adjustment
-participant abff as "loyalty-admin-bff"
-participant api as "AdminApprovalController"
-participant store as "ApprovalRequestStore"
-participant svc as "LedgerService"
-participant audit as "AuditLogWriter"
-database db as "core RDS"
-
-== Request (Maker) ==
-abff -> api : POST /approval-requests\n{memberId, programId, q, r, reason}  (X-Actor-Id)
-api -> store : create(actor, ...)
-activate store
-store -> db : INSERT approval_request (PENDING)
-store -> audit : record(ADJUSTMENT_REQUESTED, before=null, after=delta+reason)
-audit -> db : append hash-chained core_audit_log row
-deactivate store
-api --> abff : 201 Created {status=PENDING}
-
-note over abff, api : 4-eyes runs in BEP's Approval Workflow (outside core)
-
-== Confirm (Checker — approval-gated) ==
-abff -> api : POST /approval-requests/{id}/confirm\n{bepApprovalRef}
-api -> store : confirm(actor, id, bepApprovalRef)
-activate store
-note right of store
-  blank bepApprovalRef -> 400 BEP_REF_REQUIRED
-  already APPLIED    -> idempotent return
-  not PENDING        -> 409 APPROVAL_NOT_PENDING
-end note
-store -> svc : appendAdjusted(memberId, programId, q, r, reason,\n approvalRequestId, sourceRef = "approval-{id}")
-svc -> db : find (sourceRef, Adjusted) — replay? return original
-svc -> db : Member FOR UPDATE; INSERT Adjusted(q, r);\n UPDATE balance; recompute tier;\n enqueue loyalty.ledger.PointsAdjusted
-svc --> store : ledgerEntryId
-store -> db : approval_request.apply(proof fingerprint, ledgerEntryId) -> APPLIED
-store -> audit : record(ADJUSTMENT_APPLIED, before=PENDING,\n after=APPLIED + ledgerEntryId)
-deactivate store
-api --> abff : 200 OK {status=APPLIED, ledgerEntryId}
-
-== Reject (alternative outcome) ==
-abff -> api : POST /approval-requests/{id}/reject {bepApprovalRef}
-api -> store : reject(...) -> REJECTED\n (audit ADJUSTMENT_REJECTED; no Ledger entry)
-@enduml
+```mermaid
+sequenceDiagram
+    participant abff as loyalty-admin-bff
+    participant api as AdminApprovalController
+    participant store as ApprovalRequestStore
+    participant svc as LedgerService
+    participant audit as AuditLogWriter
+    participant db as core RDS
+    Note over abff,db: Request (Maker)
+    abff->>api: POST /approval-requests<br/>{memberId, programId, q, r, reason} (X-Actor-Id)
+    api->>store: create(actor, ...)
+    store->>db: INSERT approval_request (PENDING)
+    store->>audit: record(ADJUSTMENT_REQUESTED, before=null,<br/>after=delta+reason)
+    audit->>db: append hash-chained core_audit_log row
+    api-->>abff: 201 Created {status=PENDING}
+    Note over abff,api: 4-eyes runs in BEP's Approval Workflow<br/>(outside core)
+    Note over abff,abff: Confirm (Checker — approval-gated)
+    abff->>api: POST /approval-requests/{id}/confirm<br/>{bepApprovalRef}
+    api->>store: confirm(actor, id, bepApprovalRef)
+    Note right of store: blank bepApprovalRef → 400 BEP_REF_REQUIRED<br/>already APPLIED → idempotent return not<br/>PENDING → 409 APPROVAL_NOT_PENDING
+    store->>svc: appendAdjusted(memberId, programId, q, r, reason,<br/>approvalRequestId, sourceRef = 'approval-{id}')
+    svc->>db: find (sourceRef, Adjusted) — replay? return original
+    svc->>db: Member FOR UPDATE, INSERT Adjusted(q, r),<br/>UPDATE balance, recompute tier,<br/>enqueue loyalty.ledger.v1
+    svc-->>store: ledgerEntryId
+    store->>db: approval_request.apply(proof fingerprint,<br/>ledgerEntryId) → APPLIED
+    store->>audit: record(ADJUSTMENT_APPLIED, before=PENDING,<br/>after=APPLIED + ledgerEntryId)
+    api-->>abff: 200 OK {status=APPLIED, ledgerEntryId}
+    Note over abff,abff: Reject (alternative outcome)
+    abff->>api: POST /approval-requests/{id}/reject {bepApprovalRef}
+    api->>store: reject(...) → REJECTED<br/>(audit ADJUSTMENT_REJECTED, no Ledger entry)
 ```
+
+### 5.7 Keyed rule approval and workflow routing
+
+Base Compose observes Program 1 through `loyalty-rule` v1 on [Rochallor Engine](../../docs/guides/workflow-engine.md). An explicit program route takes precedence. Bank profiles disable the fallback. Rule activation uses the `WorkflowEngine` port with the REST adapter in `infra`. The SDK settlement worker runs in Redemption.
+
+1. `ApprovalRequestStore` serializes a supplied key per bank. A matching retry returns
+   the original request. A new proposal checks the expected version with Earning and
+   saves the target revision and rule requirements.
+2. `RuleWorkflows.enqueue` reads the program route in the same transaction. `OFF`
+   needs no workflow row. `PAUSED` rejects new proposals, as does `COORDINATE`
+   without its service key. A linked case pins the owner, version and business key.
+3. `WorkflowRelay` finds the instance by business key, including closed instances after
+   a lost start response. It verifies the definition, instance, execution and WAIT
+   history. `COORDINATE` requires the live `decision` WAIT before a first decision.
+   `OBSERVE` lets the checker proceed through provider outages.
+4. Core verifies the checker and persists the decision before the owner call. On
+   `APPLYING`, the original checker can resubmit the original proof. Match Earning's
+   program, rule and approval receipt before `APPLIED`. A conflicting receipt needs review.
+5. The relay reconciles the outcome with provider history. `MATCHED` describes
+   reconciliation of an approved or rejected case. Neither a timer nor a provider
+   variable authorizes a rule. Use the [workflow runbook](../../docs/guides/workflow-engine.md)
+   for pause, cutover and recovery.
 
 ## 6. Data reference
 
 The initial tables ([L3 §5](../../docs/c4/level-3-loyalty-core.md#5-loyalty-owned-tables-in-loyalty-core-rds)),
-created by Flyway [`V1`](src/main/resources/db/migration/V1__baseline.sql): `member`, `point_ledger`
+created by Flyway [`V1`](https://github.com/batnam/rochallor-loyalty/blob/main/src/loyalty-core/src/main/resources/db/migration/V1__baseline.sql): `member`, `point_ledger`
 (append-only trigger + `UNIQUE(source_ref, entry_type)`), `point_reservation`, `point_cohort`,
 `approval_request`, `core_audit_log` (insert-only trigger + hash chain), `outbox`, `shedlock`. Plus the
-Core-owned `program` / `tier` configuration tables seeded by [`V2`](src/main/resources/db/migration/V2__seed_program.sql).
+Core-owned `program` / `tier` configuration tables seeded by [`V2`](https://github.com/batnam/rochallor-loyalty/blob/main/src/loyalty-core/src/main/resources/db/migration/V2__seed_program.sql).
 
 V8–V9 store complete grants, refund decisions and supporting lookups. V10–V12 pin
 customer identity and deployment configuration. V13 records membership and tier history.
 V14–V15 track each program's grant, pending refund and sources without targets. V16
 captures approval target versions. V17–V19 cover enrollment cutoffs, recovery
 shortfalls and partial receipts. V20–V22 add fact upgrade approvals, expiry
-conversions and evidence for returning customers. The authoritative definitions are the Flyway scripts
+conversions and evidence for returning customers. V23–V25 persist the submission key,
+reviewed requirements and rule workflow case alongside its program route. The authoritative definitions are the Flyway scripts
 in `src/main/resources/db/migration`.
 
 Refunds use cumulative fractions of posted grants after caps. Apply only the difference
@@ -382,8 +335,8 @@ from prior clawbacks. Missing or expired evidence can require review. Approval d
 retain the checker and a fingerprint of the original proof. API responses expose a
 public reference. Recovery must present the original decision and actor.
 
-Outbound event envelopes (`event` package): `LedgerEvent` (`loyalty.ledger.*`), `MemberEvent`
-(`loyalty.member.*`) — self-describing, keyed by `memberId`, `Instant` as ISO-8601, byte-compatible
+Outbound event envelopes (`event` package): `LedgerEvent` (`loyalty.ledger.v1`), `MemberEvent`
+(`loyalty.member.v1`) — self-describing, keyed by `memberId`, `Instant` as ISO-8601, byte-compatible
 with the bridge's Jackson-2 serialization.
 
 ## 7. Error handling, idempotency, tracing
@@ -409,7 +362,7 @@ with the bridge's Jackson-2 serialization.
 
 ## 9. Build & run
 
-See [`README.md`](README.md). `./gradlew test` runs the end-to-end IT against Testcontainers Postgres
+See [`README.md`](../../docs/services/loyalty-core.md). `./gradlew test` runs the end-to-end IT against Testcontainers Postgres
 + Kafka (Docker required; skipped otherwise). Requires a JDK 25 toolchain.
 
 ## 10. Operating it
@@ -435,5 +388,5 @@ See [`README.md`](README.md). `./gradlew test` runs the end-to-end IT against Te
 - Component view: [C4 L3 `loyalty-core`](../../docs/c4/level-3-loyalty-core.md)
 - Container view: [C4 L2](../../docs/c4/level-2-containers.md)
 - Internal API: [`docs/openapi/internal/loyalty-core.yaml`](../../docs/openapi/internal/loyalty-core.yaml)
-- Glossary & invariants: [`CONTEXT.md`](../../CONTEXT.md)
-- Upstream producer of `loyalty.member.lifecycle.v1`: [`loyalty-integration-bridge`](../loyalty-integration-bridge/README.md)
+- Glossary & invariants: [`CONTEXT.md`](../../docs/domain-context.md)
+- Upstream producer of `loyalty.member.lifecycle.v1`: [`loyalty-integration-bridge`](../../docs/services/loyalty-integration-bridge.md)

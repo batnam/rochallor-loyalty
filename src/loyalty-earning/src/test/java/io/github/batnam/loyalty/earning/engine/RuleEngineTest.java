@@ -11,6 +11,7 @@ import io.github.batnam.loyalty.earning.ledger.LedgerClient;
 import io.github.batnam.loyalty.earning.ledger.LedgerEarnRequest;
 import io.github.batnam.loyalty.earning.member.MemberRef;
 import io.github.batnam.loyalty.earning.outbox.OutboxRelay;
+import io.github.batnam.loyalty.earning.policy.PolicyDelivery;
 import io.github.batnam.loyalty.earning.rule.ActiveRule;
 import io.github.batnam.loyalty.earning.rule.Rules;
 import io.github.batnam.loyalty.earning.rule.SourceCapConfig;
@@ -65,9 +66,10 @@ class RuleEngineTest {
             new EarningProperties.Outbox(100), new EarningProperties.CapPurge("0 0 3 * * *"),
             new EarningProperties.Recovery(20,60,500,24));
 
+    private final ObjectMapper mapper = new ObjectMapper().registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule());
     private final RuleEngine engine = new RuleEngine(idem, rules, sourceCaps, new DslInterpreter(),
-            caps, ledger, outbox, props, org.springframework.transaction.support.TransactionOperations.withoutTransaction(),
-            new ObjectMapper().registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule()),
+            caps, ledger, new PolicyDelivery(idem, mock(org.springframework.jdbc.core.JdbcTemplate.class), mapper, outbox, props),
+            org.springframework.transaction.support.TransactionOperations.withoutTransaction(), mapper,
             mock(io.github.batnam.loyalty.earning.replay.EarnEventLogRepository.class),
             mock(io.github.batnam.loyalty.earning.policy.PolicyEvaluator.class),
             mock(io.github.batnam.loyalty.earning.member.MemberResolver.class));
@@ -82,7 +84,7 @@ class RuleEngineTest {
     void noSourceCapByDefault() {
         // Default: no Source-Aggregate Cap configured (the seeded-empty production state), so existing
         // behaviour is unchanged. Tests that exercise the cap override this stub.
-        when(idem.delivered(anyString(), anyLong())).thenReturn(1);
+        when(idem.delivered(anyString(), anyLong(), anyString())).thenReturn(1);
         when(sourceCaps.findForSource(anyLong(), anyString())).thenReturn(Optional.empty());
     }
 

@@ -2,8 +2,8 @@
 #
 #   cd src && docker compose up --build
 #
-# Brings up shared infra (one Postgres with a database per service, one single-node
-# KRaft Kafka) and all seven loyalty services. Ports mirror the base-url scheme the
+# Starts the seven services, their PostgreSQL databases, Kafka and Rochallor
+# Engine with its own database and definition publisher. Ports mirror the base-url scheme the
 # services use among themselves (core 8081 … bridge 8085, BFFs 8090/8091), and the
 # cross-service URLs are overridden to the in-network service names below.
 #
@@ -72,16 +72,66 @@ services:
       timeout: 10s
       retries: 15
 
+  # ---- Workflow infrastructure. No Engine or workflow database host ports. ----
+  workflow-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: workflow
+      POSTGRES_PASSWORD: workflow
+      POSTGRES_DB: workflow
+    networks: [workflow-storage]
+    volumes:
+      - workflow-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "workflow", "-d", "workflow"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  rochallor-engine:
+    image: ghcr.io/batnam/rochallor-engine:v1.3.1@sha256:02a1e7d42a7dd4bf7a4e1712593dcfad2ee45204f7b7ab8d8c59dc9d5834e528
+    restart: unless-stopped
+    networks: [workflow, workflow-storage]
+    depends_on:
+      workflow-db:
+        condition: service_healthy
+    environment:
+      WE_POSTGRES_DSN: postgres://workflow:workflow@workflow-db:5432/workflow?sslmode=disable
+      WE_DISPATCH_MODE: polling
+      WE_ORDERED_BRANCH_WRITES: "true"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/readyz"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  workflow-init:
+    image: python:3.12-slim
+    networks: [workflow]
+    depends_on:
+      rochallor-engine:
+        condition: service_healthy
+    volumes:
+      - ../workflows:/workflows:ro
+      - ../deployment/rochallor-engine/publish.py:/publish.py:ro
+    command: ["python", "/publish.py"]
+    restart: "no"
+
   # ---- core backend services ----------------------------------------------
   loyalty-core:
     build: { context: loyalty-core, dockerfile: ../Dockerfile }
     image: loyalty-core:local
+    networks: [default, workflow]
     environment:
       <<: *backend-env
       SERVER_PORT: 8081
       DB_URL: jdbc:postgresql://postgres:5432/loyalty_core
       EARNING_BASE_URL: http://loyalty-earning:8082
       REDEMPTION_BASE_URL: http://loyalty-redemption:8083
+      BANK_WORKFLOW_KEY: ${BANK_WORKFLOW_KEY:-local-admin-workflow}
+      BANK_WORKFLOW_ROCHALLOR: http://rochallor-engine:8080
+      BANK_WORKFLOW_ROCHALLOR_KEY: ${BANK_WORKFLOW_ROCHALLOR_KEY:-local-engine-client}
+      BANK_WORKFLOW_OBSERVE_PROGRAM: "1"
     ports:
       - "8081:8081"
     depends_on: *infra-deps
@@ -101,12 +151,14 @@ services:
   loyalty-redemption:
     build: { context: loyalty-redemption, dockerfile: ../Dockerfile }
     image: loyalty-redemption:local
+    networks: [default, workflow]
     environment:
       <<: *backend-env
       SERVER_PORT: 8083
       DB_URL: jdbc:postgresql://postgres:5432/loyalty_redemption
       CORE_BASE_URL: http://loyalty-core:8081
       CAMPAIGN_BASE_URL: http://loyalty-campaign:8084
+      REDEMPTION_WORKFLOW_URL: http://rochallor-engine:8080
       REDEMPTION_CASHBACK_ACCOUNT_KEY: ${REDEMPTION_CASHBACK_ACCOUNT_KEY:-local-development-only}
       # PAYMENT_HUB_BASE_URL / VOUCHER_PARTNER_BASE_URL: external systems, no local stub.
     ports:
@@ -159,6 +211,7 @@ services:
     image: loyalty-admin-bff:local
     environment:
       SERVER_PORT: 8091
+      BANK_WORKFLOW_KEY: ${BANK_WORKFLOW_KEY:-local-admin-workflow}
       CORE_BASE_URL: http://loyalty-core:8081
       EARNING_BASE_URL: http://loyalty-earning:8082
       REDEMPTION_BASE_URL: http://loyalty-redemption:8083
@@ -173,3 +226,10 @@ services:
 
 volumes:
   pgdata:
+  workflow-data:
+
+networks:
+  workflow:
+    internal: true
+  workflow-storage:
+    internal: true

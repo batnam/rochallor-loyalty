@@ -15,10 +15,12 @@ import io.github.batnam.loyalty.redemption.ledger.LedgerDtos.ReservationResponse
 import io.github.batnam.loyalty.redemption.reward.RewardView;
 import io.github.batnam.loyalty.redemption.reward.Rewards;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.support.TransactionOperations;
 
 import java.time.Instant;
 import java.util.Optional;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -70,9 +72,10 @@ class RedemptionOrchestratorTest {
             new RedemptionProperties.Campaign("http://camp"),
             900, new RedemptionProperties.Outbox(100));
 
+    private final VoucherWorkflows workflows = mock(VoucherWorkflows.class);
     private final RedemptionOrchestrator orchestrator = new RedemptionOrchestrator(
             rewards, new EligibilityEngine(), ledger, registry, sagas, idem, outbox, props,
-            TransactionOperations.withoutTransaction(), null);
+            TransactionOperations.withoutTransaction(), null, workflows);
 
     private RewardView voucherReward() {
         return new RewardView(REWARD, PROGRAM, "THIRD_PARTY_VOUCHER", COST, "{}", 1, true);
@@ -90,6 +93,7 @@ class RedemptionOrchestratorTest {
         var saved = new java.util.concurrent.atomic.AtomicReference<RedemptionSaga>();
         when(sagas.save(any(RedemptionSaga.class))).thenAnswer(i -> {
             saved.set(i.getArgument(0));
+            ReflectionTestUtils.setField(saved.get(), "sagaId", 101L);
             return saved.get();
         });
         when(sagas.findBySagaId(any())).thenAnswer(i -> Optional.of(saved.get()));
@@ -204,6 +208,7 @@ class RedemptionOrchestratorTest {
     @Test
     void expiryAndLateWebhookReturnTheLastVoucherOnlyOnce() {
         RedemptionSaga pending = RedemptionSaga.reserved(PROGRAM, MEMBER, REWARD, "THIRD_PARTY_VOUCHER", COST, RESERVATION);
+        ReflectionTestUtils.setField(pending, "sagaId", 101L);
         pending.beginFulfilling();
         pending.awaitResume("late");
         when(sagas.findByReservationId(RESERVATION)).thenReturn(Optional.of(pending));
@@ -226,8 +231,40 @@ class RedemptionOrchestratorTest {
     }
 
     @Test
+    void workflowOnlySettlesVerifiedJobsAndReplaysWithoutASecondCommit() {
+        var saga = RedemptionSaga.reserved(PROGRAM, MEMBER, REWARD, "THIRD_PARTY_VOUCHER", COST, RESERVATION);
+        ReflectionTestUtils.setField(saga, "sagaId", 101L);
+        saga.beginFulfilling();
+        saga.awaitResume("handle");
+        when(sagas.findByExternalRef("handle")).thenReturn(Optional.of(saga));
+        when(sagas.findBySagaId(101L)).thenReturn(Optional.of(saga));
+        when(registry.resolve(RewardType.THIRD_PARTY_VOUCHER)).thenReturn(adapter);
+        var issued = FulfilmentResult.success("code");
+        when(adapter.resume(eq("handle"), any())).thenReturn(Optional.of(issued));
+        when(workflows.record(101L, issued)).thenReturn(true);
+        var reference = UUID.randomUUID();
+        when(workflows.verify(reference, "instance", false)).thenThrow(new IllegalStateException("wrong outcome"));
+        when(workflows.verify(reference, "instance", true)).thenReturn(new VoucherWorkflows.Settlement(101L, "code"));
+        when(ledger.commit(RESERVATION, "code", null)).thenReturn(901L);
+
+        orchestrator.resume("handle", new PartnerOutcome(true, "code", null));
+        assertThatThrownBy(() -> orchestrator.settleVoucher(reference, "instance", false))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(saga.getStatus()).isEqualTo(SagaStatus.FULFILLING);
+        verify(ledger, never()).commit(anyLong(), anyString(), any());
+
+        orchestrator.settleVoucher(reference, "instance", true);
+        orchestrator.settleVoucher(reference, "instance", true);
+        assertThat(saga.getStatus()).isEqualTo(SagaStatus.COMMITTED);
+        assertThat(saga.getLateDeliveryAt()).isNull();
+        verify(ledger).commit(RESERVATION, "code", null);
+        verify(outbox).enqueue(anyString(), eq("RedemptionCompleted"), anyString(), anyString(), any());
+    }
+
+    @Test
     void resumeSuccessCommitsAndEmitsCompleted() {
         RedemptionSaga parked = RedemptionSaga.reserved(PROGRAM, MEMBER, REWARD, "THIRD_PARTY_VOUCHER", COST, RESERVATION);
+        ReflectionTestUtils.setField(parked, "sagaId", 101L);
         parked.beginFulfilling();
         parked.awaitResume("VOUCHER-REF-1");
         when(sagas.findByExternalRef("VOUCHER-REF-1")).thenReturn(Optional.of(parked));
@@ -247,6 +284,7 @@ class RedemptionOrchestratorTest {
     @Test
     void resumeFailureReleasesAndEmitsFailed() {
         RedemptionSaga parked = RedemptionSaga.reserved(PROGRAM, MEMBER, REWARD, "THIRD_PARTY_VOUCHER", COST, RESERVATION);
+        ReflectionTestUtils.setField(parked, "sagaId", 101L);
         parked.beginFulfilling();
         parked.awaitResume("VOUCHER-REF-2");
         when(sagas.findByExternalRef("VOUCHER-REF-2")).thenReturn(Optional.of(parked));

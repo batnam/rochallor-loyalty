@@ -8,6 +8,7 @@ import io.github.batnam.loyalty.earning.consume.EarnEvent;
 import io.github.batnam.loyalty.earning.dsl.RuleDsl;
 import io.github.batnam.loyalty.earning.engine.IdempotencyRepository;
 import io.github.batnam.loyalty.earning.engine.RuleEngine;
+import io.github.batnam.loyalty.earning.ledger.LedgerClient;
 import io.github.batnam.loyalty.earning.member.MemberRef;
 import io.github.batnam.loyalty.earning.outbox.OutboxEntry;
 import io.github.batnam.loyalty.earning.outbox.OutboxRepository;
@@ -34,6 +35,7 @@ import org.springframework.kafka.test.utils.KafkaTestUtils;
 import org.springframework.web.client.RestClient;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.annotation.Transactional;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -45,10 +47,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.equalTo;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
+import static com.github.tomakehurst.wiremock.client.WireMock.getRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.okJson;
 import static com.github.tomakehurst.wiremock.client.WireMock.matchingJsonPath;
 import static com.github.tomakehurst.wiremock.client.WireMock.post;
@@ -124,6 +130,11 @@ class EarningIntegrationTest {
         registry.add("earning.recovery.warning-count", () -> 1);
         registry.add("bank.policy.sources.scores.programs", () -> "1");
         registry.add("bank.policy.sources.scores.service-key", () -> "test-fixture-key");
+        registry.add("bank.policy.sources.verified.fields.rating", () -> "NUMBER");
+        registry.add("bank.policy.sources.verified.programs", () -> "1");
+        registry.add("bank.policy.sources.verified.service-key", () -> "verified-test");
+        registry.add("bank.policy.sources.verified.require-reference", () -> true);
+        registry.add("bank.policy.sources.verified.url", () -> CORE.baseUrl() + "/verified");
     }
 
     @BeforeAll
@@ -132,6 +143,7 @@ class EarningIntegrationTest {
     }
 
     @Autowired RuleEngine engine;
+    @MockitoSpyBean LedgerClient ledger;
     @Autowired EarnSourceRegistry registry;
     @Autowired EarnSourceRepository earnSources;
     @Autowired RuleRepository ruleRepo;
@@ -860,6 +872,13 @@ class EarningIntegrationTest {
         assertThat(replayStore.resolution(event.eventId())).isEqualTo("PLANNED");
         assertThat(idempotency.count()).isOne();
         http.post().uri(path).header("X-Service-Key","test-fixture-key").body(current).retrieve().toBodilessEntity();
+        var interval = Map.of("policy", mapper.convertValue(spec,Map.class), "from", at.minusSeconds(1).toString(),
+                "to", at.plusSeconds(1).toString());
+        var forecast = mapper.readTree(http.post().uri("/programs/1/policies/simulate").body(interval)
+                .retrieve().body(String.class));
+        assertThat(forecast.get("totalRedeemable").asLong()).isEqualTo(100);
+        assertThat(forecast.get("missing").asInt()).isOne(); // The original decision still awaits retry.
+        assertThat(postedGrants()).isZero();
         listener.onEarnEvent(message);
         listener.onEarnEvent(message);
         assertThat(postedGrants()).isOne();
@@ -872,6 +891,50 @@ class EarningIntegrationTest {
         assertThat(statusOf("/programs/1/policies/simulate",request,view)[0]).isEqualTo(200);
         assertThat(mapper.readTree(view.toString()).path("missing").asInt()).isOne();
         assertThat(mapper.readTree(view.toString()).path("totalRedeemable").asLong()).isZero();
+    }
+
+    @Test
+    void historyRechecksRequiredReferencesWithoutChangingThePostedDecision() throws Exception {
+        var spec = policy("score");
+        spec.putArray("facts").addObject().put("name","score").put("type","NUMBER").put("version",1)
+                .put("source","verified").put("field","rating").put("maxAgeSeconds",60);
+        release(PROGRAM, spec, Instant.EPOCH);
+        var event = cardSpend("saved-rating", 100);
+        var at = event.occurredAt();
+        var db = new org.springframework.jdbc.core.JdbcTemplate(dataSource);
+        String insert = """
+                insert into policy_fact(program_id,customer_id,source,observed_at,fields,source_ref)
+                values (1,?,'verified',?,?::jsonb,?)
+                """;
+        db.update(insert, CUSTOMER, java.sql.Timestamp.from(at.minusSeconds(10)), "{\"rating\":5}", "FIRST");
+        replayStore.insertIgnore(event.eventId(), event.source(), CUSTOMER, mapper.writeValueAsString(event.payload()), at);
+        engine.processTargets(event, List.of(MEMBER_REF), true);
+        var request = Map.of("policy", mapper.convertValue(spec, Map.class),
+                "from", at.minusSeconds(1).toString(), "to", at.plusSeconds(1).toString());
+        String simulate = "/programs/1/policies/simulate";
+        String decision = "/programs/1/policies/decisions?eventId=saved-rating";
+        db.update(insert, CUSTOMER, java.sql.Timestamp.from(at), "{\"rating\":9}", "SECOND");
+        var frozen = mapper.readTree(http.post().uri(simulate).body(request).retrieve().body(String.class));
+        assertThat(frozen.get("totalRedeemable").asLong()).isEqualTo(5);
+
+        // Model evidence retained before references became mandatory.
+        db.update("update policy_decision set facts=facts #- '{_source.score,reference}' where event_id='saved-rating'");
+        db.update("update policy_fact set source_ref=null where source='verified'");
+        var before = mapper.readTree(http.get().uri(decision).retrieve().body(String.class));
+        var missing = mapper.readTree(http.post().uri(simulate).body(request).retrieve().body(String.class));
+        assertThat(missing.get("totalRedeemable").asLong()).isZero();
+        assertThat(missing.get("previousRedeemable").asLong()).isEqualTo(5);
+        assertThat(missing.get("missing").asInt()).isOne();
+
+        // A later observation from a text mapping cannot supply the numeric rating.
+        db.update(insert, CUSTOMER, java.sql.Timestamp.from(at.minusSeconds(5)), "{\"rating\":\"9\"}", "TEXT");
+        db.update(insert, CUSTOMER, java.sql.Timestamp.from(at.minusSeconds(60)), "{\"rating\":7}", "VALID");
+        var replaced = mapper.readTree(http.post().uri(simulate).body(request).retrieve().body(String.class));
+        assertThat(replaced.get("totalRedeemable").asLong()).isEqualTo(7);
+        assertThat(replaced.get("missing").asInt()).isZero();
+        assertThat(mapper.readTree(http.get().uri(decision).retrieve().body(String.class))).isEqualTo(before);
+        assertThat(postedGrants()).isOne();
+        CORE.verify(0, getRequestedFor(urlPathEqualTo("/verified")));
     }
 
     @Test
@@ -995,7 +1058,42 @@ class EarningIntegrationTest {
     }
 
     @Test
-    void independentBenefitCanPostBeforeAnotherGroupGetsItsObservation() throws Exception {
+    void retryUsesSavedProgressBeforeReopeningRepairedMemberships() throws Exception {
+        activeRule(RATE_RULE);
+        var event = cardSpend("repaired", 25000);
+        replayStore.insertIgnore(event.eventId(), event.source(), CUSTOMER,
+                mapper.writeValueAsString(event.payload()), event.occurredAt());
+        var targets = List.of(new MemberRef(41L,1L,"HISTORY_UNKNOWN",null),
+                new MemberRef(42L,2L,"HISTORY_UNKNOWN",null));
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(okJson("""
+                [{"memberId":41,"programId":1,"status":"ACTIVE"},{"memberId":42,"programId":2,"status":"ACTIVE"}]
+                """)));
+        CORE.stubFor(post(urlEqualTo("/ledger/earn-events")).withRequestBody(matchingJsonPath("$.programId",equalTo("2")))
+                .willReturn(aResponse().withStatus(503)));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> engine.processTargets(event, targets, true))
+                .isInstanceOf(org.springframework.web.client.RestClientException.class);
+        var progress = idempotency.findByEventIdOrderByProgramId(event.eventId());
+        assertThat(progress.getFirst().getPendingRequest()).isNull();
+        String pending = progress.getLast().getPendingRequest();
+        assertThat(mapper.readTree(pending).get("grants")).isEmpty();
+        assertThat(replayStore.resolution(event.eventId())).isEqualTo("PLANNED");
+
+        CORE.resetRequests();
+        CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(aResponse().withStatus(503)));
+        CORE.stubFor(post(urlEqualTo("/ledger/earn-events")).willReturn(okJson("[]")));
+        var listener = new io.github.batnam.loyalty.earning.consume.EarnEventConsumer(
+                mapper, replayStore, resolver, engine, props, true);
+        listener.onEarnEvent(mapper.writeValueAsString(event));
+        CORE.verify(0, getRequestedFor(urlPathEqualTo("/members/earn-targets")));
+        CORE.verify(0, postRequestedFor(urlEqualTo("/ledger/earn-events/no-targets")));
+        var attempts = CORE.findAll(postRequestedFor(urlEqualTo("/ledger/earn-events")));
+        assertThat(attempts).hasSize(1);
+        assertThat(mapper.readTree(attempts.getFirst().getBodyAsString())).isEqualTo(mapper.readTree(pending));
+        assertThat(replayStore.resolution(event.eventId())).isEqualTo("TARGETS");
+        assertThat(outbox.count()).isOne();
+    }
+
+    private EarnEvent independentGroups() throws Exception {
         var spec = mapper.readTree("""
                 {"dslVersion":2,"earnSource":"CARD_SPEND","groups":{"a":"STACK","b":"STACK"},
                  "facts":[{"name":"score","type":"NUMBER","version":1,"source":"scores",
@@ -1008,6 +1106,18 @@ class EarningIntegrationTest {
         registry.transitionStatus("checker", draft.getRuleId(), RuleStatus.ACTIVE, "a", 1L, 1);
         var event = new EarnEvent("groups", "v1", at, 1, CUSTOMER, "CARD_SPEND", Map.of("amount",100,"currency","USD"));
         replayStore.insertIgnore("groups", "CARD_SPEND", CUSTOMER, mapper.writeValueAsString(event.payload()), at);
+        return event;
+    }
+
+    private void provideScore(EarnEvent event) {
+        http.post().uri("/programs/1/policies/facts/scores").header("X-Service-Key","test-fixture-key")
+                .body(Map.of("customerId",CUSTOMER,"observedAt",event.occurredAt().minusSeconds(10).toString(),
+                        "fields",Map.of("rating",80))).retrieve().toBodilessEntity();
+    }
+
+    @Test
+    void independentBenefitCanPostBeforeAnotherGroupGetsItsObservation() throws Exception {
+        var event = independentGroups();
         engine.processTargets(event, List.of(MEMBER_REF), true);
         assertThat(replayStore.resolution("groups")).isEqualTo("PLANNED");
         var queue = mapper.readTree(http.get().uri("/programs/1/policies/pending").retrieve().body(String.class));
@@ -1018,14 +1128,77 @@ class EarningIntegrationTest {
         var trace = mapper.readTree(http.get().uri("/programs/1/policies/decisions?eventId=groups").retrieve().body(String.class));
         assertThat(trace.path("redeemable").asLong()).isEqualTo(50);
         assertThat(trace.path("deliveryPending").asBoolean()).isFalse();
+        assertThat(engine.processTargets(event, List.of(), true)).isEmpty();
         assertThat(postedGrants()).isOne();
-        http.post().uri("/programs/1/policies/facts/scores").header("X-Service-Key","test-fixture-key")
-                .body(Map.of("customerId",CUSTOMER,"observedAt",at.minusSeconds(10).toString(),
-                             "fields",Map.of("rating", 80))).retrieve().toBodilessEntity();
+        provideScore(event);
         assertThat(engine.processTargets(event, List.of(), true).getFirst().totalRedeemableDelta()).isEqualTo(80);
         assertThat(engine.processTargets(event, List.of(), true)).isEmpty();
         assertThat(replayStore.resolution("groups")).isEqualTo("TARGETS");
         assertThat(idempotency.count()).isOne();
+    }
+
+    private void assertGroupProgress(EarnEvent event, long points, boolean pending, int incomplete) throws Exception {
+        String path = "/programs/1/policies/";
+        var decision = mapper.readTree(http.get().uri(path+"decisions?eventId=groups").retrieve().body(String.class));
+        assertThat(decision.get("deliveryPending").asBoolean()).isEqualTo(pending);
+        assertThat(decision.get("redeemable").asLong()).isEqualTo(points);
+        assertThat(decision.get("qualifying").asLong()).isEqualTo(points);
+        var at = event.occurredAt();
+        var request = Map.of("policy", mapper.convertValue(policy("80"), Map.class),
+                "from", at.minusSeconds(1).toString(), "to", at.plusSeconds(1).toString());
+        var history = mapper.readTree(http.post().uri(path+"simulate").body(request).retrieve().body(String.class));
+        assertThat(history.get("previousRedeemable").asLong()).isEqualTo(points);
+        assertThat(history.get("previousQualifying").asLong()).isEqualTo(points);
+        assertThat(history.get("missing").asInt()).isEqualTo(incomplete);
+        var queue = mapper.readTree(http.get().uri(path+"pending").retrieve().body(String.class));
+        assertThat(queue.get("pending").asInt()).isEqualTo(incomplete);
+    }
+
+    @Test
+    void pendingSupplementIsCountedOnceUntilCoreConfirms() throws Exception {
+        var event = independentGroups();
+        engine.processTargets(event, List.of(MEMBER_REF), true);
+        assertGroupProgress(event, 50, false, 1);
+        provideScore(event);
+        var lost = CORE.stubFor(post(urlEqualTo("/ledger/earn-events")).willReturn(aResponse().withStatus(503)));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> engine.processTargets(event, List.of(), true))
+                .isInstanceOf(org.springframework.web.client.RestClientException.class);
+        assertGroupProgress(event, 80, true, 1);
+        assertThat(outbox.count()).isZero();
+        CORE.removeStub(lost);
+        engine.processTargets(event, List.of(), true);
+        assertGroupProgress(event, 80, false, 0);
+        assertThat(outbox.count()).isOne();
+    }
+
+    @Test
+    void latePartialConfirmationCannotReopenTheFinalDecision() throws Exception {
+        var event = independentGroups();
+        var received = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(call -> {
+            var response = call.callRealMethod();
+            received.countDown();
+            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            return response;
+        }).when(ledger).postEvent(org.mockito.ArgumentMatchers.argThat(r -> Boolean.TRUE.equals(r.partial())));
+        var partial = CompletableFuture.supplyAsync(() -> engine.processTargets(event, List.of(MEMBER_REF), true));
+        try {
+            assertThat(received.await(10, TimeUnit.SECONDS)).isTrue();
+            assertGroupProgress(event, 0, true, 1);
+            assertThat(outbox.count()).isZero();
+            provideScore(event);
+            assertThat(engine.processTargets(event, List.of(), true).getFirst().totalRedeemableDelta()).isEqualTo(80);
+        } finally {
+            release.countDown();
+        }
+        assertThat(partial.get(10, TimeUnit.SECONDS).getFirst().replayed()).isTrue();
+        assertGroupProgress(event, 80, false, 0);
+        assertThat(engine.processTargets(event, List.of(), true)).isEmpty();
+        assertThat(outbox.count()).isOne();
+        var earned = pointsEarnedOutbox();
+        assertThat(earned.get("totalRedeemableDelta").asLong()).isEqualTo(80);
+        assertThat(earned.get("entryIds").toString()).isEqualTo("[777,778]");
     }
 
     @Test

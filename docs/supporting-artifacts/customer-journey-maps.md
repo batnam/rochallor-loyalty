@@ -1,9 +1,11 @@
 # Rochallor Loyalty Platform — Customer Journey Maps
 
-These journeys describe proposed bank app experiences. Protected Mobile currently supports opt-in, balance, transactions, redemption and order status. Tier, catalogue and drawing screens need separate bank integration. For bank profiles, a purchase before enrollment earns zero even when delivered later. Use `occurredAt` when explaining a missing award.
+These maps combine the proposed bank app experience with the [Mobile API](api-catalogue.md). Protected Mobile supports seven v2 operations across opt-in, opt-out, balance, transactions, eligible rewards, redemption and order status. Dedicated tier and drawing screens use compatibility routes and need bank integration for protected access.
+
+Bank profiles evaluate membership at `occurredAt`. A purchase before enrollment normally earns zero. A bank-approved lookback policy can allow an exception. For a missing award, ask operations to check the saved program decision and receipt.
 
 
-> **Artifact §10.4** of [`enterprise-architect.md`](../enterprise-architect.md#104-supporting-artifacts-to-build).
+> **Artifact §10.4** of [`enterprise-architect.md`](../enterprise-architect.md#104-supporting-artifacts).
 > Detailed maps for the four member-critical journeys — **Earn, Redeem, Tier Up, Sweepstakes Win** — expanding the single overview in [§3.3](../enterprise-architect.md#33-customer-journey-map-persona-retail-loyalty-member). Each map ties the *frontstage* (what the member does/feels) to the *backstage* (the §4.6 flows, the events in [`event-catalogue.md`](event-catalogue.md), and the endpoints in [`api-catalogue.md`](api-catalogue.md)).
 
 ---
@@ -24,43 +26,30 @@ Loyalty is a **tier-2** experience (P9): it must *delight when up* and *never bl
 
 Each journey is a table of **stages** (columns) × **lanes** (rows): **Doing** · **Touchpoint** · **Thinking & Feeling** (emotion arc 😀 delighted / 🙂 satisfied / 😐 neutral / 😟 anxious / 😡 frustrated) · **Backstage** (systems & events) · **Pain points** · **Opportunities**. "Moments that matter" call out the make-or-break interactions.
 
-<p align="center">
-  <img src="../images/JourneyRelationshipArc.svg" alt="">
-</p>
 
-```plantuml
-@startuml JourneyRelationshipArc
-title Where the four journeys sit on the member relationship arc
-
-skinparam shadowing false
-skinparam state {
-  BackgroundColor #C8E6C9
-  BorderColor #424242
-}
-
-[*] --> Discover
-Discover --> OptIn : Join + accept T&Cs\n(welcome bonus)
-OptIn --> Earn
-state "EARN  (J1)" as Earn
-state "TRACK / TIER UP  (J3)" as Tier
-state "REDEEM  (J2)" as Redeem
-state "SWEEPSTAKES  (J4)" as Sweep
-Earn --> Tier : qualifying balance grows
-Tier --> Redeem : spends redeemable balance
-Redeem --> Sweep : entry = a redemption
-Sweep --> Earn : re-engage
-Tier --> Earn : keep spending
-Redeem --> Earn : redeeming does NOT drop tier
-Earn --> Expiry : cohort ages
-state "POINTS EXPIRING" as Expiry
-Expiry --> Earn : 30/60-day nudge re-engages
-
-note bottom of Redeem
-  Redeem never lowers Tier — the
-  delight moment that keeps members
-  spending their points.
-end note
-@enduml
+```mermaid
+stateDiagram-v2
+    [*] --> Discover
+    Discover --> OptIn : Join + accept T&Cs<br/>(welcome bonus)
+    OptIn --> Earn
+    state "EARN  (J1)" as Earn
+    state "TRACK / TIER UP  (J3)" as Tier
+    state "REDEEM  (J2)" as Redeem
+    state "SWEEPSTAKES  (J4)" as Sweep
+    Earn --> Tier : qualifying balance grows
+    Tier --> Redeem : spends redeemable balance
+    Redeem --> Sweep : entry = a redemption
+    Sweep --> Earn : re-engage
+    Tier --> Earn : keep spending
+    Redeem --> Earn : redeeming does NOT drop tier
+    Earn --> Expiry : cohort ages
+    state "POINTS EXPIRING" as Expiry
+    Expiry --> Earn : 30/60-day nudge re-engages
+    note right of Redeem
+    Redeem never lowers Tier — the
+    delight moment that keeps members
+    spending their points.
+    end note
 ```
 
 ---
@@ -85,6 +74,8 @@ end note
 ---
 
 ## 4. Journey 2 — Redeem
+
+Read the eligible catalogue at `GET /v2/me/programs/{programId}/rewards`. Show the quoted cost and submit the accepted `rewardRevision`. On `QUOTE_CHANGED` refresh and reconfirm. When the order is pending, show its existing reference and poll its status. Operations checks the protected hold and independent bank statement if the outcome stays unknown.
 
 **Goal:** turn points into real value, confidently. **SLA:** sync reserve+commit p95 < 1.5s (§4.6.2). Two-phase reservation makes the balance feel responsive while keeping the ledger clean.
 
@@ -114,7 +105,7 @@ end note
 | **Doing** | Sees "Silver — 600 pts to Gold" | Keeps spending as normal | Sees progress bar near full | Gets "You're now Gold!" push | Notices a Gold-only reward / higher multiplier |
 | **Touchpoint** | Loyalty tab tier card | (background) | Progress bar | Push + in-app celebration | Rewards list + bigger earns |
 | **Thinking & Feeling** | 🙂 "I'm close-ish" | 😐 | 😀 "almost there" | 😀 "made it!" | 😀 "this is worth staying for" |
-| **Backstage** | mobile-bff `GET /me/programs/{id}/tier` (progress %, never raw qualifying) | each Earned entry updates qualifying projection | — | qualifying crosses `tier.threshold` → core emits `loyalty.member.tier_changed.v1` (`direction: UP`) → notification | tier `benefits.multiplier` now applied on earn (DSL `tierMultiplier`); tier-gated rewards unlocked |
+| **Backstage** | Local tier route shows progress | Qualifying entries feed the projection | — | Core evaluates thresholds and any grace period | Verify reward eligibility for the current tier. Dedicated tier notifications remain proposed. |
 | **Pain points** | opaque "how do I level up?" | confusion: "I redeemed, will I drop?" | unclear what counts toward tier | downgrade anxiety | benefits not obvious post-upgrade |
 | **Opportunities** | explain qualifying vs redeemable simply (progress bar, not raw number) | **reassure: spending points won't cost you your tier** | "spend X more on dining for 3× to reach Gold faster" | celebratory moment + concrete new benefits | spotlight newly-unlocked rewards and the higher multiplier |
 
@@ -135,7 +126,7 @@ end note
 | **Doing** | Sees campaign banner | Taps "Enter (1,000 pts)" | (lives her life) | Gets "🎉 You won!" push | Gets gentle "not this time" (optional) |
 | **Touchpoint** | Campaign card | Reward-style confirm | — | Winner push + prize | Optional consolation push |
 | **Thinking & Feeling** | 🙂 "ooh, a prize" | 🙂 "worth a shot" | 😐 "did I win?" | 😀 "I won!" | 😟→🙂 "oh well — was it fair?" |
-| **Backstage** | mobile-bff `GET /me/programs/{id}/campaigns` | `POST /redemptions` (sweepstakes reward) → reserve→commit → SweepstakesAdapter → campaign `drawing_entry`; `redemption.completed.v1` | entry window open until `drawing.scheduled_at` | scheduled draw: seeded-RNG → `winner_record{seed_hex, winner_index}` → `loyalty.campaign.drawing_completed.v1` + `winner_selected.v1`; prize via standard reward pipeline | fan-out notification to non-winners (configurable) |
+| **Backstage** | Local campaign list | Redemption reserves points and requests an entry. Campaign enforces entry limits. | Drawing stays open until scheduled selection | Campaign saves winners and emits results. Prize fulfillment requires a separate integration. | Non-winner communication is proposed. |
 | **Pain points** | unclear odds / cost | "did my entry register?" | silence = doubt | prize delivery delay | suspicion of rigging; feeling of wasted points |
 | **Opportunities** | clear cost, entry window, prize | immediate "Entry confirmed for <drawing>" | "draw happens on <date>" countdown | fast prize fulfilment (reuses cashback/voucher pipeline) | **publishable fairness proof** — the draw is re-verifiable from `seed_hex` + HMAC secret (auditable RNG) |
 
@@ -163,9 +154,5 @@ end note
 |---|---|---|---|
 | Earn | §4.6.1 | `earn.translated`, `earning.points_earned` | `GET /v2/me/programs/{programId}/balance` and `/transactions` under that program |
 | Redeem | §4.6.2 / §4.6.3 | `redemption.completed/failed`, `fulfillment.resume` | `POST /v2/redemptions`, `GET /v2/me/programs/{programId}/redemptions/{id}` |
-| Tier Up/Down | (projection) | `member.tier_changed`, `member.tier_at_risk` | `GET /me/programs/{id}/tier` |
-| Sweepstakes | §4.6.5 | `campaign.drawing_completed`, `campaign.winner_selected` | `POST /redemptions`, `GET /campaigns`, `/drawing-entries` |
-
----
-
-*v0.1 — aligned with the v0.1 architecture. Revisit downgrade messaging once a `LIFETIME` Program is configured and once Mobile v2 renders multiple Programs.*
+| Tier Up/Down | Tier projection | Proposed tier notifications | Compatibility `GET /me/programs/{programId}/tier` |
+| Sweepstakes | §4.6.5 | `campaign.drawing_completed`, `campaign.winner_selected`, `campaign.drawing_void` | Compatibility `POST /redemptions`, `GET /me/programs/{programId}/campaigns` and `GET /me/programs/{programId}/drawing-entries` |

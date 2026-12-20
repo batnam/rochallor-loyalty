@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 COUNTS = {"bank-a": 1, "bank-b": 3, "bank-c": 2}
 
 
-SOURCES = ("src", "sdk", "adapters", "simulators", "deployment", "docs/deployments",
+SOURCES = ("src", "sdk", "adapters", "simulators", "workflows", "deployment", "docs/deployments",
            "docs/openapi", "docs/asyncapi", "docs/dsl", "e2e")
 
 
@@ -133,7 +133,7 @@ def bundle(directory, reports, controls, include_images):
         shutil.copy(controls / f"{bank}.json", directory / f"{bank}.control.json")
     scripts = sorted(ROOT.glob("src/loyalty-*/src/main/resources/db/**/*.sql"))
     contracts = [*ROOT.glob("docs/openapi/**/*.yaml"), *ROOT.glob("docs/asyncapi/**/*.yaml"),
-                 *ROOT.glob("docs/dsl/**/*.json"),
+                 *ROOT.glob("docs/dsl/**/*.json"), *ROOT.glob("workflows/**/*.json"),
                  *ROOT.glob("src/loyalty-integration-bridge/src/main/resources/schema/**/*.json"),
                  ROOT / "docs/deployments/profile.schema.json"]
     subprocess.run(["git", "archive", "--format=tar.gz", "-o", str(directory / "lab-sources.tar.gz"),

@@ -2,22 +2,32 @@
 
 The [policy regression suite](../dsl/business-policies.md) exercises real services in `e2e/test_policy.py`. It checks source caps against preview, replay, shadow cutback, refunds, expiry proposal rejection and independent fact-upgrade approval. Browser coverage in `e2e/policy_studio.cjs` checks the expression round trip, read-only restrictions and narrow screens. Core and Earning integration tests use real PostgreSQL for concurrent updates, missing history, partial receipts and recovery.
 
+## Workflow regression checks
+
+The default E2E stack waits for `workflow-init` to succeed. Verify the Core observation reaches `MATCHED` after approval. For vouchers, compare the completed Engine steps with the saga, reservation and inventory. A decline must release once despite duplicate callbacks. Expiry must finish without a settlement job. Verify that Engine variables contain only the reference and result. Replay and conflicting job tests run in Redemption.
+
+The [Engine runbook](../guides/workflow-engine.md) covers definition checks, recovery and the separate workflow database. The recorded results below describe the earlier baseline.
+
 ## Executed lab checks
 
-The initial 19 December 2026 policy verification used synthetic data and seven pinned service images built from `fe42f2d`. The table below records that run. The [extension report](extension-verification.md) tracks the later regression run and its image IDs. The previous review at `8946964` identified 14 scenarios with partial coverage. All 37 policy criteria now have direct checks of their principal behaviour in the lab. The remaining sections describe the wider test plan. Production readiness still requires independent bank verification.
+The [19 December 2026 extension report](extension-verification.md) records the later run on seven pinned service images. The following results belong to that run. Regenerate evidence when changing a contract, SDK package, profile or service image.
 
 | Suite | Result | Scope |
 |---|---|---|
-| Seven Java builds | 360 passed | Unit and integration suites |
-| Python | 35 checks | Contracts including all five v2 channels, simulator and deployment tools |
-| Installed SDK | 68 passed, 16 skipped | Clean extraction across three profiles. Skips reflect disabled capabilities. |
-| Default E2E | 60 passed | Seven services with PostgreSQL and Kafka. Verify the welcome example against two distinct purchases. |
+| Java | 369 passed | Core 115, Earning 94, Redemption 70, Campaign 37, Admin 16, Mobile 12, Bridge 25 |
+| Tooling | 35 passed | 13 contract, 15 deployment and 7 simulator checks |
+| Extracted Integration SDK | 68 passed, 16 skipped | A, B and C with profile-specific capabilities |
+| Extracted Bank Module SDK | 3 passed | Package contract, samples and rejected functions |
+| Default E2E | 60 passed | Seven services, PostgreSQL, Kafka, two matching reconciliations and a separate four-database restore |
 | Profile and SDK | 6 passed | Identity, currency, mapping and capabilities |
-| Bank journeys | 12 passed | Kafka, HTTP, SOAP and SFTP, one to three programs, quote changes, recovery, refunds and cutover |
-| Protected controls | 15 passed | Authorization, approval races and recovery, step-up, re-enrollment and two editor surfaces in Chrome |
-| Bank B operations | 1 passed | Short load, worker interruption and broker recovery |
+| Bank journeys | 12 passed | Kafka, HTTP, SOAP, SFTP, up to three programs, quote changes, recovery, refunds and cutover |
+| Protected controls | 15 passed | Authorization, approval races and recovery, step-up, re-enrollment and Chrome on A, B and C |
+| Bank B operations | 1 passed | Two workers, 212 source events and 318 grants with worker interruption and broker recovery |
+| Extension lab | 108 passed | 36 per bank, including embedded Studio, module execution and workflow recovery |
 
-All three bank journeys deliver a purchase made before enrollment after enrollment, replay it and reverse it. Expected outcomes are zero points and `NO_POINTS` on the refund. In B and C an interrupted second program resumes against the original grant set. Repeating reconciliation must produce the same outcome. The isolated restore at that revision verified four databases and 58 tables. The lab used an isolated Compose project name in a temporary copy of the restore drill. It excluded ShedLock, Kafka offsets and live cutover.
+All three bank journeys deliver a pre-enrollment purchase late, replay it and reverse it. The default policy yields zero points and `NO_POINTS` on the refund. In B and C an interrupted second program resumes against the original grant set. The restore drill excludes ShedLock, Kafka offsets and live cutover.
+
+The earlier policy run at `fe42f2d` recorded 360 Java tests and a 58-table restore. For the current migration and table inventory see the [data catalogue](data-catalogue.md). The following criteria describe lab coverage and proposed production checks.
 
 ### Additional policy coverage
 
@@ -38,28 +48,18 @@ The tests use a stored revision mismatch to simulate deployment skew. They do no
 To reproduce, use [the E2E guide](https://github.com/batnam/rochallor-loyalty/tree/main/e2e) and [deployment runbook](../deployments/README.md). Keep the commit, SDK checksum and seven image IDs consistent across reports. A short local run leaves the sustained load and 24–72 hour soak, standby failover, controlled rollback, live bank certification and operational sign-off open.
 
 
-> **Artifact §10.4** of [`enterprise-architect.md`](../enterprise-architect.md#104-supporting-artifacts-to-build).
+> **Artifact §10.4** of [`enterprise-architect.md`](../enterprise-architect.md#104-supporting-artifacts).
 > The verification strategy across **unit / contract (OpenAPI + AsyncAPI) / integration / E2E / load**. It consumes the contracts in [`docs/openapi/`](https://github.com/batnam/rochallor-loyalty/tree/main/docs/openapi) and [`docs/asyncapi/`](https://github.com/batnam/rochallor-loyalty/tree/main/docs/asyncapi), the schema in [`data-catalogue.md` §10](data-catalogue.md#10-flyway-migrations), the critical flows in [§4.6](../enterprise-architect.md#46-critical-sequence-flows), and the abuse cases in [`docs/threat-model.md`](threat-model.md).
 
 ---
 
 ## 1. Principles
 
-1. **The Ledger invariant is sacred.** `balance = Σ(deltas)` per `(member, program)` (P5) is asserted as a **property** at every layer that touches Points, not just an example case.
-2. **Money-equivalent paths get the deepest coverage.** Earn, redeem, adjust, and clawback carry the most tests and the only mandatory mutation/property tests.
-3. **Test against real infrastructure below the contract line.** Integration tests run on **real PostgreSQL and real Kafka via Testcontainers** — never an in-memory DB or mocked broker. The DB CHECK constraints, the `trg_point_ledger_immutable` trigger, and the `UNIQUE(source_ref, entry_type)` idempotency are correctness controls and must be exercised as deployed.
-4. **The contract is the boundary.** Every published REST/event message is verified against its committed OpenAPI/AsyncAPI schema; every consumer is verified against the schema it depends on. Schemas are versioned; backward-compat is a CI gate (§5).
-5. **Determinism where the spec promises it.** The DSL interpreter and the seeded-RNG winner selection are pure/deterministic (campaign L3) and are tested as pure functions with golden vectors.
-6. **Shape:** ~70% unit, ~20% contract+integration, ~10% E2E; load/security run on their own cadences, not in the per-commit pyramid.
-
-```
-        ╱╲          E2E (5 critical flows §4.6)            ~5%   ephemeral env, nightly
-       ╱──╲         Integration (Testcontainers: PG+Kafka) ~15%  per-service, per-PR
-      ╱────╲        Contract (OpenAPI + AsyncAPI)           ~10%  per-PR + compat gate
-     ╱──────╲       Unit (pure logic, broad)               ~70%  per-PR, fast
-    ╱────────╲
-   Load + Security + Chaos + DR  →  scheduled (nightly / pre-prod / quarterly)
-```
+1. Verify `balance = Σ(deltas)` per member and program, including reversals, expiry and outstanding holds. Compare available points separately from posted points.
+2. Prioritize replay, authorization and concurrency for earn, redeem, adjustment and clawback.
+3. Exercise PostgreSQL constraints and migrations in integration tests. Use real Kafka for end-to-end delivery checks.
+4. Validate the bank boundary against the SDK fixtures. Review other API and event changes using [§5](#5-schema-evolution-review).
+5. Keep deterministic inputs for DSL evaluation and draw replay. The coverage matrix below is a test plan. The [CI inventory](#10-cicd-gates) lists automated jobs.
 
 ---
 
@@ -71,10 +71,10 @@ Fast, no I/O. The highest-value targets are the pure, money-affecting algorithms
 |---|---|---|
 | **DSL interpreter** | earning | Each primitive (condition, earn-formula, cap) against golden in/out vectors; malformed DSL rejected at parse; no side effects |
 | **Rule evaluation → deltas** | earning | Correct qualifying/redeemable deltas; multiplier/tier interaction; cap arithmetic |
-| **Per-producer Translators** | bridge | `(vendorEvent) → canonicalEvent` field mapping; pure, no I/O (bridge L3) — one suite per translator |
+| **Ingress translators** | Bridge | Verify the canonical source, amount normalization, customer key and reversal lineage for v1 and v2 |
 | **FIFO cohort consumption** | core | Oldest cohort first; partial consumption; `consumed + expired ≤ original` |
 | **Tier evaluation** | core | Threshold crossing up; no downgrade on redeem; qualifying-metric windows |
-| **Saga state machine** | redemption | Legal transitions only (`PENDING_RESERVATION→RESERVED→FULFILLING→COMMITTED/REJECTED/RELEASED`) |
+| **Saga state machine** | Redemption | Verify transitions from `RESERVED` through `FULFILLING` or `RECONCILING`. Terminal states are `COMMITTED`, `RELEASED` and `FAILED`. |
 | **Seeded-RNG winner selection** | campaign | Deterministic given `(seed, ordered entries)`; reproduces `winner_record.winner_index` |
 | **Expiry date snapshot** | core | `expires_at = earn_ts + program/tier expiry`; tier override |
 
@@ -83,16 +83,15 @@ Fast, no I/O. The highest-value targets are the pure, money-affecting algorithms
 ## 3. Layer 2 — Contract
 
 ### 3.1 REST (OpenAPI)
-Both BFF specs ([`openapi/`](https://github.com/batnam/rochallor-loyalty/tree/main/docs/openapi)) are the source of truth.
-- **Provider verification:** each BFF's controller responses validate against its own OpenAPI schema (request/response/status). Recommended: **Spring Cloud Contract** (provider-side, JVM-native) or **Schemathesis/Dredd** driving the spec against a running BFF.
-- **Consumer-driven contracts:** the Mobile Banking App and BEP publish consumer expectations (Pact-style); the BFFs verify against them so a breaking change fails the producer's PR, not the consumer's release.
-- **Edge auth contracts:** unauthenticated → `401`; wrong role/Program scope → `403` (admin); `Idempotency-Key` required on `POST /redemptions`; high-value redeem without step-up → `403 STEP_UP_REQUIRED`.
+Use the [API inventory](api-catalogue.md) to compare controller paths, headers, response codes and schemas. Check owner-scoped reads, wrong program grants, stale quotes and step-up proof binding in protected profiles. Add provider and consumer coverage as Mobile and BEP publish their expectations.
 
 ### 3.2 Async (AsyncAPI)
-The five published specs + `external-consumed.yaml` ([`asyncapi/`](https://github.com/batnam/rochallor-loyalty/tree/main/docs/asyncapi)) are the source of truth.
-- **Producer-side:** every emitted message is asserted against its AsyncAPI message schema before the test passes (envelope `{eventId, eventType, occurredAt, programId, schemaVersion}` present; partition key correct).
-- **Consumer-side:** each consumer is fed schema-valid and schema-invalid samples; invalid external messages must land in the **DLQ**, not propagate (bridge L3).
-- **Tooling:** **Microcks** (mocks + contract-tests both OpenAPI and AsyncAPI) is recommended as the single contract harness; alternatively per-repo JSON-Schema assertions + the CI schema-diff gate (§5).
+
+The [event catalogue](event-catalogue.md) distinguishes six ingress channels, internal publications and planned notifications. Run `python -m pytest sdk/contract-test-kit/test_contracts.py` for the bank contracts. Check the optional capabilities against the extracted SDK.
+
+- Verify the provider job reference, canonical outcome and nested payload after a voucher callback.
+- Test malformed input, unresolved v2 identity and dead-letter routing. Preserve the original source ID on replay.
+- Check the per-entry ledger stream independently from the final earning summary. Reconcile cap recovery with incremental refund entries.
 
 ---
 
@@ -103,39 +102,37 @@ Per service, against its real RDS schema (apply the service's migration from [`d
 | Scenario | Service | Asserts |
 |---|---|---|
 | **Idempotent earn** | Core and Earning | Retry returns the original receipt. Conflicting reuse fails. A missing program delivery resumes once with its saved grants. |
-| **Ledger immutability** | core | `UPDATE`/`DELETE` on `point_ledger` raises (`trg_point_ledger_immutable`) |
+| **Ledger immutability** | core | `UPDATE`/`DELETE` on `point_ledger` raises (`trg_ledger_append_only`) |
 | **Approval-gated adjustment** | core | `Adjusted` entry only written via `confirm` on an `APPLIED` `approval_request`; entry carries `approval_request_id` + `bep_approval_ref` (4-eyes is BEP's) |
 | **Two-phase redemption** | Core and Redemption | Ordinary expired holds release. Protected orders remain held across timeouts and settle once after bank lookup. |
 | **Inventory atomicity** | redemption | Concurrent reserves on 1-stock reward → exactly one wins, no oversell |
-| **Outbox relay** | all | Business write + outbox insert in one txn; relay drains to Kafka; rows marked `SENT` |
+| **Outbox relay** | Four stateful services | Commit business state and outbox together. Resume safely after a lost broker acknowledgement. |
 | **Expiry job** | core | Past-expiry cohorts write `Expired` entries; advisory lock prevents double-fire |
 | **ShedLock** | all w/ jobs | Multi-pod: exactly one pod runs a `@Scheduled` tick |
 | **Balance projection** | core | Projection equals `Σ(deltas)` after a mixed sequence (earn/redeem/expire/reverse/adjust) — **property test** |
 | **Negative balance** | core | Clawback drives `redeemable_balance < 0`; redemption then blocked |
-| **Multi-program broadcast** | earning | One earn event fans out to N programs; per-program caps independent |
+| **Multi-program delivery** | Earning | Freeze eligible targets at event time. Preserve per-program caps and retry only the missing work. |
 
 ---
 
-## 5. Schema-evolution gate (cross-cutting CI)
+## 5. Schema evolution review
 
-Backward-compatibility is enforced, not hoped for (§4.2.4):
-- **Kafka:** there is **no schema registry** (plain MSK); every `loyalty.*` JSON-Schema change runs a **CI schema-diff** against the previous committed version (additive/backward-compatible only) — incompatible change must bump the topic version (`.v2`) or the build fails. Backed by **tolerant-reader** consumers.
-- **REST:** OpenAPI diff gate (e.g. `oasdiff`) flags breaking changes to a published BFF contract; breaking change requires an API version bump + coordinated consumer release.
+The SDK compares versioned integration contracts against its fixtures. The workflows in this repository do not run a general OpenAPI or AsyncAPI compatibility diff. Before changing a contract, compare it with the previous published version, replay saved examples and coordinate breaking changes with consumers. Verify both v1 and v2 ingress during migration.
 
 ---
 
-## 6. Layer 4 — End-to-end (the five critical flows)
+## 6. Layer 4 — End-to-end
 
 Run in an ephemeral environment (all 7 services + PG + Kafka, partner + Payment Hub stubbed). One scenario per [§4.6](../enterprise-architect.md#46-critical-sequence-flows) flow:
 
 | E2E | Flow | Oracle |
 |---|---|---|
-| **E2E-1** | Earn happy path (§4.6.1) | `paymenthub.card_spend.v1` in → `Earned` ledger entries + `loyalty.earning.points_earned.v1` out; balance increases |
+| **E2E-1** | Earn happy path (§4.6.1) | `loyalty.ingress.card_spend.v1` in → `Earned` ledger entries + `loyalty.earning.points_earned.v1` out; balance increases |
 | **E2E-2** | Cashback (§4.6.2) | HTTP 200 terminal or 202 pending. Check the same order after a lost reply, verify a single credit and reconcile the hold. |
 | **E2E-3** | Third-party voucher (§4.6.3) | `202 FULFILLING`, signed callback, idempotent resume and review for late delivery after release. |
-| **E2E-4** | Refund clawback (§4.6.4) | `paymenthub.payment_reversed.v1` → compensating `Reversed` entries; balance may go negative; redeem blocked |
+| **E2E-4** | Refund clawback (§4.6.4) | `loyalty.ingress.reversal.v1` → compensating `Reversed` entries; balance may go negative; redeem blocked |
 | **E2E-5** | Sweepstakes (§4.6.5) | redeem entry → `drawing_entry`; scheduled draw → `winner_record` + `drawing_completed`; **re-verify winner from `seed_hex`** |
-| **E2E-6** | Maker-checker (§4.6.6) | maker `POST /adjustments` → PENDING; checker approve → `Adjusted` entry with both ids; checker==maker rejected |
+| **E2E-6** | Maker-checker (§4.6.6) | maker `POST /approval-requests` → PENDING; checker approve → `Adjusted` entry with both ids; checker==maker rejected |
 
 ---
 
@@ -179,31 +176,30 @@ Recommended tool: **k6** or **Gatling**. Targets from §4.6 / §7.2:
 
 ## 10. CI/CD gates
 
-| Stage | Runs |
+The GitHub Actions workflows use branch and path filters. Use the checked-in definitions for the exact triggers.
+
+| Workflow | Checks |
 |---|---|
-| **Per-PR (fast)** | unit + contract (provider verify against own spec) + service integration (Testcontainers) + schema-compat gate (§5) + PII-in-logs lint (T-17) |
-| **On merge to main** | full integration + consumer-driven contract verification + OpenAPI/AsyncAPI lint (`redocly` / `asyncapi validate`) |
-| **Nightly (ephemeral env)** | E2E-1…6 + abuse-test suite + chaos subset |
-| **Pre-prod / release** | load suite (§7) + cross-tenant ACL isolation (R6) + graceful-degradation (R4) |
-| **Quarterly** | DR restore-and-verify (§7.3) |
+| [ci.yml](https://github.com/batnam/rochallor-loyalty/blob/main/.github/workflows/ci.yml) | Seven Gradle suites, deployment tests, contract fixtures and both extracted SDKs |
+| [e2e.yml](https://github.com/batnam/rochallor-loyalty/blob/main/.github/workflows/e2e.yml) | Default E2E, repeated reconciliation, signals, restore, profiles with SDK, multiple programs, controls and release packaging with pinned images |
+| [docs.yml](https://github.com/batnam/rochallor-loyalty/blob/main/.github/workflows/docs.yml) | Publish the MkDocs site on qualifying changes to main |
+
+Browser checks in the controls suite require `E2E_POLICY_BROWSER=1`. The Bank B `--ops-smoke` and `--extensions` runs are separate. The latter requires Chrome and the pinned GHCR Engine image. Schedule sustained load, bank ACL isolation, standby failover and production recovery rehearsals separately.
 
 ---
 
 ## 11. Test data & environments
 
-- **Seed Program:** the v1 seed Program (id=1; deployment-supplied name, e.g. `RDB_REWARDS` for the HBP deployment) with a known tier ladder + a small canonical rule/reward set (reuse the planned **Sample DSL library**, §11.4).
-- **Synthetic members** keyed by synthetic `customerId`; **never** production PII (P1).
-- **Stubs:** Payment Hub (event producer + disburse), 3rd-party voucher partner (provision + webhook), Authentication Service (JWT mint + tx-PIN), notification-service (sink). Recommended: WireMock for REST stubs, a test producer for Kafka, Microcks for spec-driven mocks.
-- **Determinism:** fixed clock and fixed RNG seed in E2E so expiry windows and winner selection are reproducible.
+Use synthetic identities, profiles and payment references. The default stack seeds program 1, `RDB_REWARDS`. The [bank lab](../deployments/README.md) adds profile-specific fixtures, isolated databases and simulated bank providers. Reuse the same seven service image IDs across runs and keep the reports separate.
 
 ---
 
 ## 12. Open items
 
 - **OI-1:** Choose one contract harness — **Microcks** (spec-driven, covers both OpenAPI+AsyncAPI) vs **Pact + Spring Cloud Contract** (consumer-driven, JVM-native). Recommend Microcks for breadth; revisit if consumer-driven workflow is preferred by the Mobile/BEP teams.
-- **OI-2:** *Resolved* — Kafka uses **JSON Schema, no registry**; the compat gate is a CI schema-diff (above), not a registry call.
+- **OI-2** — Add repository-wide compatibility checks for published API and event changes. Keep the SDK boundary tests in place.
 - **OI-3:** Coverage *thresholds* (line/branch %) per service to be set with the build pipeline; this plan sets the *shape*, not numeric gates.
 
 ## Extension lab
 
-Run the [isolated A/B/C matrix](extension-lab.md) after changing rule approval, policy execution or SDK contracts. Chrome and the real engine binary are required. The suite injects response loss, cancellation, outages and split restarts. It ends with a quarantined event. Keep the default release gate separate.
+Run the [isolated A/B/C matrix](extension-lab.md) after changing rule approval, policy execution or SDK contracts. Chrome and the released Engine image are required. The suite injects response loss, cancellation, outages and split restarts. It ends with a quarantined event. Keep the default release gate separate.

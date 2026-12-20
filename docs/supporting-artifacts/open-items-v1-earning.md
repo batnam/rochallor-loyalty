@@ -1,6 +1,6 @@
 # Open items — v1 earning vocabulary
 
-Tracking items deliberately deferred or pending external input. Each row names the question, who owns the answer, what it blocks, and the planned resolution path. None of these block the v1 architecture as committed; they block specific content of mapping files, sub-field enrichment, and one DSL primitive.
+Use this list to confirm bank-specific mappings and distinguish proposed earning sources from the five seeded sources.
 
 ## 1. Cross-team — Payment Hub enum vocabulary
 
@@ -8,11 +8,11 @@ Tracking items deliberately deferred or pending external input. Each row names t
 
 | ID | Question | Owner | Blocks |
 |---|---|---|---|
-| OI-PH-1 | What are the concrete enum values Payment Hub emits for `paymenthub.payment_completed.v1`'s new `paymentType` field? (i.e. what fills the `<PH_value_for_*>` placeholders in `docs/bridge-translation/*.mapping.yaml`) | Payment Hub team | Final Bridge mapping-file content. Does **not** block code structure — the Bridge ships with placeholder mapping plus a green CI check; mapping content is a config-only change once PH confirms. |
-| OI-PH-2 | Does Payment Hub populate `billerCategory` (utility / telecom / tax / etc.) on bill-payment events? At what granularity? | Payment Hub team | The optional `billerCategory` sub-field on `paymenthub.payment_completed.v1` and `biller-category.mapping.yaml`. Five v1 Earn Sources don't require it — they can be authored on `paymentType + amount + currency` alone. |
-| OI-PH-3 | Does Payment Hub flag the recipient relationship on P2P transfers (`OWN_ACCOUNT` / `OWN_CUSTOMER` / `OTHER_CUSTOMER` / `EXTERNAL_BANK`)? At what fidelity (binary same-bank-or-not vs full four-way)? | Payment Hub team | Stronger anti-self-transfer-farming defence on `FUND_TRANSFER`. v1 fallback: P2P is excluded wholesale via the FIRST-hit row on `paymentType: P2P_TRANSFER`, which is sufficient — finer-grained discrimination is a post-v1 refinement. |
-| OI-PH-4 | Does Payment Hub distinguish top-up target (`MOBILE_AIRTIME` / `E_WALLET` / `PREPAID_CARD`)? | Payment Hub team | The optional `topupTarget` sub-field. v1 defends via `perMemberPerDay` cap on the `TOPUP` rule; sub-field would let DSL exclude `E_WALLET` specifically. |
-| OI-T24-1 | What is the concrete enum value the Core Banking Adapter emits on `corebank.account_state.v1`'s `eventType` field for a term-deposit opening? Specifically the string that fills `<core_banking_value_for_term_deposit_opened>` in `t24-event-type-to-earn-source.mapping.yaml` (filename retains `t24-` prefix as a v1 HBP-deployment artefact). | Core Banking Adapter team (v1 HBP deployment: T24 Adapter team) | Final content of `t24-event-type-to-earn-source.mapping.yaml`. Does **not** block code structure — Bridge ships with placeholder; content is a config-only PR once the producer team confirms. |
+| OI-PH-1 | Which native values correspond to bill payment, transfer, P2P, QR and top-up? | Bank payments team | Adapter mapping to canonical `paymentType`. Map unclassified values to `OTHER` and review the fallback. |
+| OI-PH-2 | Is a biller category available at settlement? | Bank payments team | Reliable use of the optional `billerCategory` field in category-specific rules |
+| OI-PH-3 | Can the bank distinguish transfers to the same owner? | Bank payments team | More selective exclusions. The example DSL excludes P2P by `paymentType`. |
+| OI-PH-4 | Can the adapter distinguish airtime, wallet and prepaid-card loads? | Bank payments team | Future targeted exclusions on top-ups |
+| OI-T24-1 | Which bank event proves a term deposit was opened? | Core banking adapter team | Publish one settled term-deposit ingress event with the original time and customer key. |
 
 Validate the mapping with the bank owner for every enabled channel. Preserve posted time, original payment references, customer key and currency. Exercise duplicates, early refunds and a purchase that predates enrollment.
 
@@ -22,7 +22,7 @@ These are **deliberately out of v1 scope**; listed here so they aren't forgotten
 
 | ID | Family | What it adds |
 |---|---|---|
-| OI-DEF-1 | Engagement events (`OPT_IN_BONUS`, `PROFILE_COMPLETED`, `TUTORIAL_COMPLETED`, `EKYC_COMPLETED`, eventually `DAILY_CHECKIN`) | Mobile BFF as second producer to `loyalty.earn.translated.v1`; `loyalty.member.lifecycle.v1` extension with `MEMBER_OPTED_IN` / `MEMBER_REACTIVATED`; `loyalty-earning` consumer for the lifecycle topic. **DSL lifetime cap**: use existing `perMemberPerRule: 1` primitive (the pattern used by `welcome-bonus-onetime.json` — see [sample-dsl-library.md §2.7](sample-dsl-library.md)); no DSL grammar change needed. |
+| OI-DEF-1 | Engagement events such as `OPT_IN_BONUS` | Would require a new producer. Mobile currently emits no earn events. The [welcome example](sample-dsl-library.md#27-welcome-bonus-onetimejson-one-time-award-via-a-lifetime-cap) uses `CARD_SPEND` and a lifetime ceiling of `perMemberPerRule: 1000` points for a fixed 1,000-point award. |
 | OI-DEF-2 | State-derived earning (`BALANCE_THRESHOLD` proper semantics + `MIN_BALANCE_HELD` aggregation) | Core Banking Adapter `AccountBalanceSnapshot` cadence verification; `loyalty-earning` scheduled job emitting synthetic events on the canonical topic with deterministic `eventId = hash(memberId + source + windowKey)`. |
 | OI-DEF-3 | Referral subsystem (`REFERRAL_COMPLETED`) | Two-phase `referral_pending` table; validator job confirming referee completes eKYC + first qualifying transaction within N days; anti-loop / anti-collusion rules. Likely a separate context, not an Earn Source. |
 | OI-DEF-4 | Card-spend pre-settle pending balance | Two-state `Pending → Cleared` Ledger entries with `CardAuthorized` triggering the pending entry; only reopen if chargeback rates prove materially higher than v1 baseline assumes. |

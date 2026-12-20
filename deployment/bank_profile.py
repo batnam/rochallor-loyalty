@@ -65,6 +65,9 @@ def compile_profile(doc, expected_bank):
     for service in SERVICES:
         config = {"bank": bank}
         env = {}
+        if service == "core":
+            # Each bank explicitly assigns approval routes. The base demo observes Program 1.
+            env["BANK_WORKFLOW_OBSERVE_PROGRAM"] = "0"
         if service in ("earning", "campaign", "redemption"):
             config[service] = {"default-program-id": program["id"], "default-program-code": program["code"]}
         if service == "earning":

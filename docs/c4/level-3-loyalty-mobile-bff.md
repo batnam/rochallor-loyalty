@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Version | 0.1 — Initial Draft |
-| Status | DRAFT |
-| Last updated | 2026-12-19 |
+| Platform version | 1.0.0 |
+| Status | Reference design and lab implementation |
+| Last updated | 2026-12-20 |
 | Author | Nam Vu |
 | Companion doc | [`docs/enterprise-architect.md`](../enterprise-architect.md) §10.3 |
 | Preceding view | [`level-2-containers.md`](level-2-containers.md) |
@@ -16,7 +16,7 @@
 
 ## 1. Purpose & Scope
 
-> **Implemented lab behavior.** With bank IAM configured, only the five customer v2 operations and health checks are available. Verify the bearer through the IAM context endpoint, match exactly one `X-Identity-Source` and `X-External-Customer-Id` pair, then resolve membership in the requested program. The unprotected local fixture retains the v1 CIF endpoints. Treat those as trusted test inputs. See the [deployment profiles](../deployments/README.md) and [API catalogue](../supporting-artifacts/api-catalogue.md).
+> **Implemented lab behavior.** With bank IAM configured, only the seven customer v2 operations and health checks are available. Verify the bearer through the IAM context endpoint, match exactly one `X-Identity-Source` and `X-External-Customer-Id` pair, then resolve membership in the requested program. The unprotected local fixture retains the v1 CIF endpoints. Treat those as trusted test inputs. See the [deployment profiles](../deployments/README.md) and [API catalogue](../supporting-artifacts/api-catalogue.md).
 
 This document is the **C4 Level 3 — Component** view for the `loyalty-mobile-bff` service. Its single job is to answer:
 
@@ -53,153 +53,82 @@ This view expands the Mobile BFF in [Level 2](level-2-containers.md). Mobile own
 
 **Common legend** is identical to [`level-3-loyalty-redemption.md` §2](level-3-loyalty-redemption.md#2-reading-the-diagrams). Conventions specific to this service:
 
-- A **green box** marks an **Anti-Corruption client** — a thin `RestClient` wrapper that is the BFF's only point of contact with one upstream service. The BFF is a *client* of these services, never a sharer of their data.
+- An **Anti-Corruption client** is a thin `RestClient` wrapper that is the BFF's only point of contact with one upstream service. The BFF is a *client* of these services, never a sharer of their data.
 - There is **no data tier**. State lives entirely in the upstreams; the BFF can be rebuilt or rescaled with zero data migration.
 
 ---
 
 ## 3. The Diagrams
 
+The static view shows the reference topology. See the [service guide](../services/loyalty-mobile-bff.md) and the component inventory in §4 for the current implementation.
+
+
 ### 3.1 Static Topology
 
-<p align="center">
-  <img src="../images/level-3-loyalty-mobile-bff.svg" alt="">
-</p>
-
-```plantuml
-@startuml level-3-loyalty-mobile-bff
-title C4 Level 3 — loyalty-mobile-bff — Static Topology
-
-skinparam shadowing false
-skinparam defaultTextAlignment center
-skinparam nodesep 28
-skinparam ranksep 45
-
-skinparam rectangle {
-    roundCorner<<svc>>           20
-    BorderStyle<<svc>>           dashed
-    BackgroundColor<<svc>>       #f0f7ff
-    BorderColor<<svc>>           #0b4884
-
-    BackgroundColor<<component>> #0b4884
-    FontColor<<component>>       #ffffff
-    BorderColor<<component>>     #073661
-
-    BackgroundColor<<acl>>       #00897b
-    FontColor<<acl>>             #ffffff
-    BorderColor<<acl>>           #00695c
-
-    BackgroundColor<<ext>>       #b0bec5
-    FontColor<<ext>>             #000000
-    BorderColor<<ext>>           #78909c
-}
-
-skinparam package {
-    BackgroundColor #fafafa
-    BorderColor     #9e9e9e
-    FontStyle       italic
-}
-
-' External neighbours
-rectangle "RDB Mobile App"      <<ext>> as app
-rectangle "AWS API Gateway\n+ Authentication Service" <<ext>> as gw
-rectangle "loyalty-core"        <<ext>> as core
-rectangle "loyalty-redemption"  <<ext>> as redm
-rectangle "loyalty-campaign"    <<ext>> as camp
-
-rectangle "**loyalty-mobile-bff**" <<svc>> {
-
-  package "API Layer" {
-    rectangle "Program Controller"   <<component>> as pctl
-    rectangle "Reward Controller"    <<component>> as rctl
-    rectangle "Campaign Controller"  <<component>> as cctl
-  }
-
-  package "Anti-Corruption Clients" {
-    rectangle "Core Client"          <<acl>> as ccl
-    rectangle "Redemption Client"    <<acl>> as rcl
-    rectangle "Campaign Client"      <<acl>> as cacl
-    rectangle "Upstream Error Handler" <<component>> as err
-  }
-
-  rectangle "Problem Advice\n(RFC-7807)"  <<component>> as prob
-}
-
-' Inbound
-app --> gw   : HTTPS + customer token
-gw  --> pctl : v2 identity and program
-gw  --> rctl : redemption and status
-gw  --> cctl : legacy campaign reads
-
-' Controllers use Core for membership
-pctl --> ccl  : programs / balance / tier / history
-rctl --> rcl  : rewards / redeem / poll
-cctl --> cacl : campaigns / drawing entries
-
-' Clients -> upstreams
-ccl  --> core : REST (resolve identity and program)
-rcl  --> redm : REST (member, account, key and proof)
-cacl --> camp : REST (status=LIVE)
-
-' Cross-cutting
-ccl  ..> err  : 4xx/5xx -> BffException
-rcl  ..> err
-cacl ..> err
-err  ..> prob : translated status + code
-prob --> app  : RFC-7807 Problem
-
-note bottom of err
-  No data tier, no Kafka.
-  State lives entirely in the upstreams.
-end note
-
-@enduml
+```mermaid
+flowchart TB
+    n_app["RDB Mobile App"]
+    n_gw["AWS API Gateway<br/>+ Authentication Service"]
+    n_core["loyalty-core"]
+    n_redm["loyalty-redemption"]
+    n_camp["loyalty-campaign"]
+    subgraph section1["loyalty-mobile-bff"]
+        subgraph section2["API Layer"]
+            n_pctl["Program Controller"]
+            n_rctl["Reward Controller"]
+            n_cctl["Campaign Controller"]
+        end
+        subgraph section3["Anti-Corruption Clients"]
+            n_ccl["Core Client"]
+            n_rcl["Redemption Client"]
+            n_cacl["Campaign Client"]
+            n_err["Upstream Error Handler"]
+        end
+        n_prob["Problem Advice<br/>(RFC-7807)"]
+    end
+    n_app -->|"HTTPS + customer token"| n_gw
+    n_gw -->|"v2 identity and program"| n_pctl
+    n_gw -->|"redemption and status"| n_rctl
+    n_gw -->|"legacy campaign reads"| n_cctl
+    n_pctl -->|"programs / balance / tier /<br/>history"| n_ccl
+    n_rctl -->|"rewards / redeem / poll"| n_rcl
+    n_cctl -->|"campaigns / drawing entries"| n_cacl
+    n_ccl -->|"REST (resolve identity and<br/>program)"| n_core
+    n_rcl -->|"REST (member, account, key and<br/>proof)"| n_redm
+    n_cacl -->|"REST (status=LIVE)"| n_camp
+    n_ccl -.->|"4xx/5xx → BffException"| n_err
+    n_rcl -.-> n_err
+    n_cacl -.-> n_err
+    n_err -.->|"translated status + code"| n_prob
+    n_prob -->|"RFC-7807 Problem"| n_app
+    n_err -.- info4["No data tier, no Kafka. State lives entirely<br/>in the upstreams."]
+    classDef external fill:#181E281C,stroke:#8491A2,stroke-width:2px
+    class n_app,n_gw,n_core,n_redm,n_camp external
+    classDef service fill:#00164022,stroke:#2684CA,stroke-width:2px
+    class n_pctl,n_rctl,n_cctl,n_ccl,n_rcl,n_cacl,n_err,n_prob service
 ```
 
 ### 3.2 Aggregated Read Path
 
 The protected flow resolves customer context before returning a program balance. A deployment without bank IAM is a compatibility fixture.
 
-<p align="center">
-  <img src="../images/level-3-loyalty-mobile-bff-read.svg" alt="">
-</p>
-
-```plantuml
-@startuml level-3-loyalty-mobile-bff-read
-hide footbox
-skinparam backgroundColor white
-skinparam shadowing false
-skinparam defaultFontName SansSerif
-skinparam defaultFontSize 13
-skinparam titleFontSize 19
-skinparam titleFontColor #102F47
-skinparam sequence {
-  ArrowColor #156A78
-  LifeLineBorderColor #92A8B0
-  ParticipantBackgroundColor #EDF7F6
-  ParticipantBorderColor #337B7B
-  ParticipantFontColor #15394C
-  ParticipantFontStyle bold
-  GroupHeaderFontColor #173450
-  GroupBackgroundColor #F3F6FA
-}
-title Customer identity and program-scoped balance
-actor Customer
-participant "Mobile BFF" as Mobile
-participant "Bank IAM" as IAM
-participant Core
-Customer -> Mobile : GET /v2/me/programs/{programId}/balance
-Mobile -> IAM : Check bearer credential in protected mode
-IAM --> Mobile : Customer pair and allowed programs
-Mobile -> Mobile : Verify both headers and program
-Mobile -> Core : Look up source and external ID
-Core --> Mobile : Internal customer key
-Mobile -> Core : Resolve program membership
-Core --> Mobile : Member ID
-Mobile -> Core : Read member projection for program
-Core --> Mobile : Booked points, available points and tier
-Mobile --> Customer : Balance for authorized program
-@enduml
+```mermaid
+sequenceDiagram
+    actor Customer as Customer
+    participant Mobile as Mobile BFF
+    participant IAM as Bank IAM
+    participant Core as Core
+    Customer->>Mobile: GET /v2/me/programs/{programId}/balance
+    Mobile->>IAM: Check bearer credential in protected mode
+    IAM-->>Mobile: Customer pair and allowed programs
+    Mobile->>Mobile: Verify both headers and program
+    Mobile->>Core: Look up source and external ID
+    Core-->>Mobile: Internal customer key
+    Mobile->>Core: Resolve program membership
+    Core-->>Mobile: Member ID
+    Mobile->>Core: Read member projection for program
+    Core-->>Mobile: Booked points, available points and tier
+    Mobile-->>Customer: Balance for authorized program
 ```
 
 **Why this design:**
@@ -212,53 +141,30 @@ Mobile --> Customer : Balance for authorized program
 
 Use v2 opt-in for consent. A separate redemption request carries the reward and account plus an idempotency key. Protected cashback also needs step-up proof. Save the order ID and query the same program for its status.
 
-<p align="center">
-  <img src="../images/level-3-loyalty-mobile-bff-redeem.svg" alt="">
-</p>
-
-```plantuml
-@startuml level-3-loyalty-mobile-bff-redeem
-hide footbox
-skinparam backgroundColor white
-skinparam shadowing false
-skinparam defaultFontName SansSerif
-skinparam defaultFontSize 13
-skinparam titleFontSize 19
-skinparam titleFontColor #102F47
-skinparam sequence {
-  ArrowColor #156A78
-  LifeLineBorderColor #92A8B0
-  ParticipantBackgroundColor #EDF7F6
-  ParticipantBorderColor #337B7B
-  ParticipantFontColor #15394C
-  ParticipantFontStyle bold
-  GroupHeaderFontColor #173450
-  GroupBackgroundColor #F3F6FA
-}
-title Submit a protected redemption and check status
-actor Customer
-participant "Mobile BFF" as Mobile
-participant Core
-participant Redemption
-Customer -> Mobile : POST /v2/redemptions with key and proof
-Mobile -> Mobile : Match identity and program
-Mobile -> Core : Resolve customer and member keys
-Mobile -> Redemption : Submit with original idempotency key
-alt Synchronous commitment
-  Redemption --> Mobile : COMMITTED
-  Mobile --> Customer : 200 COMPLETED
-else Bank result still unknown
-  Redemption --> Mobile : RECONCILING
-  Mobile --> Customer : 202 PENDING
-  Customer -> Mobile : GET /v2/me/programs/{programId}/redemptions/{id}
-  Mobile -> Redemption : Read status
-  Mobile -> Mobile : Check membership and ownership
-  Mobile --> Customer : Current customer-visible result
-else Voucher awaiting partner
-  Redemption --> Mobile : FULFILLING
-  Mobile --> Customer : 202 FULFILLING
-end
-@enduml
+```mermaid
+sequenceDiagram
+    actor Customer as Customer
+    participant Mobile as Mobile BFF
+    participant Core as Core
+    participant Redemption as Redemption
+    Customer->>Mobile: POST /v2/redemptions with key and proof
+    Mobile->>Mobile: Match identity and program
+    Mobile->>Core: Resolve customer and member keys
+    Mobile->>Redemption: Submit with original idempotency key
+    alt Synchronous commitment
+        Redemption-->>Mobile: COMMITTED
+        Mobile-->>Customer: 200 COMPLETED
+    else Bank result still unknown
+        Redemption-->>Mobile: RECONCILING
+        Mobile-->>Customer: 202 PENDING
+        Customer->>Mobile: GET /v2/me/programs/{programId}/redemptions/{id}
+        Mobile->>Redemption: Read status
+        Mobile->>Mobile: Check membership and ownership
+        Mobile-->>Customer: Current customer-visible result
+    else Voucher awaiting partner
+        Redemption-->>Mobile: FULFILLING
+        Mobile-->>Customer: 202 FULFILLING
+    end
 ```
 
 **Why this design:**
@@ -281,6 +187,8 @@ end
 | 6 | **Campaign Client** | Anti-corruption (→ `loyalty-campaign`); uses the resolved program member | — | — | Campaign Controller |
 | 7 | **Upstream Error Handler** | Cross-cutting | — | — | Any `RestClient` 4xx/5xx (`defaultStatusHandler`) |
 | 8 | **Problem Advice** | Cross-cutting | — | — | Any `BffException` thrown in a controller |
+| 9 | **BankAccess** | Verify customer context and program grants | — | — | Protected API requests |
+| 10 | **External customer controller** | Opt-in, opt-out, balance, history, eligible rewards, submission and status | — | — | Seven v2 operations |
 
 All components are **stateless**; none owns a table or a topic.
 
@@ -301,6 +209,7 @@ All components are **stateless**; none owns a table or a topic.
 | Direction | Counterparty | Mechanism | Triggers which component |
 |---|---|---|---|
 | Sync inbound | Mobile client | REST/JSON | Verified customer v2 endpoints in bank IAM mode |
+| Sync outbound | Bank IAM | `POST /context` | Protected customer requests |
 | Sync outbound | `loyalty-core` | REST/JSON via mTLS | Core Client (programs / balance / tier / history) |
 | Sync outbound | `loyalty-redemption` | REST/JSON via mTLS | Redemption Client (catalogue / redeem / poll) |
 | Sync outbound | `loyalty-campaign` | REST/JSON via mTLS | Campaign Client (live campaigns / drawing entries) |
@@ -312,6 +221,7 @@ All components are **stateless**; none owns a table or a topic.
 - **Aggregation only — no datastore, no Kafka.** Every piece of state lives in an upstream; the BFF is a stateless composer.
 - **Customer identity.** A configured IAM endpoint is mandatory for protected requests. Failed verification cannot fall back to the compatibility path.
 - **Member identity.** Resolve each program separately. A customer can have multiple memberships.
+- **Quoted terms.** Read the eligible catalogue and send the accepted `rewardRevision`. On `409 QUOTE_CHANGED` request fresh confirmation. Preserve the key and terms on retries of an accepted order.
 - **Response mapping.** Preserve the upstream HTTP 200 or 202. An unsettled bank payout appears as `PENDING`.
 - **Upstream errors are translated, not leaked** — same status + RFC-7807 `code`, never a blanket 500.
 

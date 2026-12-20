@@ -1,0 +1,8 @@
+{
+  "id": "loyalty-rule",
+  "name": "Rule review 1",
+  "steps": [
+    {"id": "decision", "name": "Verified decision", "type": "WAIT", "nextStep": "done"},
+    {"id": "done", "name": "End", "type": "END"}
+  ]
+}

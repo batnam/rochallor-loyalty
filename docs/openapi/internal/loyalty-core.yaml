@@ -39,6 +39,11 @@ paths:
     put:
       operationId: configureRuleWorkflowCore
       summary: Set the route for new rule activation proposals.
+      description: |
+        Only RULE_ACTIVATION is routed. OFF leaves new cases with the ordinary
+        approval process. OBSERVE mirrors a decision. COORDINATE needs the release
+        gate and a MATCHED observation of an APPLIED request for this bank and
+        program. PAUSED blocks new proposals. Existing cases keep their route.
       parameters:
         - { $ref: '#/components/parameters/ProgramId' }
         - { name: X-Service-Key, in: header, required: true, schema: { type: string } }
@@ -61,11 +66,15 @@ paths:
             application/json:
               schema: { type: object }
         '403': { description: Missing grant or wrong scope. }
-        '409': { description: Conflicting revision or state. }
+        '400': { description: INVALID_ROUTE for missing mode or owner or nonpositive version. }
+        '409': { description: OBSERVATION_REQUIRED if the coordination gate or matching observation is missing. }
   /programs/{programId}/workflows/{requestId}:
     get:
       operationId: inspectRuleWorkflowCore
       summary: Inspect a scoped rule approval and its pinned workflow.
+      description: |
+        The decision comes from Core. State tracks the provider reconciliation.
+        A timer can mark an open case overdue but cannot authorize activation.
       parameters:
         - { $ref: '#/components/parameters/ProgramId' }
         - { name: X-Service-Key, in: header, required: true, schema: { type: string } }
@@ -75,9 +84,9 @@ paths:
           description: Owner, version, request, step, decision, instance, reconciliation error and overdue flag.
           content:
             application/json:
-              schema: { type: object }
+              schema: { $ref: '#/components/schemas/RuleWorkflowCase' }
         '403': { description: Missing grant or wrong scope. }
-        '409': { description: Conflicting revision or state. }
+        '404': { description: 'NO_WORKFLOW when no case is linked for the bank, program and request.' }
   /programs/{programId}/expiry-conversions:
     parameters:
       - { $ref: '#/components/parameters/ProgramId' }
@@ -279,9 +288,13 @@ paths:
                   $ref: '#/components/schemas/Approval'
     post:
       operationId: requestCoreApproval
-      summary: Record an adjustment or capture the current draft revision.
+      summary: Request an adjustment, rule activation, reward change or fact upgrade.
+      description: |
+        For RULE_ACTIVATION the optional key is scoped to the bank. Preserve
+        the actor, rule and expected revision on retry. Use the dedicated
+        expiry-conversions endpoint for an expiry proposal.
       parameters:
-      - { name: Idempotency-Key, in: header, schema: { type: string, maxLength: 128 } }
+      - { name: Idempotency-Key, in: header, schema: { type: string, pattern: '^[A-Za-z0-9_.:-]{1,128}$' } }
       - { name: X-Expected-Version, in: header, schema: { type: integer } }
       - $ref: '#/components/parameters/Actor'
       requestBody:
@@ -292,15 +305,15 @@ paths:
               $ref: '#/components/schemas/ApprovalCreate'
       responses:
         '201':
-          description: Record an adjustment or capture the current draft revision.
+          description: Approval recorded or original rule request returned on replay.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Approval'
         '400':
-          description: Missing target or adjustment details.
+          description: Missing target or adjustment details or INVALID_SUBMISSION for a malformed key.
         '409':
-          description: Target is no longer a draft.
+          description: 'Invalid target state, STALE_VERSION, SUBMISSION_CONFLICT or WORKFLOW_PAUSED.'
   /approval-requests/{id}:
     get:
       operationId: getCoreApproval
@@ -462,7 +475,7 @@ paths:
                 occurredAt: { type: string, format: date-time }
                 amount: { type: [number, 'null'], description: Original amount in v1 currency units. }
                 currency: { type: [string, 'null'] }
-                partial: { type: boolean, default: false, description: A later receipt may append grants until final. Refunds wait for finalization. }
+                partial: { type: boolean, default: false, description: Supplements preserve existing grants and may append grants until final. Core applies refunds to partial grants and reconciles additions. }
                 targetPrograms:
                   type: array
                   description: Frozen list of eligible programs in ascending order. Omit for legacy singleton events.
@@ -978,7 +991,7 @@ components:
       in: header
       required: true
       schema: { type: string, maxLength: 128 }
-      description: 'Stable key across replays of the same logical write. Required on every write.'
+      description: 'Stable key across replays of this operation.'
 
   responses:
     Identity:
@@ -1000,6 +1013,27 @@ components:
       content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
   schemas:
+    RuleWorkflowCase:
+      type: object
+      required: [requestId, programId, mode, owner, definitionId, version, businessKey, state, decision, ruleId, revision, eventId, overdue]
+      properties:
+        requestId: { type: integer, format: int64 }
+        programId: { type: integer, format: int64 }
+        mode: { type: string, enum: [OBSERVE, COORDINATE] }
+        owner: { type: string, enum: [ROCHALLOR, BPM] }
+        definitionId: { type: string, example: loyalty-rule }
+        version: { type: integer, minimum: 1, description: Pinned workflow definition version. }
+        businessKey: { type: string, format: uuid }
+        instanceId: { type: [string, "null"] }
+        state: { type: string, enum: [QUEUED, STARTING, WAITING, MATCHED, REVIEW] }
+        decision: { type: string, enum: [PENDING, APPLYING, APPLIED, REJECTED, REVIEW] }
+        ruleId: { type: integer, format: int64 }
+        revision: { type: integer, description: Reviewed rule revision. }
+        policyVersion: { type: [string, "null"] }
+        eventId: { type: string, format: uuid }
+        stepExecution: { type: [string, "null"] }
+        error: { type: [string, "null"] }
+        overdue: { type: boolean }
     MemberState:
       type: string
       enum:

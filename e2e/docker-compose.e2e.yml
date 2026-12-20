@@ -66,6 +66,8 @@ services:
       PAYMENT_HUB_BASE_URL: http://payment-hub:8080
       VOUCHER_PARTNER_BASE_URL: http://wiremock:8080
     depends_on:
+      workflow-init:
+        condition: service_completed_successfully
       core-proxy:
         condition: service_started
       wiremock:

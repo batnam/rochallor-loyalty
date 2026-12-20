@@ -2,18 +2,17 @@ package io.github.batnam.loyalty.earning.engine;
 
 import io.github.batnam.loyalty.earning.caps.CapService;
 import io.github.batnam.loyalty.earning.policy.PolicyEvaluator;
-import io.github.batnam.loyalty.earning.config.EarningProperties;
+import io.github.batnam.loyalty.earning.policy.PolicyDelivery;
+import io.github.batnam.loyalty.earning.policy.PolicyDelivery.Prepared;
 import io.github.batnam.loyalty.earning.consume.EarnEvent;
 import io.github.batnam.loyalty.earning.dsl.DslInterpreter;
 import io.github.batnam.loyalty.earning.dsl.EarnOutcome;
 import io.github.batnam.loyalty.earning.dsl.MemberContext;
-import io.github.batnam.loyalty.earning.event.PointsEarnedEvent;
 import io.github.batnam.loyalty.earning.replay.EarnEventLogRepository;
 import io.github.batnam.loyalty.earning.ledger.LedgerClient;
 import io.github.batnam.loyalty.earning.ledger.LedgerEarnRequest;
 import io.github.batnam.loyalty.earning.member.MemberRef;
 import io.github.batnam.loyalty.earning.member.MemberResolver;
-import io.github.batnam.loyalty.earning.outbox.OutboxRelay;
 import io.github.batnam.loyalty.earning.rule.ActiveRule;
 import io.github.batnam.loyalty.earning.rule.Rules;
 import io.github.batnam.loyalty.earning.rule.SourceCapConfig;
@@ -32,7 +31,10 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import com.fasterxml.jackson.core.type.TypeReference;
 
 /**
@@ -54,16 +56,14 @@ public class RuleEngine {
     private final PolicyEvaluator policies;
     private final MemberResolver members;
     private final LedgerClient ledger;
-    private final OutboxRelay outbox;
-    private final EarningProperties props;
+    private final PolicyDelivery delivery;
     private final TransactionOperations transactions;
     private final ObjectMapper mapper;
 
     public RuleEngine(IdempotencyRepository idempotency, Rules rules, SourceCaps sourceCaps,
                       DslInterpreter interpreter, CapService caps, LedgerClient ledger,
-                      OutboxRelay outbox, EarningProperties props,
-                      TransactionOperations transactions, ObjectMapper mapper, EarnEventLogRepository sources,
-                      PolicyEvaluator policies, MemberResolver members) {
+                      PolicyDelivery delivery, TransactionOperations transactions, ObjectMapper mapper,
+                      EarnEventLogRepository sources, PolicyEvaluator policies, MemberResolver members) {
         this.members = members;
         this.policies = policies;
         this.sources = sources;
@@ -75,8 +75,7 @@ public class RuleEngine {
         this.interpreter = interpreter;
         this.caps = caps;
         this.ledger = ledger;
-        this.outbox = outbox;
-        this.props = props;
+        this.delivery = delivery;
     }
 
     public EarnResult process(EarnEvent event, MemberRef member) {
@@ -85,18 +84,23 @@ public class RuleEngine {
 
     public List<EarnResult> processTargets(EarnEvent event, List<MemberRef> members, boolean scoped) {
         if (!scoped) {
-            var request = transactions.execute(tx -> prepareLegacy(event, members));
-            return request == null ? List.of() : List.of(deliver(request));
+            var next = transactions.execute(tx -> prepareLegacy(event, members));
+            return next == null || next.request() == null ? List.of() : List.of(deliver(next));
         }
         var plan = transactions.execute(tx -> freeze(event, members));
         if (plan == null) return retryExisting(event.eventId());
-        var programs = plan.stream().map(t -> t.member().programId()).toList();
-        List<LedgerEarnRequest> pending = new ArrayList<>();
+        var programs = plan.programs();
+        List<Prepared> pending = new ArrayList<>();
         RuntimeException failure = null;
         List<Long> excluded = new ArrayList<>();
         boolean waiting = false;
-        for (var original : plan) {
+        for (var original : plan.outstanding()) {
             try {
+                var saved = plan.pending().get(original.member().programId());
+                if (saved != null) {
+                    pending.add(delivery.resume(saved));
+                    continue;
+                }
                 var target = enrollment(event, original);
                 if (target == null) {
                     excluded.add(original.member().programId());
@@ -106,22 +110,18 @@ public class RuleEngine {
                     waiting = true;
                     continue;
                 }
-                var key = new IdempotencyKey.Target(event.eventId(), target.member().programId());
-                if (target.rules().size() == 1 && target.rules().getFirst().epoch() != null && !idempotency.existsById(key))
+                if (target.rules().size() == 1 && target.rules().getFirst().epoch() != null)
                     policies.prefetch(target.member().programId(), event, rules.restore(target.rules().getFirst()).policy());
-                var request = transactions.execute(tx -> prepare(event, target, programs));
-                if (request != null) {
-                    pending.add(request);
-                    if (Boolean.TRUE.equals(request.partial())) waiting = true;
-                }
-                else if (!idempotency.existsById(key)) waiting = true;
+                var next = transactions.execute(tx -> prepare(event, target, programs));
+                if (next.request() != null) pending.add(next);
+                if (next.waiting()) waiting = true;
             } catch (RuntimeException error) {
                 if (failure == null) failure = error;
             }
         }
         var delivered = deliverAll(pending, failure);
         if (!waiting) {
-            if (excluded.size() == plan.size()) {
+            if (excluded.size() == programs.size()) {
                 Object amount = event.payload().get("amount");
                 ledger.noTargets(new LedgerClient.NoTargets(event.eventId(), event.customerId(), event.source(),
                         amount == null ? null : new BigDecimal(amount.toString()), currency(event), event.occurredAt()));
@@ -136,11 +136,11 @@ public class RuleEngine {
 
     private List<EarnResult> retryExisting(String eventId) {
         var pending = idempotency.findByEventIdOrderByProgramId(eventId).stream()
-                .filter(k -> k.getPendingRequest() != null).map(k -> read(k.getPendingRequest())).toList();
+                .map(IdempotencyKey::getPendingRequest).filter(java.util.Objects::nonNull).map(delivery::resume).toList();
         return deliverAll(pending, null);
     }
 
-    private List<EarnResult> deliverAll(List<LedgerEarnRequest> requests, RuntimeException failure) {
+    private List<EarnResult> deliverAll(List<Prepared> requests, RuntimeException failure) {
         List<EarnResult> results = new ArrayList<>();
         for (var request : requests) {
             try {
@@ -154,6 +154,21 @@ public class RuleEngine {
     }
 
     private record Target(MemberRef member, List<Rules.Definition> rules, SourceCapConfig sourceCap) {}
+
+    // Delivery progress is read with the frozen list, never written into the snapshot JSON.
+    private record TargetSnapshot(List<Long> programs, List<Target> outstanding, Map<Long,String> pending) {
+        static TargetSnapshot resume(List<Target> targets, List<IdempotencyKey> saved) {
+            var programs = targets.stream().map(t -> t.member().programId()).toList();
+            var confirmed = new HashSet<Long>();
+            var pending = new HashMap<Long,String>();
+            for (var key : saved) {
+                if (key.getPendingRequest() == null) confirmed.add(key.getProgramId());
+                else pending.put(key.getProgramId(), key.getPendingRequest());
+            }
+            var outstanding = targets.stream().filter(t -> !confirmed.contains(t.member().programId())).toList();
+            return new TargetSnapshot(programs, outstanding, pending);
+        }
+    }
 
     // An unenrolled customer has no member ID. Freeze only the permitted programs, never invent an account.
     private Target enrollment(EarnEvent event, Target target) {
@@ -197,12 +212,13 @@ public class RuleEngine {
         return new Target(member, rate, target.sourceCap());
     }
 
-    private List<Target> freeze(EarnEvent event, List<MemberRef> members) {
+    private TargetSnapshot freeze(EarnEvent event, List<MemberRef> members) {
         idempotency.lockEvent(event.eventId());
         String state = sources.resolution(event.eventId());
         try {
             if ("PLANNED".equals(state)) {
-                return mapper.readValue(sources.plan(event.eventId()), new TypeReference<>() {});
+                List<Target> targets = mapper.readValue(sources.plan(event.eventId()), new TypeReference<>() {});
+                return TargetSnapshot.resume(targets, idempotency.findByEventIdOrderByProgramId(event.eventId()));
             }
             if (state != null || !idempotency.findByEventIdOrderByProgramId(event.eventId()).isEmpty()) return null;
             var programs = members.stream().map(MemberRef::programId).toList();
@@ -222,29 +238,28 @@ public class RuleEngine {
             if (sources.freeze(event.eventId(), mapper.writeValueAsString(plan)) != 1) {
                 throw new IllegalStateException("source event is missing");
             }
-            return plan;
+            return TargetSnapshot.resume(plan, List.of());
         } catch (JsonProcessingException error) {
             throw new IllegalStateException("cannot persist or read earn plan", error);
         }
     }
 
-    private LedgerEarnRequest prepare(EarnEvent event, Target target, List<Long> programs) {
+    private Prepared prepare(EarnEvent event, Target target, List<Long> programs) {
+        // Another worker may have prepared this target during the remote membership lookup.
         idempotency.lockEvent(event.eventId());
         var existing = idempotency.findById(new IdempotencyKey.Target(event.eventId(), target.member().programId()));
-        if (existing.isPresent()) return existing.map(IdempotencyKey::getPendingRequest).map(this::read).orElse(null);
+        if (existing.isPresent()) return delivery.resume(existing.get().getPendingRequest());
         var active = target.rules().stream().map(rules::restore).toList();
         return save(event, target.member(), active, programs, Optional.ofNullable(target.sourceCap()));
     }
 
-    private LedgerEarnRequest prepareLegacy(EarnEvent event, List<MemberRef> members) {
+    private Prepared prepareLegacy(EarnEvent event, List<MemberRef> members) {
         idempotency.lockEvent(event.eventId());
         var previous = idempotency.findByEventIdOrderByProgramId(event.eventId());
         if (previous.size() > 1 || "PLANNED".equals(sources.resolution(event.eventId()))) {
             throw new IllegalStateException("multi-program evaluation requires its original profile");
         }
-        if (!previous.isEmpty()) {
-            return previous.stream().findFirst().map(IdempotencyKey::getPendingRequest).map(this::read).orElse(null);
-        }
+        if (!previous.isEmpty()) return delivery.resume(previous.getFirst().getPendingRequest());
         if (sources.resolution(event.eventId()) != null) return null;
         if (members.isEmpty()) {
             sources.resolve(event.eventId(), "NO_ELIGIBLE_MEMBERS");
@@ -252,13 +267,13 @@ public class RuleEngine {
         }
         MemberRef member = members.getFirst();
         var active = rules.findActiveForSource(member.programId(), event.source(), event.occurredAt());
-        var request = save(event, member, active, null, sourceCaps.findForSource(member.programId(), event.source()));
-        if (request != null && !Boolean.TRUE.equals(request.partial())) sources.resolve(event.eventId(), "TARGETS");
-        return request;
+        var next = save(event, member, active, null, sourceCaps.findForSource(member.programId(), event.source()));
+        if (!next.waiting()) sources.resolve(event.eventId(), "TARGETS");
+        return next;
     }
 
-    private LedgerEarnRequest save(EarnEvent event, MemberRef member, List<ActiveRule> active,
-                                   List<Long> targets, Optional<SourceCapConfig> cap) {
+    private Prepared save(EarnEvent event, MemberRef member, List<ActiveRule> active,
+                          List<Long> targets, Optional<SourceCapConfig> cap) {
         LedgerEarnRequest batch;
         if (!active.isEmpty() && active.getFirst().policy() != null) {
             var release = active.getFirst();
@@ -268,60 +283,23 @@ public class RuleEngine {
         } else {
             batch = evaluate(event, member, active, targets, cap);
         }
-        if (batch == null) return null;
-        batch.qualifyingTotal();
-        batch.redeemableTotal();
-        if (Boolean.TRUE.equals(batch.partial())) return batch;
-        try {
-            var versions = active.stream().collect(java.util.stream.Collectors.toMap(
-                    ActiveRule::ruleId, ActiveRule::version));
-            idempotency.save(IdempotencyKey.of(event.eventId(), member.memberId(), member.programId(),
-                    mapper.writeValueAsString(batch), mapper.writeValueAsString(versions)));
-        } catch (JsonProcessingException e) {
-            throw new IllegalStateException("cannot store capped grants", e);
-        }
-        return batch;
+        return delivery.prepare(batch, active);
     }
 
     @Scheduled(fixedDelayString = "${earning.delivery-poll:PT10S}")
     public void retryPending() {
-        List<String> pending = transactions.execute(tx ->
-                idempotency.claimPending(props.recovery().batchSize(), props.recovery().retrySeconds()));
-        for (String json : pending) {
+        for (String json : delivery.claimPending()) {
             try {
-                deliver(read(json));
+                deliver(delivery.resume(json));
             } catch (RuntimeException e) {
                 log.warn("Earn delivery pending cause={}", e.getClass().getSimpleName());
             }
         }
     }
 
-    private LedgerEarnRequest read(String json) {
-        try {
-            return mapper.readValue(json, LedgerEarnRequest.class);
-        } catch (JsonProcessingException e) {
-            throw new IllegalStateException("cannot read capped grants", e);
-        }
-    }
-
-    private EarnResult deliver(LedgerEarnRequest request) {
-        List<Long> entryIds = ledger.postEvent(request);
-        if (Boolean.TRUE.equals(request.partial())) {
-            policies.confirmPartial(request);
-            return new EarnResult(false, entryIds, request.qualifyingTotal(), request.redeemableTotal());
-        }
-        return transactions.execute(tx -> {
-            if (idempotency.delivered(request.eventId(), request.programId()) == 0) return EarnResult.replay();
-            long qualifying = request.qualifyingTotal();
-            long redeemable = request.redeemableTotal();
-            if (!entryIds.isEmpty()) {
-                var event = PointsEarnedEvent.of(request.eventId(), request.programId(), request.memberId(),
-                        qualifying, redeemable, entryIds, request.occurredAt(), request.targetPrograms() != null);
-                outbox.enqueue("earning", "PointsEarned", props.topics().pointsEarned(),
-                        String.valueOf(request.memberId()), event);
-            }
-            return new EarnResult(false, entryIds, qualifying, redeemable);
-        });
+    private EarnResult deliver(Prepared prepared) {
+        List<Long> entryIds = ledger.postEvent(prepared.request());
+        return delivery.confirm(prepared, entryIds);
     }
 
     private LedgerEarnRequest evaluate(EarnEvent event, MemberRef member, List<ActiveRule> active,

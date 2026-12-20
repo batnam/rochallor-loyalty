@@ -9,19 +9,20 @@
 | Core | V23–V25 | `approval_request` binds the submission key to the original request, revision and frozen approval requirements. `rule_workflow_route` selects the coordinator for new rule requests. `rule_workflow` is the transactional outbox and pinned instance link. |
 | Earning | V15–V16 | `bank_module` stores immutable packages. `module_access` records decisions for each Program. `policy_fact.source_ref` identifies the original observation. |
 | Redemption | V8 | `reward.activation_receipts` maps each accepted approval request to its revision. Replaying the approval cannot change the current price. |
+| Redemption | V9 | `voucher_workflow` records the opaque reference, pinned version, instance, evidence and retry state for new third-party vouchers. |
 | Campaign | V4 | Each drawing can bind a total entry budget and a per-member limit. |
 
 Treat observed facts and approval references as restricted operational data. Review the [policy runbook](../dsl/business-policies.md) before replay or retention changes. The migrations are authoritative for column types and indexes.
 
 ## 1. Scope & sources of truth
 
-The [architecture](../enterprise-architect.md) describes the conceptual model. This inventory covers **62 application tables** from **53 migrations** applied to PostgreSQL 16 in isolation. It excludes Flyway metadata. Each backend owns a separate database in the running platform. Use the versioned SQL in §10 for types, constraints, indexes, seeds, backfills and triggers.
+The [architecture](../enterprise-architect.md) describes the conceptual model. This inventory covers **63 application tables** from **54 migrations** applied to PostgreSQL 16 in isolation. It excludes Flyway metadata and the separate [Engine database](../guides/workflow-engine.md), which Engine manages independently. Each backend owns a separate database in the running platform. Use the versioned SQL in §10 for types, constraints, indexes, seeds, backfills and triggers.
 
 | Owner | Migration baseline | Tables | System of record |
 |---|---|---:|---|
 | Core | V25 | 29 | Bank identity, programs, consent, members, balances, grants, refunds, holds, approvals, workflow links and fraud alerts |
 | Earning | V16 | 17 | Source definitions, earning rules, module grants, caps, frozen input and delivery state |
-| Redemption | V8 | 9 | Reward terms, stock, orders, bank outcomes and late vouchers |
+| Redemption | V9 | 10 | Reward terms, stock, orders, bank outcomes, voucher workflow links and late deliveries |
 | Campaign | V4 | 7 | Campaigns, drawings, entries and winners |
 
 ## 2. Conventions
@@ -116,6 +117,9 @@ Core owns each bank’s registered programs, identity mapping, calendar and term
 | `reward_inventory` | `reward_id` | `total`, `remaining`, `updated_at` |
 | `reward_type` | `reward_type_code` | `display_name`, `fulfillment_adapter_class`, `parameter_schema`, `is_async`, `created_at` |
 | `shedlock` | `name` | `lock_until`, `locked_at`, `locked_by` |
+| `voucher_workflow` | `saga_id` | `reference`, `definition_version`, `instance_id`, `outcome`, `voucher_code`, `next_attempt`, `signalled_at` |
+
+The unique reference links to the Engine business key. Keep the code restricted to Redemption. A missing link on an older order can be legitimate. Reconcile the order with its original path before retrying.
 
 ## 6. `loyalty-campaign`
 
@@ -142,6 +146,9 @@ Bridge validates and translates bank events, forwards reversals and publishes fr
 | Bank, identity source, external ID | Profile and Core identity mapping. Preserve the exact string, including leading zeros. |
 | Program, member | Core checks membership for the selected program. Never use a CIF as a member ID. |
 | Event, program, member, rule | Earning prepares grants. Core stores receipts and per-rule ledger references. The original event identifies the refund source. |
+| Bank, submission key | For rule activations, compare maker, target and expected version with the original approval before retrying. |
+| Program, request, workflow | Join `rule_workflow.request_id` to `approval_request.approval_request_id` within the same program and bank. Compare workflow `state` with approval `status`. The route table only governs future submissions. |
+| Bank, program, module digest | `module_access` holds the program grant. Compare the package version and digest in `bank_module` with the saved `policy_decision` evidence. |
 | Approval, target, revision | Core records the request. Earning or Redemption records which request activated the draft. |
 | Redemption, bank order, reservation | Redemption reconciles the order. Core alone commits or releases its matching hold. |
 | Campaign, drawing, entry | Campaign owns the draw and entry. Redemption supplies the redemption reference. |
@@ -152,7 +159,7 @@ Apply the scripts below in numeric version order. Compare PostgreSQL tables, col
 
 ## 10. Flyway migrations
 
-Bank overlays additionally use repeatable scripts to disable unchanged samples in [Redemption](https://github.com/batnam/rochallor-loyalty/blob/main/src/loyalty-redemption/src/main/resources/db/profile/R__disable_local_rewards.sql) and [Campaign](https://github.com/batnam/rochallor-loyalty/blob/main/src/loyalty-campaign/src/main/resources/db/profile/R__disable_local_campaign.sql). They are separate from the 33 versioned migrations.
+Bank overlays additionally use repeatable scripts to disable unchanged samples in [Redemption](https://github.com/batnam/rochallor-loyalty/blob/main/src/loyalty-redemption/src/main/resources/db/profile/R__disable_local_rewards.sql) and [Campaign](https://github.com/batnam/rochallor-loyalty/blob/main/src/loyalty-campaign/src/main/resources/db/profile/R__disable_local_campaign.sql). They are separate from the 54 versioned migrations.
 
 The links below point to the runnable source for each change. Use the checked-out revision when reproducing a release. The previous design appendix remains in Git history at `7bcbc01`. It is historical and must not be applied as a migration.
 
@@ -213,6 +220,7 @@ The links below point to the runnable source for each change. Use the checked-ou
 - [V6__cashback_units.sql](https://github.com/batnam/rochallor-loyalty/blob/main/src/loyalty-redemption/src/main/resources/db/migration/V6__cashback_units.sql)
 - [V7__activation_request.sql](https://github.com/batnam/rochallor-loyalty/blob/main/src/loyalty-redemption/src/main/resources/db/migration/V7__activation_request.sql)
 - [V8__reward_activation_receipts.sql](https://github.com/batnam/rochallor-loyalty/blob/main/src/loyalty-redemption/src/main/resources/db/migration/V8__reward_activation_receipts.sql)
+- [V9__voucher_workflow.sql](https://github.com/batnam/rochallor-loyalty/blob/main/src/loyalty-redemption/src/main/resources/db/migration/V9__voucher_workflow.sql)
 
 ### 10.4 loyalty-campaign
 

@@ -26,23 +26,21 @@ These are engineering thresholds for the synthetic experiment, subject to Host B
 ## Running the experiment
 
 Use a separate Docker project for each profile. The harness creates them and removes their volumes.
-Install Chrome, Docker Compose with support for `!override`, Python 3.12 and Go matching the engine checkout.
-Run from the Loyalty checkout with a clean, committed tree. Check out Rochallor engine
-`f4f19de` (engine v1.3.1) in the adjacent repository. Select the Linux architecture of the Docker host.
+Install Chrome, Docker Compose with support for `!override` and Python 3.12.
+Run from a clean, committed Loyalty checkout. The lab uses the same [released Engine and workflow files](../guides/workflow-engine.md) as the base stack.
 
 ```sh
 python3.12 -m venv /tmp/loyalty-lab
 . /tmp/loyalty-lab/bin/activate
 python -m pip install -r e2e/requirements.txt -r e2e/requirements-extensions.txt -r deployment/requirements.txt -r simulators/requirements.txt
 python sdk/bank-module-sdk/package.py
-export LAB_ENGINE_BINARY="$(mktemp -d)/engine"
-(cd ../rochallor-engine/workflow-engine && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o "$LAB_ENGINE_BINARY" ./cmd/engine)
+docker compose -f src/docker-compose.yml pull rochallor-engine workflow-db workflow-init
 python e2e/run_profiles.py --extensions --reports /tmp/extension-reports
 ```
 
-Use `GOARCH=amd64` for x86-64 Docker. Add `--bank bank-b` for a single three-Program run.
+Add `--bank bank-b` for a single three-Program run.
 The harness unpacks the SDK outside the tree and executes its tests, starts the seven real services,
-PostgreSQL, Kafka, a private Wasm runner and the real Rochallor binary. A lab proxy injects
+PostgreSQL, Kafka, a private Wasm runner and the pinned Rochallor Engine image. A lab proxy injects
 faults. IAM, BEP shell and the alternative bank BPM use synthetic fixtures. Two Chrome sessions
 use the embedded Studio. Missing Chrome fails the run. Keep credentials and unredacted browser
 traces out of reports. The resulting JSON and JUnit files describe this lab only.
@@ -53,19 +51,18 @@ Set `bank.workflow.key` on Admin BFF and Core through a secret store. Core's
 `bank.workflow.rochallor` and `bank.workflow.bpm` are trusted gateway base URLs.
 Keep providers private. Use distinct `bank.workflow.rochallor-key` and `bank.workflow.bpm-key` credentials for the two outbound routes.
 The fixture credential is separate from all service keys. Production requires authenticated transport and separate deployments.
-The REST adapter uses instance start, search by business key, instance details, history
+The voucher worker uses the Java SDK on the private Engine network. The rule REST adapter uses instance start, search by business key, instance details, history
 and a signal. REST makes these reads and fault injection testable with the existing HTTP client.
-gRPC and the Java 1.1.2 worker SDK were outside this WAIT experiment. There is no worker lease,
-SERVICE_TASK or USER_TASK. A user task would need a separate completion contract.
+The rule definition uses WAIT and END only. It has no worker job. The independent voucher definition uses SERVICE_TASK and the Java 1.1.2 worker SDK.
 
 An administrator with Program scope sends `PUT /programs/{programId}/workflows` with
 `{"mode":"OBSERVE","owner":"ROCHALLOR","version":1}`. Publish the matching
 `loyalty-rule` definition first. It must have the WAIT step `decision` followed by
-END `done`. The lab also publishes version 2 for pinning checks and a third version with a four-second interrupting timer.
+END `done`. The publisher verifies versions 1 and 2 for pinning checks. The extension fixture alone adds version 3 with a four-second interrupting timer.
 
 | Mode | Effect on new proposals |
 |---|---|
-| OFF or missing route | Existing Core approval only |
+| OFF or missing bank profile route | Existing Core approval only. Base Compose falls back to observation for Program 1 unless explicitly routed. |
 | OBSERVE | Record the outbox item in the proposal transaction. Continue when the engine is down. |
 | COORDINATE | Require a verified live WAIT at the assigned provider before the initial checker decision. |
 | PAUSED | Reject new submissions. Existing cases keep their original mode, definition and owner. |
@@ -76,15 +73,21 @@ Use `BPM` only against a compatible adapter. Never redirect an open case on outa
 When retrying a proposal, preserve the original `Idempotency-Key` and `expectedVersion`.
 A new proposal after rejection needs a fresh key. The old key resolves the original outcome.
 
-Inspect `GET /programs/{programId}/workflows/{requestId}` through BEP. QUEUED can resume after
-an outage. STARTING with an unknown outcome searches the same business key, including closed
-instances. A lost signal response requires rereading state and step history. An ambiguous match,
-unexpected variables, wrong step, cancellation or activation mismatch requires review.
-Pause the Program, preserve the IDs, compare the Core decision and Earning receipt, and reconcile
-the ledger before reopening. The checker can retry APPLYING with the original proof.
-An overdue alert confers no decision rights. Never send a second start for an ambiguous POST.
+Inspect `GET /programs/{programId}/workflows/{requestId}` through Admin BFF. An unrouted request returns `404 NO_WORKFLOW`. Compare Core's `decision` with the provider reconciliation `state`. The default `bank.workflow.alert-seconds` is 3,600. The lab sets it to four. An overdue alert grants no decision rights.
+
+| State | Next check |
+|---|---|
+| `QUEUED` | Restore connectivity. The outbox retains the proposal. |
+| `STARTING` | Search by the original business key, including closed instances. Never send a second start after an ambiguous response. |
+| `WAITING` | Verify the pinned instance and WAIT step. After a lost signal, check step history. For `APPLYING` the original checker can retry with the same proof. |
+| `MATCHED` | Check the final Core decision. For `APPLIED` verify the Earning receipt on the pinned rule and revision. |
+| `REVIEW` | Pause new proposals, preserve the IDs and inspect ambiguous links, cancellation, unexpected history or conflicting receipts. Reconcile before reopening. |
+
+A missing workflow service key also blocks new coordinated submissions with `WORKFLOW_PAUSED`. Restore credentials for the existing provider. Keep the owner, definition version and request unchanged.
 
 ## Bank Module SDK 0.1.0
+
+For a guided example, [choose the appropriate SDK](../guides/bank-sdks.md), [build a custom classifier](../guides/bank-module.md) and [verify an award and rollback](../guides/bank-module-rollout.md).
 
 The sample merchant category predicate could be enumerated in DSL. The additional capability
 is a bank-owned, separately versioned algorithm whose internal logic stays outside the policy.

@@ -14,7 +14,7 @@ KEYS = {name: os.environ[name.upper() + "_KEY"] for name in ("fixture", "rochall
 
 
 def engine(method, path, body):
-    conn = HTTPConnection("rochallor", 8080, timeout=3)
+    conn = HTTPConnection("rochallor-engine", 8080, timeout=3)
     try:
         conn.request(method, path, body, {"Content-Type": "application/json"})
         res = conn.getresponse()

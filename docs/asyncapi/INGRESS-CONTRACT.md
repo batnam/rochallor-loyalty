@@ -28,7 +28,7 @@ The platform's `loyalty-integration-bridge` validates every inbound event agains
 1. **One event per completed business activity.** If the native system emits a per-step lifecycle, the adapter emits **exactly once**, at the **settled/completed** outcome (e.g. `step=COMPLETED, status=SUCCESS`). Authorisations, intermediate steps, and pending states are **not** earnable (no pre-settle).
 2. **Customer identity.** V1 uses numeric CIF. V2 supplies the exact external text and its registered source, including leading zeroes. Core resolves this pair to its own key. A program-specific member ID is separate.
 3. **Deterministic, stable `eventId`.** The same business activity MUST always yield the **same** `eventId` (e.g. derived from the native transaction id). This is the platform's idempotency key — it makes step de-duplication and adapter retries safe (downstream dedups on it).
-4. **Customer scope.** Partition v1 by `customerId` and v2 by the external customer key within the configured source. Do not send `memberId` or `programId`. Use the original transaction time with an offset. An event preceding enrollment earns nothing in that program, even on delayed delivery or replay.
+4. **Customer scope.** Partition v1 by `customerId` and v2 by the external customer key within the configured source. Do not send `memberId` or `programId`. Use the original transaction time with an offset. Bank profiles exclude purchases before enrollment by default, including on replay. A pre-enrollment exception requires bank permission and an approved policy applicable at purchase time.
 5. **Canonical vocabulary only.** Discriminators such as `paymentType` MUST be a value from the contract's closed enum. A value outside the enum is a contract violation (→ DLQ); map anything you can't classify to **`OTHER`**.
 6. **Propagate `traceparent`.** Set the W3C `traceparent` header from the originating banking transaction so one distributed trace spans bank → Bridge → earning → core. If none exists natively, synthesise one per activity.
 7. **Reversal lineage.** Preserve the original event ID, identity and currency. Use a different stable reversal ID for each partial refund. Core applies the cumulative refunded fraction to each actual grant. A refund can wait for outstanding program receipts.
@@ -39,7 +39,8 @@ The platform's `loyalty-integration-bridge` validates every inbound event agains
 ## Webhook-specific obligations (voucher partner)
 
 - Sign `HMAC-SHA256(sharedSecret, "<X-Timestamp>.<raw-body>")`, hex-encoded in `X-Signature`; send the matching `X-Timestamp` (epoch seconds). Requests outside the replay window or with a bad signature are rejected `401` (threat DD-2).
-- `jobHandle` MUST match the `redemption_saga.job_handle` the platform issued; `status ∈ {READY, FAILED}`.
+- `jobHandle` MUST match the provider reference stored in `redemption_saga.external_ref`. Retry with the same handle and outcome.
+- The Bridge keys [the Kafka message](loyalty-integration-bridge.yaml) by the handle and sets `externalRef` to it. HTTP `status=READY` becomes `outcome=SUCCESS` and `FAILED` becomes `FAILURE`. Optional `voucherCode` and `partnerRef` move into `payload`.
 
 ## Channel quick-reference
 

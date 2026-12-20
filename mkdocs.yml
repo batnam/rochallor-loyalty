@@ -1,16 +1,17 @@
 site_name: Rochallor Loyalty Platform
-site_description: A production-grade, config-driven loyalty engine for retail digital banks
+site_description: Loyalty services, integration contracts and deployment labs for retail digital banks
 site_url: https://batnam.github.io/rochallor-loyalty
 repo_url: https://github.com/batnam/rochallor-loyalty
 repo_name: batnam/rochallor-loyalty
 edit_uri: edit/main/
 
 docs_dir: docs
+extra_javascript:
+  - javascripts/diagrams.js
 exclude_docs: |
   /roadmap/
 
-# Mirror the source layout in the built site so relative paths inside raw HTML
-# <img> tags (which MkDocs does not rewrite) resolve correctly on GitHub Pages.
+# Keep existing GitHub Pages URLs stable.
 use_directory_urls: false
 
 theme:
@@ -87,7 +88,20 @@ markdown_extensions:
 
 nav:
   - Home: index.md
+  - Guides:
+    - Choose a task and operator reference: USER-GUIDE.md
+    - Run a packaged release: guides/release.md
+    - Deploy and operate Rochallor Engine: guides/workflow-engine.md
+    - First points transaction: guides/first-transaction.md
+    - Operate a Program: guides/operator.md
+    - Deploy and recover services: guides/maintainer.md
+    - Connect a bank: guides/integration.md
+    - Customize a deployment: guides/customization.md
+    - Choose a bank SDK: guides/bank-sdks.md
+    - Build a custom Bank Module: guides/bank-module.md
+    - Approve, test and roll back a module: guides/bank-module-rollout.md
   - Architecture:
+    - Whole system: architecture.md
     - Domain Context: domain-context.md
     - Enterprise Architecture: enterprise-architect.md
     - C4 Model:
@@ -108,6 +122,14 @@ nav:
     - Loyalty Campaign: services/loyalty-campaign.md
     - Integration Bridge: services/loyalty-integration-bridge.md
     - Mobile BFF: services/loyalty-mobile-bff.md
+    - Detailed design:
+      - Core: services/loyalty-core-design.md
+      - Earning: services/loyalty-earning-design.md
+      - Redemption: services/loyalty-redemption-design.md
+      - Campaign: services/loyalty-campaign-design.md
+      - Bridge: services/loyalty-integration-bridge-design.md
+      - Admin BFF: services/loyalty-admin-bff-design.md
+      - Mobile BFF: services/loyalty-mobile-bff-design.md
     - Admin BFF: services/loyalty-admin-bff.md
   - API Reference:
     - API Catalogue: supporting-artifacts/api-catalogue.md
@@ -119,7 +141,6 @@ nav:
     - SDK and workflow lab: supporting-artifacts/extension-lab.md
     - Extension verification: supporting-artifacts/extension-verification.md
     - Bank deployment profiles: deployments/README.md
-    - User Guide: USER-GUIDE.md
     - Data Catalogue: supporting-artifacts/data-catalogue.md
     - Test Strategy: supporting-artifacts/test-strategy.md
     - Threat Model: supporting-artifacts/threat-model.md
