@@ -16,7 +16,7 @@ docker compose logs workflow-init
 ```
 
 The first run builds the seven Java 25 applications. Gradle resolves the workflow
-worker SDK 1.1.2 from Maven Central. Docker pulls the pinned Engine v1.3.1 image
+worker SDK 1.1.3 from Maven Central. Docker pulls the pinned Engine v1.3.1 image
 from GHCR. No Engine checkout or local compilation is required.
 
 Check that `workflow-db` and `rochallor-engine` are healthy. The publisher

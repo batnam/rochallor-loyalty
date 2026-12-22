@@ -111,7 +111,7 @@ See the full [C4 model](https://github.com/batnam/rochallor-loyalty/tree/main/do
 | Language | Java 25 |
 | Framework | Spring Boot 4.x, Spring MVC |
 | Database | PostgreSQL 16, four Loyalty databases and a separate Engine database |
-| Workflow | Rochallor Engine v1.3.1 from GHCR, workflow-sdk-java 1.1.2 from Maven Central |
+| Workflow | Rochallor Engine v1.3.1 from GHCR, workflow-sdk-java 1.1.3 from Maven Central |
 | Messaging | Apache Kafka with KRaft in the lab |
 | Build | Gradle 9.5.1 (Kotlin DSL) + Flyway migrations |
 | Distributed Lock | ShedLock |

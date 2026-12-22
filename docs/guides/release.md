@@ -36,7 +36,7 @@ for port in 8081 8082 8083 8084 8085 8090 8091; do
 done
 ```
 
-Use `docker compose up -d` and check readiness per service. A project-wide `--wait` can report failure when the one-shot `workflow-init` container exits successfully. Expect seven `UP` results. Also check for healthy `workflow-db` and `rochallor-engine` services and `workflow-init` in `Exited (0)`. The log should confirm `loyalty-rule` v1 and v2 plus `loyalty-voucher` v1. Engine v1.3.1 is pulled from GHCR by digest. The Java worker SDK 1.1.2 is included in Redemption. No Engine source is required.
+Use `docker compose up -d` and check readiness per service. A project-wide `--wait` can report failure when the one-shot `workflow-init` container exits successfully. Expect seven `UP` results. Also check for healthy `workflow-db` and `rochallor-engine` services and `workflow-init` in `Exited (0)`. The log should confirm `loyalty-rule` v1 and v2 plus `loyalty-voucher` v1. Engine v1.3.1 is pulled from GHCR by digest. The Java worker SDK 1.1.3 is included in Redemption. No Engine source is required.
 
 Use [Deploy and operate Rochallor Engine](https://batnam.github.io/rochallor-loyalty/guides/workflow-engine.html) to inspect the private endpoint, recheck definitions or diagnose a pending settlement. On failure inspect `docker compose logs --tail 80` in a private terminal. The base stack uses a single seeded Program. A bank IAM service, Payment Hub, partner voucher service and private module runner require separate setup.
 

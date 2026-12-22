@@ -53,7 +53,7 @@ Keep providers private. Use distinct `bank.workflow.rochallor-key` and `bank.wor
 The fixture credential is separate from all service keys. Production requires authenticated transport and separate deployments.
 The voucher worker uses the Java SDK on the private Engine network. The rule REST adapter uses instance start, search by business key, instance details, history
 and a signal. REST makes these reads and fault injection testable with the existing HTTP client.
-The rule definition uses WAIT and END only. It has no worker job. The independent voucher definition uses SERVICE_TASK and the Java 1.1.2 worker SDK.
+The rule definition uses WAIT and END only. It has no worker job. The independent voucher definition uses SERVICE_TASK and the Java 1.1.3 worker SDK.
 
 An administrator with Program scope sends `PUT /programs/{programId}/workflows` with
 `{"mode":"OBSERVE","owner":"ROCHALLOR","version":1}`. Publish the matching

@@ -25,6 +25,15 @@ repositories {
     mavenCentral()
 }
 
+// Spring Kafka and the workflow SDK bring different providers of the same LZ4 capability.
+allprojects {
+    configurations.configureEach {
+        resolutionStrategy.capabilitiesResolution.withCapability("org.lz4:lz4-java") {
+            selectHighestVersion()
+        }
+    }
+}
+
 dependencies {
     // Onion rings: app → infra → domain.
     implementation(project(":domain"))

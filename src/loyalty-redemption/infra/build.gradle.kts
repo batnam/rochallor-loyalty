@@ -34,7 +34,7 @@ dependencies {
     api("org.springframework.boot:spring-boot-starter-json")
     // RestClient for the ledger / Payment Hub / voucher / campaign clients (no servlet container needed).
     api("org.springframework:spring-web")
-    implementation("io.github.batnam:workflow-sdk-java:1.1.2")
+    implementation("io.github.batnam:workflow-sdk-java:1.1.3")
     // OutboxRelay stages + drains via KafkaTemplate.
     api("org.springframework.kafka:spring-kafka")
     // Jackson 2 (com.fasterxml) for outbox payloads — Spring Boot 4's starter-json is Jackson 3.

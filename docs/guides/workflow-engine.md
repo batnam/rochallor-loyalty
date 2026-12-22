@@ -32,7 +32,7 @@ flowchart TB
 | `workflow-db` | Engine's PostgreSQL database `workflow` on the private `workflow-storage` network, with the named volume `workflow-data`. Only Engine connects to it in the running stack. The four Loyalty databases remain on `postgres`. |
 | `workflow-init` | [Publisher](https://github.com/batnam/rochallor-loyalty/blob/main/deployment/rochallor-engine/publish.py) on Python 3.12. Reads the [workflow files](https://github.com/batnam/rochallor-loyalty/tree/main/workflows) mounted read-only, checks each deployed version and exits. |
 | Core | `WorkflowRelay` uses the `WorkflowEngine` port and `RochallorEngineAdapter` to find, start, inspect and signal rule instances over REST. |
-| Redemption | `RochallorVoucherAdapter` uses REST for instance operations and the [Java worker SDK 1.1.2](https://github.com/batnam/rochallor-engine/releases/tag/sdk-java-v1.1.2) for polling, handling and acknowledging jobs. The worker runs inside Redemption. |
+| Redemption | `RochallorVoucherAdapter` uses REST for instance operations and the [Java worker SDK 1.1.3](https://github.com/batnam/rochallor-engine/releases/tag/sdk-java-v1.1.3) for polling, handling and acknowledging jobs. The worker runs inside Redemption. |
 
 The Loyalty release contains the Java dependency, publisher and workflow files. Docker pulls the released Engine image. No Engine checkout, Go toolchain or local Engine build is needed on any deployment host.
 
@@ -168,14 +168,16 @@ The [E2E suite](https://github.com/batnam/rochallor-loyalty/tree/main/e2e) check
 3. For vouchers, deploy handlers before enabling a new job type. Update the version chosen by `VoucherWorkflows.open` for new orders and preserve handlers for outstanding versions. Schema changes must keep stored evidence readable.
 4. Repeat publication, replay callbacks and jobs, interrupt the Engine and compare the ledger, inventory and outbox after recovery. Use the [extension lab](../supporting-artifacts/extension-lab.md) for route changes, lost replies and bank BPM comparisons.
 
-The Gradle dependency in `src/loyalty-redemption/infra/build.gradle.kts` comes from [Maven Central](https://repo.maven.apache.org/maven2/io/github/batnam/workflow-sdk-java/1.1.2/).
+The Gradle dependency in `src/loyalty-redemption/infra/build.gradle.kts` comes from [Maven Central](https://repo.maven.apache.org/maven2/io/github/batnam/workflow-sdk-java/1.1.3/).
 
 ```kotlin
 repositories { mavenCentral() }
 
 dependencies {
-    implementation("io.github.batnam:workflow-sdk-java:1.1.2")
+    implementation("io.github.batnam:workflow-sdk-java:1.1.3")
 }
 ```
+
+Spring Kafka and the worker SDK bring in two providers of `org.lz4:lz4-java`. The resolution rule in `src/loyalty-redemption/build.gradle.kts` selects the higher version, so Redemption packages only `at.yawk.lz4:lz4-java:1.12.1`.
 
 The Java worker SDK and Engine have independent versions. Check the published artifacts, supported host platforms, instance API, worker protocol and recovery tests together before changing either pin.

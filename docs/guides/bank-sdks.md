@@ -14,7 +14,7 @@
 
 The SDK versions are independent. A bank can implement the wire contracts in another language. A deployment using standard earning rules can run without a module runner.
 
-A third library, [workflow-sdk-java 1.1.2](workflow-engine.md), runs the voucher worker inside Redemption. Loyalty maintainers manage this Maven dependency. A bank writing an adapter or a merchant classifier does not need to install it.
+A third library, [workflow-sdk-java 1.1.3](workflow-engine.md), runs the voucher worker inside Redemption. Loyalty maintainers manage this Maven dependency. A bank writing an adapter or a merchant classifier does not need to install it.
 
 ## Where the SDKs fit
 
