@@ -73,6 +73,18 @@ are supported. Pre-V4 keys still return the old saga and cannot verify a changed
    evidence is inconclusive. Escalate conflicting results to the bank and Core owners. There is no
    operator override for issuing money or writing ledger balances.
 
+**Upgrade Core first.** Deploy Core V28 everywhere and drain older Core instances and pending
+reserve requests before installing Redemption V12. V12 gives exhausted `RESERVED` cashback
+orders with no hold ID, dispatch evidence or decision another bounded recovery cycle. It
+resets their check count and leaves `RECONCILING` and terminal orders unchanged.
+
+For an undispatched order, recovery asks Core to block any late hold for that order ID.
+A matching `FENCED` receipt allows a still-unclaimed order to fail with
+`CANCELLED_BEFORE_PAYOUT` and return inventory exactly once. If Core returns an existing
+protected hold, recovery must win the dispatch claim before recording cancellation and
+releasing it. A timeout, 404 or mismatched receipt keeps the order pending. Verify the
+original redemption ID and its inventory, Core reservation and bank statement after recovery.
+
 On rollback, stop submissions and retain the recovery-capable version until all protected holds
 have settled. Old Core versions omit protected holds from available balance. Never delete the order
 mapping or replay a payment POST to resolve a timeout.
@@ -85,6 +97,18 @@ waits for evidence and selects a commit or release job. The Java SDK worker chec
 local evidence before calling Core. Expiry can return stock during an Engine outage.
 Orders opened before V9 finish on their original path. Keep the worker available
 for outstanding jobs. Cashback still uses its own protected settlement process.
+
+V10 stores the intent, inventory hold and key before contacting Core. Only an unexpired
+matching HELD reservation allows provisioning. The inbox retains early callbacks until the
+partner reference is known. Investigate old unmatched rows in `voucher_inbox` with the
+provider if no reference came back. Keep the original request key during reconciliation.
+
+## Sweepstakes
+
+V11 keeps the original drawing parameters on the saga until settlement is acknowledged.
+A timeout leaves the operation pending. Recovery reuses the Core reservation key and
+Campaign entry key. A confirmed debit supplies the ledger entry ID. A released hold
+cancels the entry. Roll out with Campaign V5 and reconcile earlier open drawings.
 
 ## Late vouchers
 

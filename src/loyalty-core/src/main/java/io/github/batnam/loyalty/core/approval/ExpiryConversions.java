@@ -108,18 +108,18 @@ public class ExpiryConversions {
         return get(program,id);
     }
 
-    /** A rejoining member processes only their own approved changes. */
-    public void applyDue(long program, Instant now, Long member) {
+    /** Called with the Member locked before touching any of its cohorts. */
+    public void applyDue(long program, Instant now, long member) {
         db.update("""
                 with changed as (
                     update point_cohort c set expires_at=greatest(d.proposed,d.effective_at)
                       from expiry_conversion d where d.program_id=? and d.effective_at<=?
                         and d.applied_at is null and d.approved_at is not null and d.effective_at<d.original
                         and c.cohort_id=d.cohort_id and c.expires_at=d.original
-                        and (cast(? as bigint) is null or c.member_id=?)
+                        and c.member_id=?
                     returning d.request_id
                 )
                 update expiry_conversion set applied_at=? where request_id in (select request_id from changed)
-                """, program,Timestamp.from(now),member,member,Timestamp.from(now));
+                """, program,Timestamp.from(now),member,Timestamp.from(now));
     }
 }

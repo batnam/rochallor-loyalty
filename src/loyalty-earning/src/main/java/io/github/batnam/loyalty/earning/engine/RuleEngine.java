@@ -24,15 +24,12 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.transaction.support.TransactionOperations;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -47,7 +44,6 @@ public class RuleEngine {
 
     private static final Logger log = LoggerFactory.getLogger(RuleEngine.class);
 
-    private final IdempotencyRepository idempotency;
     private final EarnEventLogRepository sources;
     private final Rules rules;
     private final SourceCaps sourceCaps;
@@ -60,7 +56,7 @@ public class RuleEngine {
     private final TransactionOperations transactions;
     private final ObjectMapper mapper;
 
-    public RuleEngine(IdempotencyRepository idempotency, Rules rules, SourceCaps sourceCaps,
+    public RuleEngine(Rules rules, SourceCaps sourceCaps,
                       DslInterpreter interpreter, CapService caps, LedgerClient ledger,
                       PolicyDelivery delivery, TransactionOperations transactions, ObjectMapper mapper,
                       EarnEventLogRepository sources, PolicyEvaluator policies, MemberResolver members) {
@@ -69,7 +65,6 @@ public class RuleEngine {
         this.sources = sources;
         this.transactions = transactions;
         this.mapper = mapper;
-        this.idempotency = idempotency;
         this.rules = rules;
         this.sourceCaps = sourceCaps;
         this.interpreter = interpreter;
@@ -85,20 +80,20 @@ public class RuleEngine {
     public List<EarnResult> processTargets(EarnEvent event, List<MemberRef> members, boolean scoped) {
         if (!scoped) {
             var next = transactions.execute(tx -> prepareLegacy(event, members));
-            return next == null || next.request() == null ? List.of() : List.of(deliver(next));
+            return next == null ? List.of() : delivery.send(next).stream().toList();
         }
         var plan = transactions.execute(tx -> freeze(event, members));
-        if (plan == null) return retryExisting(event.eventId());
-        var programs = plan.programs();
-        List<Prepared> pending = new ArrayList<>();
+        if (plan.resolved()) return deliverAll(plan.receipts().values(), null);
+        var programs = plan.targets().stream().map(t -> t.member().programId()).toList();
+        List<Prepared> prepared = new ArrayList<>();
         RuntimeException failure = null;
         List<Long> excluded = new ArrayList<>();
         boolean waiting = false;
-        for (var original : plan.outstanding()) {
+        for (var original : plan.targets()) {
             try {
-                var saved = plan.pending().get(original.member().programId());
+                var saved = plan.receipts().get(original.member().programId());
                 if (saved != null) {
-                    pending.add(delivery.resume(saved));
+                    prepared.add(saved);
                     continue;
                 }
                 var target = enrollment(event, original);
@@ -113,13 +108,13 @@ public class RuleEngine {
                 if (target.rules().size() == 1 && target.rules().getFirst().epoch() != null)
                     policies.prefetch(target.member().programId(), event, rules.restore(target.rules().getFirst()).policy());
                 var next = transactions.execute(tx -> prepare(event, target, programs));
-                if (next.request() != null) pending.add(next);
+                prepared.add(next);
                 if (next.waiting()) waiting = true;
             } catch (RuntimeException error) {
                 if (failure == null) failure = error;
             }
         }
-        var delivered = deliverAll(pending, failure);
+        var delivered = deliverAll(prepared, failure);
         if (!waiting) {
             if (excluded.size() == programs.size()) {
                 Object amount = event.payload().get("amount");
@@ -134,17 +129,11 @@ public class RuleEngine {
         return delivered;
     }
 
-    private List<EarnResult> retryExisting(String eventId) {
-        var pending = idempotency.findByEventIdOrderByProgramId(eventId).stream()
-                .map(IdempotencyKey::getPendingRequest).filter(java.util.Objects::nonNull).map(delivery::resume).toList();
-        return deliverAll(pending, null);
-    }
-
-    private List<EarnResult> deliverAll(List<Prepared> requests, RuntimeException failure) {
+    private List<EarnResult> deliverAll(Iterable<Prepared> requests, RuntimeException failure) {
         List<EarnResult> results = new ArrayList<>();
         for (var request : requests) {
             try {
-                results.add(deliver(request));
+                delivery.send(request).ifPresent(results::add);
             } catch (RuntimeException error) {
                 if (failure == null) failure = error;
             }
@@ -155,20 +144,8 @@ public class RuleEngine {
 
     private record Target(MemberRef member, List<Rules.Definition> rules, SourceCapConfig sourceCap) {}
 
-    // Delivery progress is read with the frozen list, never written into the snapshot JSON.
-    private record TargetSnapshot(List<Long> programs, List<Target> outstanding, Map<Long,String> pending) {
-        static TargetSnapshot resume(List<Target> targets, List<IdempotencyKey> saved) {
-            var programs = targets.stream().map(t -> t.member().programId()).toList();
-            var confirmed = new HashSet<Long>();
-            var pending = new HashMap<Long,String>();
-            for (var key : saved) {
-                if (key.getPendingRequest() == null) confirmed.add(key.getProgramId());
-                else pending.put(key.getProgramId(), key.getPendingRequest());
-            }
-            var outstanding = targets.stream().filter(t -> !confirmed.contains(t.member().programId())).toList();
-            return new TargetSnapshot(programs, outstanding, pending);
-        }
-    }
+    // Only the ordered Targets are frozen. Receipts are read afresh under the same event lock.
+    private record Attempt(List<Target> targets, Map<Long,Prepared> receipts, boolean resolved) {}
 
     // An unenrolled customer has no member ID. Freeze only the permitted programs, never invent an account.
     private Target enrollment(EarnEvent event, Target target) {
@@ -212,15 +189,15 @@ public class RuleEngine {
         return new Target(member, rate, target.sourceCap());
     }
 
-    private TargetSnapshot freeze(EarnEvent event, List<MemberRef> members) {
-        idempotency.lockEvent(event.eventId());
+    private Attempt freeze(EarnEvent event, List<MemberRef> members) {
+        var receipts = delivery.lockReceipts(event.eventId());
         String state = sources.resolution(event.eventId());
         try {
             if ("PLANNED".equals(state)) {
                 List<Target> targets = mapper.readValue(sources.plan(event.eventId()), new TypeReference<>() {});
-                return TargetSnapshot.resume(targets, idempotency.findByEventIdOrderByProgramId(event.eventId()));
+                return new Attempt(targets, receipts, false);
             }
-            if (state != null || !idempotency.findByEventIdOrderByProgramId(event.eventId()).isEmpty()) return null;
+            if (state != null || !receipts.isEmpty()) return new Attempt(List.of(), receipts, true);
             var programs = members.stream().map(MemberRef::programId).toList();
             if (!programs.equals(programs.stream().distinct().sorted().toList())
                     || members.stream().anyMatch(m -> (!m.isActive() && !"HISTORY_UNKNOWN".equals(m.status()))
@@ -238,7 +215,7 @@ public class RuleEngine {
             if (sources.freeze(event.eventId(), mapper.writeValueAsString(plan)) != 1) {
                 throw new IllegalStateException("source event is missing");
             }
-            return TargetSnapshot.resume(plan, List.of());
+            return new Attempt(plan, receipts, false);
         } catch (JsonProcessingException error) {
             throw new IllegalStateException("cannot persist or read earn plan", error);
         }
@@ -246,20 +223,18 @@ public class RuleEngine {
 
     private Prepared prepare(EarnEvent event, Target target, List<Long> programs) {
         // Another worker may have prepared this target during the remote membership lookup.
-        idempotency.lockEvent(event.eventId());
-        var existing = idempotency.findById(new IdempotencyKey.Target(event.eventId(), target.member().programId()));
-        if (existing.isPresent()) return delivery.resume(existing.get().getPendingRequest());
+        var existing = delivery.lockReceipt(event.eventId(), target.member().programId());
+        if (existing.isPresent()) return existing.get();
         var active = target.rules().stream().map(rules::restore).toList();
         return save(event, target.member(), active, programs, Optional.ofNullable(target.sourceCap()));
     }
 
     private Prepared prepareLegacy(EarnEvent event, List<MemberRef> members) {
-        idempotency.lockEvent(event.eventId());
-        var previous = idempotency.findByEventIdOrderByProgramId(event.eventId());
+        var previous = delivery.lockReceipts(event.eventId());
         if (previous.size() > 1 || "PLANNED".equals(sources.resolution(event.eventId()))) {
             throw new IllegalStateException("multi-program evaluation requires its original profile");
         }
-        if (!previous.isEmpty()) return delivery.resume(previous.getFirst().getPendingRequest());
+        if (!previous.isEmpty()) return previous.firstEntry().getValue();
         if (sources.resolution(event.eventId()) != null) return null;
         if (members.isEmpty()) {
             sources.resolve(event.eventId(), "NO_ELIGIBLE_MEMBERS");
@@ -284,22 +259,6 @@ public class RuleEngine {
             batch = evaluate(event, member, active, targets, cap);
         }
         return delivery.prepare(batch, active);
-    }
-
-    @Scheduled(fixedDelayString = "${earning.delivery-poll:PT10S}")
-    public void retryPending() {
-        for (String json : delivery.claimPending()) {
-            try {
-                deliver(delivery.resume(json));
-            } catch (RuntimeException e) {
-                log.warn("Earn delivery pending cause={}", e.getClass().getSimpleName());
-            }
-        }
-    }
-
-    private EarnResult deliver(Prepared prepared) {
-        List<Long> entryIds = ledger.postEvent(prepared.request());
-        return delivery.confirm(prepared, entryIds);
     }
 
     private LedgerEarnRequest evaluate(EarnEvent event, MemberRef member, List<ActiveRule> active,

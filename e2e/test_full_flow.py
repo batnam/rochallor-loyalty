@@ -325,7 +325,7 @@ def test_07_voucher_redemption_resumes_via_webhook_and_commits(http, journey):
 
     # Act as the voucher partner: POST the HMAC-signed resume webhook to the bridge. jobHandle must
     # equal the correlation ref the WireMock /provision stub returned (the saga parked on it).
-    voucher_code = f"VCH-E2E-{RUN}"
+    voucher_code = f"VCH-E2E-{RUN}".ljust(256, "x")  # Maximum shared by Bridge, workflow, saga and Core.
     send_voucher_ready(voucher_code)
 
     # The bridge -> Kafka resume -> redemption ResumeConsumer -> saga commit is eventual.

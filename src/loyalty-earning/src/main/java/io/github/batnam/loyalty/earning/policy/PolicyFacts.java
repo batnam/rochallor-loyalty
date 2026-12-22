@@ -15,6 +15,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -34,6 +36,20 @@ public class PolicyFacts {
         this.settings = settings;
         this.db = db;
         this.mapper = mapper;
+    }
+
+    /** Raw events carry neither membership history nor trusted observation or module evidence. */
+    static Map<String,Object> eventFacts(Map<String,Object> payload, ZonedDateTime at) {
+        var values = new HashMap<>(payload);
+        values.keySet().removeIf(key -> key.startsWith("_source."));
+        values.remove("_module.evidence");
+        values.remove("moduleGroup");
+        values.remove("tier");
+        values.remove("multiplier");
+        values.remove("membershipHours");
+        values.put("hour", at.getHour());
+        values.put("dayOfWeek", at.getDayOfWeek().getValue());
+        return values;
     }
 
     public void accept(long program, String name, String key, Observation data) {

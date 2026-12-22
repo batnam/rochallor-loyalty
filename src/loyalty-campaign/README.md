@@ -11,8 +11,10 @@ Co-locates two bounded contexts:
   nonblank `bepApprovalRef` to go LIVE. The public Admin DTOs omit both fields.
   Publish the actual bonus through an approved rule in Earning.
 - **Drawing** — sweepstakes. Members enter via `loyalty-redemption`'s SweepstakesAdapter (the **T-13**
-  surface); when a Drawing reaches its `draw_at`, the in-pod **Drawing Scheduler** fires **Winner
-  Selection**, which picks K winners without replacement, records immutable winner rows, and emits
+  surface). Both entry creation and settlement require the Drawing's program. Open entries
+  predating V5 need [settlement review](../../docs/guides/maintainer.md) before selection.
+  At `draw_at` the **Drawing Scheduler** waits for pending entries to settle. **Winner
+  Selection** picks K winners from committed entries without replacement, records immutable winner rows, and emits
   `loyalty.campaign.*`. Selection records winners. Automatic prize redemption is outside this build.
 
 ## Bank profiles

@@ -39,6 +39,12 @@ public class DslValidator {
     /** @return validation error messages; empty list iff {@code dslJson} conforms to the grammar. */
     public List<String> validate(JsonNode dslJson) {
         Set<ValidationMessage> messages = schema.validate(dslJson);
-        return messages.stream().map(ValidationMessage::getMessage).toList();
+        if (!messages.isEmpty()) return messages.stream().map(ValidationMessage::getMessage).toList();
+        try {
+            DslParser.parse(dslJson);
+            return List.of();
+        } catch (IllegalArgumentException invalid) {
+            return List.of(invalid.getMessage());
+        }
     }
 }

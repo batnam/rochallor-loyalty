@@ -1,0 +1,154 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Optional bank-owned MSK cluster in three private AZs.
+Parameters:
+  ClusterName:
+    Type: String
+    AllowedPattern: '[a-zA-Z0-9-]{1,48}'
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetA:
+    Type: AWS::EC2::Subnet::Id
+  SubnetB:
+    Type: AWS::EC2::Subnet::Id
+  SubnetC:
+    Type: AWS::EC2::Subnet::Id
+  OperatorGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: One isolated Kafka administration host or job.
+  WorkloadGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Application clients with separate certificates and topic ACLs.
+  ClientCaArn:
+    Type: String
+    Description: Dedicated AWS Private CA for this bank's Kafka clients.
+  AlertsTopic:
+    Type: String
+    Description: Regional operations SNS topic ARN.
+  AccessPhase:
+    Type: String
+    AllowedValues: [Bootstrap, Locked, Serving]
+    Description: Start with Bootstrap. Install ACLs, verify Locked, then allow workload connections.
+Rules:
+  Placement:
+    Assertions:
+      - Assert:
+          Fn::EachMemberEquals: [{Fn::ValueOfAll: ['AWS::EC2::Subnet::Id', VpcId]}, {Ref: VpcId}]
+      - Assert:
+          Fn::EachMemberEquals: [{Fn::ValueOfAll: ['AWS::EC2::SecurityGroup::Id', VpcId]}, {Ref: VpcId}]
+      - Assert:
+          Fn::Not: [{Fn::Equals: [{Ref: OperatorGroup}, {Ref: WorkloadGroup}]}]
+      - Assert:
+          Fn::Not: [{Fn::Contains: [[{Fn::ValueOf: [SubnetA, AvailabilityZone]}], {Fn::ValueOf: [SubnetB, AvailabilityZone]}]}]
+      - Assert:
+          Fn::Not: [{Fn::Contains: [[{Fn::ValueOf: [SubnetA, AvailabilityZone]}], {Fn::ValueOf: [SubnetC, AvailabilityZone]}]}]
+      - Assert:
+          Fn::Not: [{Fn::Contains: [[{Fn::ValueOf: [SubnetB, AvailabilityZone]}], {Fn::ValueOf: [SubnetC, AvailabilityZone]}]}]
+Conditions:
+  Serving: {Fn::Equals: [{Ref: AccessPhase}, Serving]}
+  Bootstrap: {Fn::Equals: [{Ref: AccessPhase}, Bootstrap]}
+Resources:
+  Brokers:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Private MSK brokers
+      VpcId: {Ref: VpcId}
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 9094
+          ToPort: 9094
+          SourceSecurityGroupId: {Ref: OperatorGroup}
+  Replication:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: {Fn::GetAtt: [Brokers, GroupId]}
+      SourceSecurityGroupId: {Fn::GetAtt: [Brokers, GroupId]}
+      IpProtocol: '-1'
+  WorkloadIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: Serving
+    DependsOn: Cluster
+    Properties:
+      GroupId: {Fn::GetAtt: [Brokers, GroupId]}
+      SourceSecurityGroupId: {Ref: WorkloadGroup}
+      IpProtocol: tcp
+      FromPort: 9094
+      ToPort: 9094
+  Configuration:
+    Type: AWS::MSK::Configuration
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: {Fn::Sub: '${ClusterName}-quorum'}
+      ServerProperties:
+        Fn::Sub:
+          - |
+            auto.create.topics.enable=false
+            default.replication.factor=3
+            min.insync.replicas=2
+            offsets.topic.replication.factor=3
+            offsets.retention.minutes=44640
+            transaction.state.log.replication.factor=3
+            transaction.state.log.min.isr=2
+            unclean.leader.election.enable=false
+            group.min.session.timeout.ms=6000
+            allow.everyone.if.no.acl.found=${Unclaimed}
+          - Unclaimed: {Fn::If: [Bootstrap, 'true', 'false']}
+  Cluster:
+    Type: AWS::MSK::Cluster
+    DependsOn: Replication
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      ClusterName: {Ref: ClusterName}
+      KafkaVersion: 3.9.x.kraft
+      NumberOfBrokerNodes: 3
+      EnhancedMonitoring: PER_BROKER
+      BrokerNodeGroupInfo:
+        InstanceType: kafka.m5.large
+        ClientSubnets: [{Ref: SubnetA}, {Ref: SubnetB}, {Ref: SubnetC}]
+        SecurityGroups: [{Fn::GetAtt: [Brokers, GroupId]}]
+        StorageInfo:
+          EBSStorageInfo: {VolumeSize: 1000}
+        ConnectivityInfo:
+          PublicAccess: {Type: DISABLED}
+      ConfigurationInfo:
+        Arn: {Fn::GetAtt: [Configuration, Arn]}
+        Revision: {Fn::GetAtt: [Configuration, LatestRevision.Revision]}
+      ClientAuthentication:
+        Tls:
+          Enabled: true
+          CertificateAuthorityArnList: [{Ref: ClientCaArn}]
+        Unauthenticated: {Enabled: false}
+      EncryptionInfo:
+        EncryptionInTransit: {ClientBroker: TLS, InCluster: true}
+  OfflinePartitions:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      Namespace: AWS/Kafka
+      MetricName: OfflinePartitionsCount
+      Dimensions: [{Name: Cluster Name, Value: {Ref: ClusterName}}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0
+      TreatMissingData: breaching
+      AlarmActions: [{Ref: AlertsTopic}]
+  ReplicationLag:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      Metrics:
+        - Id: underreplicated
+          Period: 60
+          Expression:
+            Fn::Sub: >-
+              SELECT MAX(UnderReplicatedPartitions) FROM SCHEMA("AWS/Kafka", "Cluster Name", "Broker ID")
+              WHERE "Cluster Name" = '${ClusterName}'
+      EvaluationPeriods: 3
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0
+      TreatMissingData: breaching
+      AlarmActions: [{Ref: AlertsTopic}]
+Outputs:
+  ClusterArn:
+    Value: {Fn::GetAtt: [Cluster, Arn]}

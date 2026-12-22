@@ -60,16 +60,18 @@ public class PolicyPreview {
     public Report history(long program, Policy policy, Instant from, Instant to) {
         if (from == null || to == null || !from.isBefore(to)) throw new IllegalArgumentException("expected from < to");
         var run = new Run(program, policy, caps.findForSource(program, policy.earnSource()).orElse(null));
+        var bankZone = java.time.ZoneId.of(zone);
         delivery.history(program, policy, from, to, row -> {
             if (run.evaluated >= 10000) throw new IllegalArgumentException("narrow the simulation interval");
+            var at = row.occurredAt().atZone(bankZone);
+            var facts = row.dsl() == null ? PolicyFacts.eventFacts(row.facts(), at) : row.facts();
             if (policy.facts().stream().anyMatch(f -> f.source() != null)) {
                 var original = row.dsl() == null ? List.<Policy.Fact>of() : PolicyCodec.read(row.dsl()).facts();
-                observations.resolve(program, row.customerId(), row.occurredAt(), policy, original, row.facts());
+                observations.resolve(program, row.customerId(), row.occurredAt(), policy, original, facts);
             }
             int missing = run.missing;
-            var day = row.occurredAt().atZone(java.time.ZoneId.of(zone)).toLocalDate();
             var previous = row.progress();
-            run.add(new Sample(row.subject(), day, row.facts()), previous.qualifying(), previous.redeemable(), row.eventId());
+            run.add(new Sample(row.subject(), at.toLocalDate(), facts), previous.qualifying(), previous.redeemable(), row.eventId());
             if (missing == run.missing && previous.incomplete()) run.missing++;
         });
         return run.report();

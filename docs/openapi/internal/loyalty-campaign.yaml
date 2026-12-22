@@ -10,8 +10,7 @@ info:
     This spec documents the surface that `loyalty-campaign` exposes per
     [L3 §6](../../c4/level-3-loyalty-campaign.md#6-external-edges-re-exposed-from-l2):
     Campaign + Drawing CRUD called by `loyalty-admin-bff`, active-list reads called by both BFFs,
-    and the **T-13 surface** — `POST /drawings/{id}/entries` — called by `loyalty-redemption`'s
-    `SweepstakesAdapter` from inside a Member's redemption Saga.
+    and the **T-13 surface** used by Redemption to reserve an entry and settle its outcome.
 
     Winner Selection runs internally via a Spring `@Scheduled` Drawing Scheduler; it
     has no inbound REST trigger. `loyalty.campaign.*` outbound events are documented in
@@ -38,7 +37,7 @@ tags:
   - name: Drawings
     description: 'Internal-only. Sweepstakes Drawing CRUD + winners view.'
   - name: Entries (T-13)
-    description: 'Internal-only. The T-13 surface — `loyalty-redemption.SweepstakesAdapter` records a Member entry into an open Drawing.'
+    description: Internal entry reservation and settlement for Redemption.
 
 paths:
   /programs/{programId}/campaigns:
@@ -172,12 +171,14 @@ paths:
       tags: [Entries (T-13)]
       operationId: recordDrawingEntry
       x-internal: true
-      summary: 'T-13: record a Member entry into an open Drawing.'
+      summary: Reserve a pending entry in an open drawing.
       description: |
         Called by `loyalty-redemption`'s `SweepstakesAdapter` inside the Member's redemption Saga.
-        Campaign locks the drawing before checking entry limits. A new entry
-        counts once regardless of selection weight. A retry with the same key,
-        drawing, member, saga and effective weight returns the recorded entry.
+        Campaign locks the drawing and checks its program before entry limits.
+        Both pending and committed entries count once regardless of weight.
+        A retry with the same key, program, drawing, member, saga and effective
+        weight returns the recorded entry unless the key was cancelled.
+        Winner selection waits for all pending entries to settle.
         See [entry handling](../../c4/level-3-loyalty-campaign.md#32-entry-authoring-path).
       parameters: [ { $ref: '#/components/parameters/DrawingId' } ]
       requestBody:
@@ -186,31 +187,78 @@ paths:
           application/json:
             schema:
               type: object
-              required: [memberId, sagaId, idempotencyKey]
+              required: [programId, memberId, sagaId, idempotencyKey]
               properties:
+                programId:      { type: integer, format: int64 }
                 memberId:       { type: integer, format: int64 }
                 sagaId:         { type: integer, format: int64, description: 'Calling Saga ID (for audit linking).' }
-                idempotencyKey: { type: string, maxLength: 128 }
+                idempotencyKey: { type: string, minLength: 1, maxLength: 128, pattern: '\S' }
                 weight:         { type: [integer, 'null'], description: 'Selection weight for WEIGHTED. Omitted and nonpositive values become one.' }
       responses:
         '200':
           description: Idempotent replay — same entry recorded.
           content: { application/json: { schema: { $ref: '#/components/schemas/DrawingEntry' } } }
         '201':
-          description: Entry recorded.
+          description: Pending entry recorded.
           content: { application/json: { schema: { $ref: '#/components/schemas/DrawingEntry' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
-          description: 'DRAWING_CLOSED, ENTRY_BUDGET, MEMBER_ENTRY_LIMIT or IDEMPOTENCY_CONFLICT.'
+          description: DRAWING_PROGRAM_MISMATCH, DRAWING_CLOSED, ENTRY_BUDGET, MEMBER_ENTRY_LIMIT or IDEMPOTENCY_CONFLICT.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
+
+  /drawings/{drawingId}/entries/settle:
+    post:
+      tags: [Entries (T-13)]
+      operationId: settleDrawingEntry
+      x-internal: true
+      summary: Commit a paid entry or cancel its key.
+      description: |
+        Redemption supplies the original program, member, saga and idempotency key.
+        COMMITTED requires the recorded entry ID and the Core debit ID.
+        For CANCELLED, omit both IDs or send null. Cancellation can precede
+        entry creation and prevents a delayed request from using the key.
+        Repeating the same outcome and evidence is idempotent.
+      parameters: [ { $ref: '#/components/parameters/DrawingId' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [programId, memberId, sagaId, idempotencyKey, status]
+              properties:
+                programId:      { type: integer, format: int64 }
+                memberId:       { type: integer, format: int64 }
+                sagaId:         { type: integer, format: int64 }
+                idempotencyKey: { type: string, minLength: 1, maxLength: 128, pattern: '\S' }
+                status:         { type: string, enum: [COMMITTED, CANCELLED] }
+              oneOf:
+                - required: [entryId, ledgerEntryId]
+                  properties:
+                    status:        { const: COMMITTED }
+                    entryId:       { type: integer, format: int64, minimum: 1 }
+                    ledgerEntryId: { type: integer, format: int64, minimum: 1 }
+                - properties:
+                    status:        { const: CANCELLED }
+                    entryId:       { type: 'null' }
+                    ledgerEntryId: { type: 'null' }
+      responses:
+        '204': { description: Outcome recorded or already confirmed. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: DRAWING_PROGRAM_MISMATCH, ENTRY_MISMATCH or ENTRY_ALREADY_DECIDED.
           content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } }
 
   /members/{memberId}/programs/{programId}/drawing-entries:
     get:
-      tags: [Entries]
+      tags: [Entries (T-13)]
       operationId: listMemberDrawingEntries
       x-internal: true
-      summary: List a member's entries with winner status in newest-first order.
+      summary: List a member's committed entries with winner status in newest-first order.
       parameters:
         - { name: memberId, in: path, required: true, schema: { type: integer, format: int64 } }
         - $ref: '#/components/parameters/ProgramId'

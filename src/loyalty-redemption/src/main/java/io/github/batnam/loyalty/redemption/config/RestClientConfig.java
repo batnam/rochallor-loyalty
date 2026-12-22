@@ -54,6 +54,6 @@ public class RestClientConfig {
 
     @Bean
     public RestClient campaignRestClient(RedemptionProperties props) {
-        return http11(props.campaign().baseUrl(), 0);
+        return http11(props.campaign().baseUrl(), 5);
     }
 }

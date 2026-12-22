@@ -44,6 +44,15 @@ public class ReservationController {
         return ReservationResponse.from(reservations.cashbackHold(orderId));
     }
 
+    public record CashbackFence(String orderId, String status, ReservationResponse reservation) {}
+
+    @PostMapping("/cashback/{orderId}/fence")
+    public CashbackFence fenceCashback(@PathVariable String orderId) {
+        return reservations.fenceCashback(orderId)
+                .map(r -> new CashbackFence(orderId, "EXISTS", ReservationResponse.from(r)))
+                .orElseGet(() -> new CashbackFence(orderId, "FENCED", null));
+    }
+
     @PostMapping("/cashback")
     public ResponseEntity<ReservationResponse> cashback(
             @RequestHeader("X-Cashback-Order") String orderId,

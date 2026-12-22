@@ -11,23 +11,22 @@ class SlidingWindowCounterStoreTest {
 
     private final SlidingWindowCounterStore store = new SlidingWindowCounterStore();
     private static final Duration WINDOW = Duration.ofDays(30);
+    private static final Instant NOW = Instant.parse("2026-05-29T00:00:00Z");
 
     @Test
-    void countsEventsWithinWindowPerCustomer() {
-        Instant now = Instant.parse("2026-05-29T00:00:00Z");
-        assertThat(store.recordAndCount(1L, now, WINDOW, now)).isEqualTo(1);
-        assertThat(store.recordAndCount(1L, now, WINDOW, now)).isEqualTo(2);
-        assertThat(store.recordAndCount(2L, now, WINDOW, now)).isEqualTo(1); // independent per customer
+    void countsDistinctEventsPerCustomer() {
+        assertThat(store.recordAndCount(1, "a", NOW, WINDOW, NOW)).isEqualTo(1);
+        assertThat(store.recordAndCount(1, "a", NOW, WINDOW, NOW)).isZero();
+        assertThat(store.recordAndCount(1, "b", NOW, WINDOW, NOW)).isEqualTo(2);
+        assertThat(store.recordAndCount(2, "a", NOW, WINDOW, NOW)).isEqualTo(1);
     }
 
     @Test
-    void evictsEventsOlderThanWindow() {
-        Instant t0 = Instant.parse("2026-04-01T00:00:00Z");
-        store.recordAndCount(1L, t0, WINDOW, t0);                 // old event
-
-        Instant now = Instant.parse("2026-05-29T00:00:00Z");      // > 30d later
-        int count = store.recordAndCount(1L, now, WINDOW, now);
-
-        assertThat(count).isEqualTo(1); // the April event fell outside the 30-day window
+    void evictsByEventTimeInsteadOfArrivalOrder() {
+        assertThat(store.recordAndCount(1, "today", NOW, WINDOW, NOW)).isEqualTo(1);
+        assertThat(store.recordAndCount(1, "old", NOW.minus(Duration.ofDays(40)), WINDOW, NOW)).isZero();
+        assertThat(store.recordAndCount(1, "future", NOW.plusSeconds(1), WINDOW, NOW)).isZero();
+        assertThat(store.recordAndCount(1, "edge", NOW.minus(WINDOW), WINDOW, NOW)).isEqualTo(2);
+        assertThat(store.recordAndCount(1, "later", NOW, WINDOW, NOW.plusSeconds(1))).isEqualTo(2);
     }
 }

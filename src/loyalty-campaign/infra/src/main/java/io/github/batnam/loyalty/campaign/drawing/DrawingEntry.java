@@ -14,7 +14,7 @@ import java.time.Instant;
  * One Member entry into a Drawing (L3 §5 {@code drawing_entry}). Written by the Entry Service via a single
  * window-gated conditional INSERT (no SELECT-then-INSERT race); {@code idempotencyKey} is UNIQUE so a
  * redemption-Saga replay is a no-op. {@code weight} is frozen at entry time for WEIGHTED selection.
- * Immutable once written.
+ * Only the settlement and its ledger reference may change, in a single conditional update.
  */
 @Entity
 @Immutable
@@ -43,6 +43,15 @@ public class DrawingEntry {
 
     @Column(name = "created_at", nullable = false, insertable = false, updatable = false)
     private Instant createdAt;
+
+    @Column(name = "settlement", insertable = false, updatable = false)
+    private String settlement;
+
+    @Column(name = "ledger_entry_id", insertable = false, updatable = false)
+    private Long ledgerEntryId;
+
+    public String getSettlement() { return settlement; }
+    public Long getLedgerEntryId() { return ledgerEntryId; }
 
     protected DrawingEntry() {
     }

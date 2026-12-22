@@ -1,26 +1,18 @@
 package io.github.batnam.loyalty.core.domain.member;
 
-/**
- * Pure calculation of a Member's <b>Effective Redeemable Balance</b> (CONTEXT.md "Reservation",
- * "Redeemable Balance"): the ledger-projected balance minus the points held by active reservations.
- *
- * <p>This is the bridge between the Member and Reservation aggregates: the redeem gate is
- * a pure function of two numbers, so it is testable with no database and the Member aggregate does not
- * have to load reservations. The caller supplies {@code activeHeldTotal} (the reservation adapter's
- * {@code sumActiveHeld} aggregate), keeping the O(1) SQL sum and the separate reservation lock.
- */
+/** Ledger balance less active holds and unprotected points due for expiry. */
 public final class RedeemableBalance {
 
     private RedeemableBalance() {
     }
 
-    /** {@code redeemable_balance − SUM(active HELD reservations)}. May be negative. */
-    public static long effective(long redeemableBalance, long activeHeldTotal) {
-        return redeemableBalance - activeHeldTotal;
+    /** {@code redeemable_balance − unavailable}. May be negative. */
+    public static long effective(long redeemableBalance, long unavailable) {
+        return redeemableBalance - unavailable;
     }
 
     /** Whether {@code points} can be reserved against the effective balance. */
-    public static boolean canRedeem(long redeemableBalance, long activeHeldTotal, long points) {
-        return effective(redeemableBalance, activeHeldTotal) >= points;
+    public static boolean canRedeem(long redeemableBalance, long unavailable, long points) {
+        return effective(redeemableBalance, unavailable) >= points;
     }
 }

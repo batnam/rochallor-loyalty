@@ -47,7 +47,7 @@ class MemberRedeemTest {
 
     @Test
     void skipsExpiredCohorts() {
-        OpenCohort expired = cohort(1, 100, 0, T0, Instant.parse("2026-01-16T10:00:00Z")); // expired at NOW
+        OpenCohort expired = cohort(1, 100, 0, T0, NOW);
         OpenCohort live = cohort(2, 100, 0, T0.plusSeconds(86_400), FAR);
         Member m = Member.rehydrate(1L, 10L, 99L, MemberStatus.ACTIVE, 200, 200, null, 1, List.of(expired, live));
 

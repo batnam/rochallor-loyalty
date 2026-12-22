@@ -4,6 +4,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import io.github.batnam.loyalty.redemption.config.RedemptionProperties;
+import io.github.batnam.loyalty.redemption.error.RedemptionException;
+import io.github.batnam.loyalty.redemption.fulfil.PartnerOutcome;
+import io.github.batnam.loyalty.redemption.saga.RedemptionOrchestrator;
 import io.github.batnam.loyalty.redemption.outbox.OutboxRelay;
 import io.github.batnam.loyalty.redemption.outbox.OutboxEntry;
 import io.github.batnam.loyalty.redemption.outbox.OutboxRepository;
@@ -110,6 +113,7 @@ class RedemptionIntegrationTest {
     }
 
     @Autowired RewardCatalogue catalogue;
+    @Autowired RedemptionOrchestrator orchestrator;
     @Autowired SagaRepository sagas;
     @Autowired CashbackRecovery recovery;
     @Autowired JdbcTemplate db;
@@ -130,6 +134,8 @@ class RedemptionIntegrationTest {
     void setUp() {
         // engine writes commit, so clear mutable state between tests (audit log is insert-only; reward_type
         // is seeded — both left intact). Order respects FKs.
+        db.update("delete from voucher_inbox");
+        db.update("delete from voucher_workflow");
         idempotency.deleteAll();
         sagas.deleteAll();
         outbox.deleteAll();
@@ -144,7 +150,7 @@ class RedemptionIntegrationTest {
         stubProjection(1_000_000);
         STUBS.stubFor(post(urlEqualTo("/reservations")).willReturn(okJson("""
                 {"reservationId":%d,"memberId":%d,"programId":%d,"points":5000,"status":"HELD",
-                 "externalRef":null,"expiresAt":"2026-05-30T10:15:00Z"}""".formatted(RESERVATION, MEMBER, PROGRAM))
+                 "externalRef":null,"expiresAt":"%s"}""".formatted(RESERVATION, MEMBER, PROGRAM, java.time.Instant.now().plusSeconds(60)))
                 .withStatus(201)));
         STUBS.stubFor(post(urlEqualTo("/reservations/cashback")).willReturn(okJson("""
                 {"reservationId":%d,"memberId":%d,"programId":%d,"points":5000,"status":"RECONCILING"}"""
@@ -260,13 +266,98 @@ class RedemptionIntegrationTest {
     }
 
     @Test
-    void twoRecoveryWorkersSettleOnceDespiteAnAbandonedSchedulerLock() {
+    void cashbackFenceRequiresConfirmationBeforeRestoringAnUnsentOrder() throws Exception {
+        long reward = activeReward("CASHBACK", 5000, "{\"amount\":50000,\"currency\":\"VND\"}", 1L);
+        var key = Map.of("Idempotency-Key", "lost-before-core");
+        STUBS.stubFor(post(urlEqualTo("/reservations/cashback")).willReturn(aResponse().withStatus(503)));
+        assertThat(postJson("/redemptions", redemption(reward), key, new StringBuilder())).isEqualTo(202);
+        var intent = sagas.findAll().getFirst();
+        String order = intent.getCashback().id();
+        var fence = urlEqualTo("/reservations/cashback/" + order + "/fence");
+        for (var unresolved : List.of(aResponse().withStatus(404),
+                okJson("{\"orderId\":\"other\",\"status\":\"FENCED\"}"))) {
+            STUBS.stubFor(post(fence).willReturn(unresolved));
+            db.update("update redemption_saga set next_check=now() where reward_id=?", reward);
+            recovery.reconcile();
+            assertThat(sagas.findById(intent.getSagaId()).orElseThrow().getStatus()).isEqualTo(SagaStatus.RESERVED);
+            assertThat(inventories.findById(reward).orElseThrow().getRemaining()).isZero();
+            assertThat(outbox.count()).isZero();
+        }
+        STUBS.stubFor(post(fence).willReturn(okJson("""
+                {"orderId":"%s","status":"FENCED","reservation":null}
+                """.formatted(order))));
+        db.update("update redemption_saga set check_count=10,next_check=null where reward_id=?", reward);
+        assertThat(retryExhaustedCashbackMigration()).isOne();
+        CompletableFuture.allOf(CompletableFuture.runAsync(recovery::reconcile),
+                CompletableFuture.runAsync(recovery::reconcile)).join();
+        var replay = new StringBuilder();
+        assertThat(postJson("/redemptions", redemption(reward), key, replay)).isEqualTo(200);
+        assertThat(mapper(replay).path("status").asText()).isEqualTo("FAILED");
+        assertThat(mapper(replay).path("redemptionId").asLong()).isEqualTo(intent.getSagaId());
+        var failed = sagas.findById(intent.getSagaId()).orElseThrow();
+        assertThat(failed.getFailureReason()).isEqualTo("CANCELLED_BEFORE_PAYOUT");
+        assertThat(failed.getCashback().nextCheck()).isNull();
+        assertThat(failed.getReservationId()).isNull();
+        assertThat(inventories.findById(reward).orElseThrow().getRemaining()).isOne();
+        assertThat(outbox.count()).isOne();
+        assertThat(STUBS.findAll(postRequestedFor(urlEqualTo("/disbursements")))).isEmpty();
+        assertThat(STUBS.findAll(postRequestedFor(urlPathMatching("/reservations/\\d+/(commit|release)")))).isEmpty();
+        assertThat(reserveCalls()).isOne();
+    }
+
+    private int retryExhaustedCashbackMigration() throws java.io.IOException {
+        var resource = new org.springframework.core.io.ClassPathResource("db/migration/V12__retry_unreserved_cashback.sql");
+        return db.update(resource.getContentAsString(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void cashbackFenceReturnsExistingHoldAndDelayedCreatorCannotPayAfterCancellation() throws Exception {
+        long reward = activeReward("CASHBACK", 5000, "{\"amount\":50000,\"currency\":\"VND\"}", 1L);
+        String hold = """
+                {"reservationId":555,"memberId":42,"programId":1,"points":5000,"status":"RECONCILING"}
+                """;
+        STUBS.stubFor(post(urlEqualTo("/reservations/cashback")).willReturn(okJson(hold).withFixedDelay(1500)));
+        var sending = CompletableFuture.supplyAsync(() -> postJson("/redemptions", redemption(reward),
+                Map.of("Idempotency-Key", "delayed-cashback"), new StringBuilder()));
+        long until = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+        while (sagas.count() == 0 && System.nanoTime() < until) Thread.sleep(10);
+        var intent = sagas.findAll().getFirst();
+        String order = intent.getCashback().id();
+        var fence = urlEqualTo("/reservations/cashback/" + order + "/fence");
+        STUBS.stubFor(post(fence).willReturn(okJson("""
+                {"orderId":"%s","status":"EXISTS","reservation":%s}
+                """.formatted(order, hold))));
+        var release = urlEqualTo("/reservations/555/release");
+        STUBS.stubFor(post(release).willReturn(aResponse().withStatus(503)));
+        db.update("update redemption_saga set next_check=now() where reward_id=?", reward);
+        recovery.reconcile();
+        assertThat(sending.get(7, java.util.concurrent.TimeUnit.SECONDS)).isEqualTo(202);
+        assertThat(sagas.findById(intent.getSagaId()).orElseThrow().getStatus()).isEqualTo(SagaStatus.RECONCILING);
+        assertThat(inventories.findById(reward).orElseThrow().getRemaining()).isZero();
+        STUBS.stubFor(post(release).willReturn(okJson(hold.replace("RECONCILING", "RELEASED"))));
+        db.update("update redemption_saga set next_check=now() where reward_id=?", reward);
+        recovery.reconcile();
+        var failed = sagas.findById(intent.getSagaId()).orElseThrow();
+        assertThat(failed.getFailureReason()).isEqualTo("CANCELLED_BEFORE_PAYOUT");
+        assertThat(failed.getReservationId()).isEqualTo(RESERVATION);
+        assertThat(inventories.findById(reward).orElseThrow().getRemaining()).isOne();
+        assertThat(outbox.count()).isOne();
+        assertThat(STUBS.findAll(postRequestedFor(fence))).hasSize(1);
+        assertThat(STUBS.findAll(postRequestedFor(release))).hasSize(2);
+        assertThat(STUBS.findAll(postRequestedFor(urlEqualTo("/disbursements")))).isEmpty();
+        assertThat(STUBS.findAll(postRequestedFor(urlEqualTo("/reservations/555/commit")))).isEmpty();
+    }
+
+    @Test
+    void twoRecoveryWorkersSettleOnceDespiteAnAbandonedSchedulerLock() throws Exception {
         long reward = activeReward("CASHBACK", 5000, "{\"amount\":50000,\"currency\":\"VND\"}", 1L);
         var commit = urlEqualTo("/reservations/" + RESERVATION + "/commit");
         var unavailable = STUBS.stubFor(post(commit).willReturn(aResponse().withStatus(503)));
         assertThat(postJson("/redemptions", redemption(reward), Map.of("Idempotency-Key", "recover"),
                 new StringBuilder())).isEqualTo(202);
         STUBS.removeStub(unavailable);
+        db.update("update redemption_saga set next_check=null where reward_id=?", reward);
+        assertThat(retryExhaustedCashbackMigration()).isZero();
 
         // A prior deployment died after taking its five-minute batch lock.
         db.update("""
@@ -283,7 +374,66 @@ class RedemptionIntegrationTest {
         assertThat(sagas.findById(id).orElseThrow().getCashback().checkCount()).isOne();
         assertThat(STUBS.findAll(postRequestedFor(urlEqualTo("/disbursements")))).hasSize(1);
         assertThat(STUBS.findAll(postRequestedFor(commit))).hasSize(2);
+        assertThat(STUBS.findAll(postRequestedFor(urlPathMatching("/reservations/cashback/.+/fence")))).isEmpty();
         assertThat(outbox.count()).isOne();
+    }
+
+    @Test
+    void lostDrawingReserveResponseIsRecoveredBeforeSubmittingAnyEntry() {
+        long reward = activeReward("SWEEPSTAKES", 5000, "{\"drawingId\":77}", 1L);
+        STUBS.stubFor(post(urlEqualTo("/reservations")).willReturn(okJson("{}").withStatus(503)));
+        var result = orchestrator.submit(MEMBER, CUSTOMER, ACCOUNT, PROGRAM, reward, "draw-lost", null, false, null);
+        assertThat(result.status()).isEqualTo(SagaStatus.RESERVED);
+        STUBS.stubFor(post(urlEqualTo("/reservations")).willReturn(okJson("""
+                {"reservationId":555,"memberId":42,"programId":1,"points":5000,"status":"RELEASED"}
+                """)));
+        assertThatThrownBy(() -> orchestrator.dispatchDrawing(result.sagaId()))
+                .isInstanceOf(RedemptionException.class);
+        var failed = sagas.findById(result.sagaId()).orElseThrow();
+        assertThat(failed.getReservationId()).isEqualTo(555);
+        assertThat(failed.getStatus()).isEqualTo(SagaStatus.FAILED);
+        assertThat(failed.getDrawingParams()).isNull();
+        STUBS.verify(0, postRequestedFor(urlEqualTo("/drawings/77/entries")));
+    }
+
+    @Test
+    void drawingDoesNotConfirmWithoutAValidDebitReceipt() {
+        long reward = activeReward("SWEEPSTAKES", 5000, "{\"drawingId\":77}", 1L);
+        String path = "/drawings/77/entries";
+        STUBS.stubFor(post(urlEqualTo(path)).willReturn(okJson("""
+                {"entryId":101,"drawingId":77,"memberId":42}
+                """)));
+        STUBS.stubFor(post(urlEqualTo("/reservations/555/commit")).willReturn(okJson("""
+                {"reservationId":555,"memberId":42,"programId":1,"points":5000,"status":"COMMITTED","ledgerEntryId":null}
+                """)));
+        var result = orchestrator.submit(MEMBER, CUSTOMER, ACCOUNT, PROGRAM, reward, "draw-invalid", null, false, null);
+        assertThat(result.status()).isEqualTo(SagaStatus.FULFILLING);
+        STUBS.verify(1, postRequestedFor(urlEqualTo("/reservations/555/commit")));
+        STUBS.verify(0, postRequestedFor(urlEqualTo(path + "/settle")));
+        STUBS.verify(0, postRequestedFor(urlEqualTo("/reservations/555/release")));
+    }
+
+    @Test
+    void ambiguousDrawingResponseKeepsItsHoldAndReusesTheSameEntryKey() {
+        long reward = activeReward("SWEEPSTAKES", 5000, "{\"drawingId\":77}", 1L);
+        String path = "/drawings/77/entries";
+        STUBS.stubFor(post(urlEqualTo(path)).willReturn(okJson("{}").withStatus(503)));
+        var pending = orchestrator.submit(MEMBER, CUSTOMER, ACCOUNT, PROGRAM, reward, "draw-1", null, false, null);
+        assertThat(pending.status()).isEqualTo(SagaStatus.FULFILLING);
+        STUBS.verify(0, postRequestedFor(urlEqualTo("/reservations/555/release")));
+        STUBS.stubFor(post(urlEqualTo(path)).willReturn(okJson("""
+                {"entryId":101,"drawingId":77,"memberId":42}
+                """)));
+        STUBS.stubFor(post(urlEqualTo(path + "/settle")).willReturn(okJson("{}").withStatus(503)));
+        orchestrator.dispatchDrawing(pending.sagaId());
+        assertThat(sagas.findById(pending.sagaId()).orElseThrow().getStatus()).isEqualTo(SagaStatus.COMMITTED);
+        STUBS.stubFor(post(urlEqualTo(path + "/settle")).willReturn(okJson("{}").withStatus(204)));
+        orchestrator.dispatchDrawing(pending.sagaId());
+        var attempts = STUBS.findAll(postRequestedFor(urlEqualTo(path)));
+        assertThat(attempts).hasSize(2);
+        assertThat(attempts.get(0).getBodyAsString()).isEqualTo(attempts.get(1).getBodyAsString());
+        STUBS.verify(1, postRequestedFor(urlEqualTo("/reservations/555/commit")));
+        STUBS.verify(2, postRequestedFor(urlEqualTo(path + "/settle")));
     }
 
     @Test
@@ -392,6 +542,118 @@ class RedemptionIntegrationTest {
         assertThat(denied.toString()).contains("PER_MEMBER_CAP");
         assertThat(inventories.findById(id).orElseThrow().getRemaining()).isOne();
         assertThat(reserveCalls()).isOne();
+    }
+
+    @Test
+    void inventoryResizePreservesHeldAndSpentUnits() {
+        long reward = activeReward("THIRD_PARTY_VOUCHER", 5000, "{}", 10L);
+        db.update("""
+                insert into redemption_saga(program_id,member_id,reward_id,reward_type_code,point_cost,status)
+                select 1,42,?,'THIRD_PARTY_VOUCHER',5000,case when i=8 then 'FULFILLING' else 'COMMITTED' end
+                from generate_series(1,8) i
+                """, reward);
+        db.update("update reward_inventory set remaining=2 where reward_id=?", reward);
+        String uri = "/rewards/" + reward;
+        assertThat(patch(uri, Map.of("inventoryTotal", 12), new StringBuilder())).isEqualTo(200);
+        assertThat(patch(uri, Map.of("inventoryTotal", 12), new StringBuilder())).isEqualTo(200);
+        assertThat(patch(uri, Map.of("inventoryTotal", 7), new StringBuilder())).isEqualTo(409);
+        var stock = inventories.findById(reward).orElseThrow();
+        assertThat(stock.getTotal()).isEqualTo(12);
+        assertThat(stock.getRemaining()).isEqualTo(4);
+    }
+
+    @Test
+    void firstInventoryCapCountsOutstandingVouchersAndTheirEventualRelease() {
+        long reward = activeReward("THIRD_PARTY_VOUCHER", 5000, "{}", null);
+        assertThat(postJson("/redemptions", redemption(reward), Map.of("Idempotency-Key", "first-cap"),
+                new StringBuilder())).isEqualTo(202);
+        assertThat(patch("/rewards/" + reward, Map.of("inventoryTotal", 2), new StringBuilder())).isEqualTo(200);
+        assertThat(inventories.findById(reward).orElseThrow().getRemaining()).isOne();
+        orchestrator.reservationReleased(RESERVATION);
+        assertThat(inventories.findById(reward).orElseThrow().getRemaining()).isEqualTo(2);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"HELD", "RELEASED", "COMMITTED"})
+    void cannotIssueOnExpiredOrSettledReservation(String status) {
+        long reward = activeReward("THIRD_PARTY_VOUCHER", 5000, "{}", 1L);
+        STUBS.stubFor(post(urlEqualTo("/reservations")).willReturn(okJson("""
+                {"reservationId":555,"memberId":42,"programId":1,"points":5000,
+                 "status":"%s","expiresAt":"2000-01-01T00:00:00Z"}""".formatted(status))));
+        for (int i = 0; i < 2; i++) {
+            var body = new StringBuilder();
+            assertThat(postJson("/redemptions", redemption(reward), Map.of("Idempotency-Key", "stale"), body))
+                    .isEqualTo(409);
+            assertThat(body.toString()).contains("RESERVATION_NOT_HELD");
+        }
+        assertThat(reserveCalls()).isOne();
+        assertThat(STUBS.findAll(postRequestedFor(urlEqualTo("/provision")))).isEmpty();
+        assertThat(inventories.findById(reward).orElseThrow().getRemaining()).isOne();
+        assertThat(sagas.findAll()).singleElement().satisfies(s -> assertThat(s.getStatus()).isEqualTo(SagaStatus.FAILED));
+    }
+
+    @Test
+    void lostCoreReplyRecoversEvenIfTheReleaseEventHasPassed() {
+        long reward = activeReward("THIRD_PARTY_VOUCHER", 5000, "{}", 1L);
+        STUBS.stubFor(post(urlEqualTo("/reservations")).willReturn(aResponse().withStatus(503)));
+        var body = new StringBuilder();
+        assertThat(postJson("/redemptions", redemption(reward), Map.of("Idempotency-Key", "lost"), body))
+                .isEqualTo(202);
+        long id = mapper(body).path("redemptionId").asLong();
+        assertThat(sagas.findById(id).orElseThrow().getStatus()).isEqualTo(SagaStatus.RESERVED);
+        orchestrator.reservationReleased(RESERVATION);
+        STUBS.stubFor(post(urlEqualTo("/reservations")).willReturn(okJson("""
+                {"reservationId":555,"memberId":42,"programId":1,"points":5000,"status":"RELEASED"}""")));
+        db.update("update redemption_saga set updated_at=now()-interval '1 minute' where saga_id=?", id);
+        orchestrator.recoverVouchers();
+        assertThat(sagas.findById(id).orElseThrow().getStatus()).isEqualTo(SagaStatus.FAILED);
+        assertThat(sagas.findById(id).orElseThrow().getReservationId()).isEqualTo(RESERVATION);
+        assertThat(STUBS.findAll(postRequestedFor(urlEqualTo("/provision")))).isEmpty();
+        assertThat(inventories.findById(reward).orElseThrow().getRemaining()).isOne();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"direct", "engine", "expired"})
+    void callbackBeforePartnerResponseIsDurable(String route) throws Exception {
+        String handle = "h".repeat(256);
+        long reward = activeReward("THIRD_PARTY_VOUCHER", 5000, "{}", 1L);
+        STUBS.stubFor(post(urlEqualTo("/provision")).willReturn(okJson("""
+                {"externalRef":"%s"}""".formatted(handle)).withStatus(202).withFixedDelay(1500)));
+        var request = CompletableFuture.supplyAsync(() -> postJson("/redemptions", redemption(reward),
+                Map.of("Idempotency-Key", "early"), new StringBuilder()));
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+        while (db.queryForObject("select count(*) from redemption_saga where status='FULFILLING'", Integer.class) == 0
+                && System.nanoTime() < deadline) Thread.sleep(10);
+        long id = sagas.findAll().getFirst().getSagaId();
+        if ("engine".equals(route)) db.update("""
+                insert into voucher_workflow(saga_id,definition_version,instance_id) values(?,1,'engine-1')
+                """, id);
+        var outcome = new PartnerOutcome(true, handle, Map.of("voucherCode", "test-voucher"));
+        orchestrator.resume(handle, outcome);
+        orchestrator.resume(handle, outcome);
+        assertThat(db.queryForObject("select count(*) from voucher_inbox where saga_id is null", Integer.class)).isOne();
+        if ("expired".equals(route)) orchestrator.reservationReleased(RESERVATION);
+        assertThat(request.get(8, java.util.concurrent.TimeUnit.SECONDS)).isIn(200, 202);
+        if ("engine".equals(route)) {
+            var ref = db.queryForObject("select reference from voucher_workflow where saga_id=? and outcome='ISSUED'",
+                    java.util.UUID.class, id);
+            orchestrator.settleVoucher(ref, "engine-1", true);
+            orchestrator.settleVoucher(ref, "engine-1", true);
+        }
+        orchestrator.resume(handle, outcome);
+        assertThat(db.queryForObject("select count(*) from voucher_inbox where saga_id=?", Integer.class, id)).isOne();
+        var finalOrder = sagas.findById(id).orElseThrow();
+        if ("expired".equals(route)) {
+            assertThat(finalOrder.getStatus()).isEqualTo(SagaStatus.RELEASED);
+            assertThat(finalOrder.getLateDeliveryAt()).isNotNull();
+            assertThat(inventories.findById(reward).orElseThrow().getRemaining()).isOne();
+        } else {
+            assertThat(finalOrder.getStatus()).isEqualTo(SagaStatus.COMMITTED);
+            assertThat(finalOrder.getExternalRef()).isEqualTo("test-voucher");
+            assertThat(inventories.findById(reward).orElseThrow().getRemaining()).isZero();
+        }
+        assertThat(STUBS.findAll(postRequestedFor(urlEqualTo("/reservations/555/commit"))))
+                .hasSize("expired".equals(route) ? 0 : 1);
     }
 
     @Test
@@ -571,5 +833,52 @@ class RedemptionIntegrationTest {
             }
         }
         throw new AssertionError("saga " + sagaId + " did not reach a terminal status in time");
+    }
+
+    @Test
+    void concurrentAuditWritersFollowTheLastCommittedEntry(
+            @Autowired io.github.batnam.loyalty.redemption.audit.AuditLogWriter audit,
+            @Autowired org.springframework.transaction.support.TransactionOperations tx,
+            @Autowired org.springframework.jdbc.core.JdbcTemplate db) throws Exception {
+        db.execute("create schema audit_race");
+        db.execute("create table audit_race.redemption_audit_log (like redemption_audit_log including all)");
+        var start = new java.util.concurrent.CyclicBarrier(6);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(6)) {
+            var writes = java.util.stream.IntStream.range(0, 6).mapToObj(i -> pool.submit(() -> {
+                start.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                tx.executeWithoutResult(status -> {
+                    db.execute("set local search_path to audit_race");
+                    audit.record("writer", "test", "draft", Integer.toString(i), null, null);
+                    if (i == 0) status.setRollbackOnly();
+                });
+                return i;
+            })).toList();
+            for (var write : writes) write.get(15, java.util.concurrent.TimeUnit.SECONDS);
+        }
+        assertThat(db.queryForList("""
+                select prev_hash = lag(row_hash, 1, '') over (order by audit_id) and entity_id <> '0'
+                from audit_race.redemption_audit_log
+                """, Boolean.class)).hasSize(5).containsOnly(true);
+    }
+
+    @Test
+    void drawingParamsMustFitTheCampaignIdentifiersAndWeight() {
+        for (var params : List.of(Map.of(), Map.of("drawingId", "7"), Map.of("drawingId", 0),
+                Map.of("drawingId", 1.5), Map.of("drawingId", java.math.BigInteger.ONE.shiftLeft(63)),
+                Map.of("drawingId", 7, "weight", -1), Map.of("drawingId", 7, "weight", 1.1),
+                Map.of("drawingId", 7, "weight", 2147483648L))) {
+            var body = new StringBuilder();
+            var draft = Map.of("name", "Entry", "rewardTypeCode", "SWEEPSTAKES",
+                    "pointCost", 5000, "fulfillmentParams", params);
+            assertThat(postJson("/programs/1/rewards", draft, Map.of(), body)).isEqualTo(400);
+            assertThat(body.toString()).contains("BAD_FULFILLMENT_PARAMS");
+        }
+        assertThat(rewards.count()).isZero();
+        long valid = activeReward("SWEEPSTAKES", 5000,
+                "{\"drawingId\":9223372036854775807,\"weight\":2147483647}", null);
+        assertThat(rewards.findById(valid).orElseThrow().isActive()).isTrue();
+        var legacy = rewards.save(Reward.draft(PROGRAM, "SWEEPSTAKES", "Legacy", 5000, "{}"));
+        assertThat(patch("/rewards/" + legacy.getRewardId(), Map.of("status", "ACTIVE",
+                "bepApprovalRef", "approved"), new StringBuilder())).isEqualTo(400);
     }
 }

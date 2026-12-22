@@ -4,6 +4,7 @@ import io.github.batnam.loyalty.core.domain.ledger.LedgerEntryView;
 import io.github.batnam.loyalty.core.domain.port.Ledger;
 import io.github.batnam.loyalty.core.domain.refund.PaymentAmount;
 import io.github.batnam.loyalty.core.ledger.LedgerService;
+import io.github.batnam.loyalty.core.member.Member;
 import io.github.batnam.loyalty.core.member.MemberRepository;
 import io.github.batnam.loyalty.core.reservation.ReservationRepository;
 import io.github.batnam.loyalty.core.outbox.OutboxRelay;
@@ -84,9 +85,14 @@ public class ReversalService {
         }
         long total = payment.refunded() + increment;
         boolean full = total == original;
+        Member member = members.findByIdForUpdate(payment.memberId()).orElseThrow();
         List<Grant> grants = store.grants(payment);
         if (!full && grants.stream().anyMatch(g -> !g.proportional())) {
             store.resolveTarget(refund, payment, "REVIEW", "NON_PROPORTIONAL_REWARD");
+            return;
+        }
+        if (grants.stream().anyMatch(Grant::corrected)) {
+            store.resolveTarget(refund, payment, "REVIEW", "CLOSURE_ADJUSTMENT");
             return;
         }
         if (grants.stream().anyMatch(g -> g.expired() > 0)) {
@@ -94,7 +100,7 @@ public class ReversalService {
             return;
         }
 
-        boolean shortfall = recover(refund, payment, grants, payment.refunded(), total, original);
+        boolean shortfall = recover(refund, payment, member, grants, payment.refunded(), total, original);
         store.advance(payment, total, full);
         store.resolveTarget(refund, payment, shortfall ? "REVIEW" : "APPLIED",
                 shortfall ? "RECOVERY_SHORTFALL" : grants.isEmpty() ? "NO_POINTS" : null);
@@ -103,20 +109,21 @@ public class ReversalService {
     /** Newly posted grants inherit the cumulative refund while earlier grants stay untouched. */
     void reconcileAdded(Payment payment, java.util.Set<String> existing) {
         if (payment.refunded() == 0 && !payment.fullyReversed()) return;
+        Member member = members.findByIdForUpdate(payment.memberId()).orElseThrow();
         var grants = store.grants(payment).stream().filter(g -> !existing.contains(g.sourceRef())).toList();
         if (grants.isEmpty()) return;
         if (!payment.fullyReversed() && grants.stream().anyMatch(g -> !g.proportional()))
             throw io.github.batnam.loyalty.core.error.CoreException.conflict("REVIEW_REQUIRED",
                     "non-proportional supplement after partial refund");
         var refund = store.lastAppliedRefund(payment);
-        recover(refund, payment, grants, 0, payment.refunded(), payment.amount() == null ? 0 : payment.amount());
+        recover(refund, payment, member, grants, 0, payment.refunded(), payment.amount() == null ? 0 : payment.amount());
     }
 
-    private boolean recover(Refund refund, Payment payment, List<Grant> grants, long previous, long total, long original) {
-        var member = members.findByIdForUpdate(payment.memberId()).orElseThrow();
+    private boolean recover(Refund refund, Payment payment, Member member, List<Grant> grants,
+                            long previous, long total, long original) {
         long availableQ = Math.max(0, member.getQualifyingBalance());
         long availableR = Math.max(0, Math.max(0, member.getRedeemableBalance())
-                - reservations.sumActiveHeld(payment.memberId(), Instant.now()));
+                - reservations.unavailablePoints(payment.memberId(), Instant.now()));
         boolean shortfall = false;
         List<LedgerEntryView> debits = new ArrayList<>();
         for (Grant grant : grants) {
@@ -171,6 +178,10 @@ public class ReversalService {
                 entry -> store.legacyGrant(entry.entryId())));
         if (refund.currency() != null && grants.values().stream().anyMatch(g -> !refund.currency().equals(g.currency()))) {
             store.resolve(refund, "REJECTED", "CURRENCY_MISMATCH");
+            return;
+        }
+        if (grants.values().stream().anyMatch(g -> !g.reversed() && g.corrected())) {
+            store.resolve(refund, "REVIEW", "CLOSURE_ADJUSTMENT");
             return;
         }
         if (grants.values().stream().anyMatch(g -> !g.reversed() && g.expired() > 0)) {

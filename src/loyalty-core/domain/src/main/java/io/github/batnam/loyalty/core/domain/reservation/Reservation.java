@@ -40,9 +40,9 @@ public final class Reservation {
 
     /** Create a new HELD reservation (not yet persisted, so {@link #reservationId()} is null). */
     public static Reservation hold(long memberId, long programId, long points, Long rewardId,
-                                   String idempotencyKey, Instant heldUntil) {
+                                   String idempotencyKey, Instant heldUntil, Instant createdAt) {
         return new Reservation(null, memberId, programId, points, rewardId, idempotencyKey,
-                ReservationStatus.HELD, null, heldUntil, null);
+                ReservationStatus.HELD, null, heldUntil, createdAt);
     }
 
     /** Reconstruct an existing reservation from its (locked) persistence row. */

@@ -111,7 +111,8 @@ public class WorkflowRelay {
         boolean applied = "APPLIED".equals(item.decision());
         boolean decided = applied || "REJECTED".equals(item.decision());
         if ("REVIEW".equals(item.decision())
-                || applied && !activations.ruleReceipt(item.programId(), item.ruleId(), item.requestId())) {
+                || applied && !activations.ruleReceipt(item.programId(), item.ruleId(), item.revision(),
+                        item.requestId(), item.policyVersion())) {
             cases.update(item, "REVIEW", null, null, "ACTIVATION_CONFLICT");
             return false;
         }

@@ -199,6 +199,8 @@ The bank routes work to the checker. Core records the maker and checks that the 
 | `FACT_UPGRADE` | Submitting a reviewed fact upgrade | Updates the selected drafts together. Each release still needs activation. |
 | `EXPIRY_CHANGE` | Proposing an earlier expiry for one cohort | Authorizes the change subject to notice and grace (§12). |
 
+**Review a late account closure.** Query `GET /approval-requests?status=REVIEW&type=CLOSURE_REVIEW`. Match `payload.earnedEntryId` to the member's original award and check refunds and expiry. Core leaves the balance unchanged. For a correction, a CS maker submits an `ADJUSTMENT` with the same member and program, a reason, the proposed deltas and `payload.closureReviewId` set to the review's `requestId`. An independent checker decides the adjustment. Approval closes the review. Rejection leaves it open. If Core reports `STALE_CLOSURE_REVIEW`, reject the outdated proposal and recheck the award. A later refund that overlaps a prior correction is flagged as `CLOSURE_ADJUSTMENT`.
+
 **Raise an adjustment.** With IAM enabled this is the only type accepted by direct `POST /approval-requests`. For a draft rule or reward use the PATCH routes in §§6–7. Other direct request types return 403 under IAM. The compatibility fixture also accepts direct activation requests.
 
 ```bash
@@ -903,7 +905,9 @@ flowchart TD
 
 ## 12. Point expiry
 
-Core records the expiry of each earn cohort when it posts. A grant can specify `expiryMonths`. Otherwise Core applies the applicable tier or program duration (§5). Redemptions consume eligible cohorts in FIFO order. The scheduled job and re-enrollment process overdue cohorts while protecting held points.
+Core records the expiry of each earn cohort when it posts. A grant can specify `expiryMonths`. Otherwise Core applies the applicable tier or program duration (§5). At the expiry instant, unreserved points disappear from `effectiveRedeemableBalance`. The posted `redeemableBalance` catches up when Core records expiry.
+
+A reservation holds the oldest eligible points first. Suppose 100 points expire today and another 100 next month. If a customer reserves 70 before today's deadline, 30 expire and 100 remain available. Settlement uses the original 70. Releasing them after the deadline expires them immediately. A cashback order awaiting the bank's decision keeps its hold beyond the ordinary reservation timeout.
 
 **Shortening a cohort's expiry requires a separate approval.**
 

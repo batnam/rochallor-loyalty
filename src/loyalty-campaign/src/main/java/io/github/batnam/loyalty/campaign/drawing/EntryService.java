@@ -34,25 +34,49 @@ public class EntryService {
     }
 
     @Transactional
-    public RecordResult recordEntry(long drawingId, long memberId, Long sagaId, String idempotencyKey,
+    public RecordResult recordEntry(long drawingId, long programId, long memberId, long sagaId, String idempotencyKey,
                                     Integer weight) {
-        var drawing = drawings.findByIdForUpdate(drawingId)
-                .orElseThrow(() -> CampaignException.notFound("DRAWING_NOT_FOUND", "drawing " + drawingId));
+        Drawing drawing = lockDrawing(drawingId, programId);
         int units = weight == null ? 1 : Math.max(1, weight);
         if (entries.findByIdempotencyKey(idempotencyKey).isEmpty()) {
-            if (drawing.getEntryBudget() != null && entries.countByDrawingId(drawingId) >= drawing.getEntryBudget())
+            if (drawing.getEntryBudget() != null && entries.countByDrawingIdAndSettlementNot(drawingId, "CANCELLED") >= drawing.getEntryBudget())
                 throw CampaignException.conflict("ENTRY_BUDGET", "drawing entry budget reached");
             if (drawing.getEntriesPerMember() != null &&
-                    entries.countByDrawingIdAndMemberId(drawingId, memberId) >= drawing.getEntriesPerMember())
+                    entries.countByDrawingIdAndMemberIdAndSettlementNot(drawingId, memberId, "CANCELLED") >= drawing.getEntriesPerMember())
                 throw CampaignException.conflict("MEMBER_ENTRY_LIMIT", "member entry limit reached");
             if (entries.insertIfWindowOpen(drawingId, memberId, sagaId, idempotencyKey, units) == 1)
                 return new RecordResult(entries.findByIdempotencyKey(idempotencyKey).orElseThrow(), true);
         }
         var existing = entries.findByIdempotencyKey(idempotencyKey)
                 .orElseThrow(() -> CampaignException.conflict("DRAWING_CLOSED", "drawing is closed or outside its window"));
-        if (existing.getDrawingId() != drawingId || existing.getMemberId() != memberId
+        if ("CANCELLED".equals(existing.getSettlement()) || existing.getDrawingId() != drawingId || existing.getMemberId() != memberId
                 || !java.util.Objects.equals(existing.getSagaId(), sagaId) || existing.getWeight() != units)
             throw CampaignException.conflict("IDEMPOTENCY_CONFLICT", "key belongs to another entry");
         return new RecordResult(existing, false);
+    }
+
+    private Drawing lockDrawing(long id, long program) {
+        var drawing = drawings.findByIdForUpdate(id)
+                .orElseThrow(() -> CampaignException.notFound("DRAWING_NOT_FOUND", "drawing " + id));
+        if (drawing.getProgramId() != program)
+            throw CampaignException.conflict("DRAWING_PROGRAM_MISMATCH", "drawing belongs to another program");
+        return drawing;
+    }
+
+    @Transactional
+    public void settle(long drawing, long program, long member, long saga, String key, Long entry, Long debit) {
+        lockDrawing(drawing, program);
+        var row = entries.findByIdempotencyKey(key).orElse(null);
+        if (row == null && debit == null) {
+            entries.cancelUnseen(drawing, member, saga, key);
+            return;
+        }
+        String outcome = debit == null ? "CANCELLED" : "COMMITTED";
+        if (row == null || row.getDrawingId() != drawing || row.getMemberId() != member
+                || !Long.valueOf(saga).equals(row.getSagaId()) || entry != null && !entry.equals(row.getEntryId()))
+            throw CampaignException.conflict("ENTRY_MISMATCH", "settlement does not match entry");
+        if (outcome.equals(row.getSettlement()) && java.util.Objects.equals(row.getLedgerEntryId(), debit)) return;
+        if (entries.settle(row.getEntryId(), outcome, debit) != 1)
+            throw CampaignException.conflict("ENTRY_ALREADY_DECIDED", "another outcome has been recorded");
     }
 }

@@ -48,6 +48,23 @@ def balance(payment):
     return result["redeemableBalance"], result["effectiveRedeemableBalance"]
 
 
+def test_missing_hold_is_cancelled_before_a_late_reserve_can_arrive(cashback):
+    scenario(cashback, "paid")
+    fault = f"{config.CORE_PROXY}/fault/{cashback['customerId']}"
+    requests.put(fault + "/before-hold", timeout=3).raise_for_status()
+    key = str(uuid4())
+    started = submit(cashback, key)
+    assert started.status_code == 202
+    result = poll(lambda: submit(cashback, key).json(), lambda r: r["status"] == "FAILED",
+                  timeout_s=15, what="cancel missing reservation")
+    assert result["redemptionId"] == started.json()["redemptionId"]
+    assert requests.put(fault + "/resume-hold", timeout=5).status_code == 409
+    assert submit(cashback, key).json() == result
+    assert balance(cashback) == (100, 100) and statement(cashback) == []
+    assert requests.get(f"{config.MOBILE_BFF}/rewards/{cashback['rewardId']}",
+                        timeout=5).json()["inventoryRemaining"] == 1
+
+
 def test_disconnect_after_booking_keeps_hold(cashback, http):
     scenario(cashback, "disconnect")
     key = str(uuid4())

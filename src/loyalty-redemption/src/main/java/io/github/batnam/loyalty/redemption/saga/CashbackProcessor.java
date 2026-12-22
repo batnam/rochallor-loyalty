@@ -121,13 +121,14 @@ public class CashbackProcessor {
         CashbackOrder order = saga.getCashback();
         ReservationResponse hold;
         try {
-            // A recovery worker must never create a new hold after a concurrent rejection.
-            hold = account == null ? ledger.findCashback(order.id()) : ledger.reserveCashback(saga.getMemberId(), order.customerId(), saga.getProgramId(),
+            hold = account == null ? recoverHold(saga) : ledger.reserveCashback(saga.getMemberId(), order.customerId(), saga.getProgramId(),
                     saga.getPointCost(), saga.getRewardId(), order.id());
         } catch (RestClientResponseException e) {
             if (account == null || e.getStatusCode().value() != 409) throw e;
             var problem = e.getResponseBodyAs(CoreProblem.class);
             String code = problem == null || problem.code() == null ? "RESERVATION_REJECTED" : problem.code();
+            // Recovery owns cancellation, even if this delayed request sees the fence first.
+            if ("CASHBACK_FENCED".equals(code)) return;
             if ("BALANCE_INSUFFICIENT".equals(code)) code = "INSUFFICIENT_BALANCE";
             String reason = code;
             tx.executeWithoutResult(ignored -> {
@@ -156,6 +157,23 @@ public class CashbackProcessor {
             return;
         }
         decide(id, submission.get());
+    }
+
+    private ReservationResponse recoverHold(RedemptionSaga saga) {
+        String order = saga.getCashback().id();
+        var receipt = ledger.fenceCashback(order);
+        if (receipt == null || !order.equals(receipt.orderId())) return null;
+        if ("EXISTS".equals(receipt.status())) return receipt.reservation();
+        if ("FENCED".equals(receipt.status()) && receipt.reservation() == null) {
+            tx.executeWithoutResult(ignored -> {
+                RedemptionSaga current = locked(saga.getSagaId());
+                if (current.getStatus() != SagaStatus.RESERVED || current.getReservationId() != null
+                        || current.getCashback().decision() != null) return;
+                current.getCashback().recordDecision(CashbackOrder.Decision.CANCELLED, null);
+                fail(current, "CANCELLED_BEFORE_PAYOUT");
+            });
+        }
+        return null;
     }
 
     private Supplier<FulfilmentResult> prepareSubmission(RedemptionSaga saga, String account) {

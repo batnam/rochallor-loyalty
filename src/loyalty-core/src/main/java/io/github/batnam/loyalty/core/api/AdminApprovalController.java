@@ -65,7 +65,7 @@ public class AdminApprovalController {
             throw CoreException.badRequest("INVALID_ADJUSTMENT", "expected member, program and adjustment delta");
         }
         var created = approvals.create(actor, change.memberId(), change.programId(),
-                change.qualifyingDelta(), change.redeemableDelta(), change.reason());
+                change.qualifyingDelta(), change.redeemableDelta(), change.reason(), change.closureReviewId());
         return ResponseEntity.status(HttpStatus.CREATED).body(ApprovalResponse.from(created));
     }
 

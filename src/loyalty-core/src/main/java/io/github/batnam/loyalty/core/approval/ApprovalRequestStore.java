@@ -65,10 +65,28 @@ public class ApprovalRequestStore {
     @Transactional
     public ApprovalRequest create(String actor, long memberId, long programId, Long qualifyingDelta,
                                   Long redeemableDelta, String reason) {
+        return create(actor, memberId, programId, qualifyingDelta, redeemableDelta, reason, null);
+    }
+
+    @Transactional
+    public ApprovalRequest create(String actor, long memberId, long programId, Long qualifyingDelta,
+                                  Long redeemableDelta, String reason, Long closureReviewId) {
         members.findById(memberId).filter(m -> m.getProgramId().equals(programId))
                 .orElseThrow(() -> CoreException.notFound("MEMBER_NOT_FOUND", "member not in program"));
-        ApprovalRequest req = approvals.save(ApprovalRequest.adjustment(
-                actor, memberId, programId, qualifyingDelta, redeemableDelta, reason));
+        var req = ApprovalRequest.adjustment(actor, memberId, programId, qualifyingDelta, redeemableDelta, reason);
+        if (closureReviewId != null) {
+            if (actor == null || actor.isBlank() || "system".equals(actor) || reason == null || reason.isBlank())
+                throw CoreException.badRequest("INVALID_ADJUSTMENT", "closure correction requires a maker and reason");
+            var review = approvals.findByApprovalRequestId(closureReviewId)
+                    .filter(r -> "CLOSURE_REVIEW".equals(r.getRequestType())
+                            && r.getMemberId() == memberId && r.getProgramId() == programId)
+                    .orElseThrow(() -> CoreException.notFound("REVIEW_NOT_FOUND", "unknown closure review for member"));
+            if (review.getStatus() != ApprovalStatus.REVIEW
+                    || approvals.existsByClosureReviewIdAndStatusNot(closureReviewId, ApprovalStatus.REJECTED))
+                throw CoreException.conflict("REVIEW_ASSIGNED", "closure review already has an adjustment");
+            req.linkClosureReview(closureReviewId);
+        }
+        approvals.save(req);
         audit.record(actor, "ADJUSTMENT_REQUESTED", "approval_request",
                 String.valueOf(req.getApprovalRequestId()), null,
                 "delta(q=" + qualifyingDelta + ",r=" + redeemableDelta + ") reason=" + reason);
@@ -88,11 +106,9 @@ public class ApprovalRequestStore {
                 return prior.get();
             }
         }
-        var target = activations.draft(type, targetId);
-        if (version != null && version != target.revision())
-            throw CoreException.conflict("STALE_VERSION", "draft changed");
+        var target = activations.draft(type, targetId, version);
         var request = ApprovalRequest.activation(actor, type, target.programId(), targetId, target.revision());
-        if ("RULE_ACTIVATION".equals(type)) request.pinRequirements(target.requirements());
+        if (target.requirements() != null) request.pinRequirements(target.requirements());
         if (key != null) request.identify(bank, key, version);
         approvals.save(request);
         workflows.enqueue(request);
@@ -145,14 +161,7 @@ public class ApprovalRequestStore {
             audit.record(actor,"ExpiryApproved","expiry_conversion",String.valueOf(approvalRequestId),null,"AWAITING_NOTICE");
             return req;
         }
-        if (req.getTargetId() != null) {
-            var draft = activations.draft(req.getRequestType(), req.getTargetId());
-            if (draft.programId() != req.getProgramId() || req.getTargetVersion() == null
-                    || draft.revision() != req.getTargetVersion()
-                    || req.getRequirements() != null && !draft.requirements().equals(req.getRequirements())) {
-                throw CoreException.conflict("STALE_VERSION", "resubmit the current draft for approval");
-            }
-        }
+        if (req.getTargetId() != null) activations.checkDraft(req);
         decisions.verify(req, actor, "APPROVED", bepApprovalRef);
         if (req.getTargetId() != null) {
             req.beginActivation(actor, bepApprovalRef);
@@ -162,9 +171,20 @@ public class ApprovalRequestStore {
         }
         long q = req.getQualifyingDelta() != null ? req.getQualifyingDelta() : 0;
         long r = req.getRedeemableDelta() != null ? req.getRedeemableDelta() : 0;
+        var review = req.getClosureReviewId() == null ? null
+                : approvals.findByApprovalRequestId(req.getClosureReviewId()).orElseThrow();
+        Long cohort = null;
+        if (review != null) {
+            members.findByIdForUpdate(req.getMemberId()).orElseThrow();
+            var remaining = approvals.reviewBalance(review.getTargetId());
+            if (q < -remaining.getQualifying() || r < -remaining.getRedeemable())
+                throw CoreException.conflict("STALE_CLOSURE_REVIEW", "recheck the grant, refunds and expiry");
+            cohort = remaining.getCohortId();
+        }
         AppendResult applied = ledger.appendAdjusted(req.getMemberId(), req.getProgramId(), q, r,
-                req.getReason(), approvalRequestId, "approval-" + approvalRequestId);
+                req.getReason(), approvalRequestId, "approval-" + approvalRequestId, cohort);
         req.apply(actor, bepApprovalRef, applied.entry().entryId());
+        if (review != null) review.apply(actor, bepApprovalRef, applied.entry().entryId());
         approvals.save(req);
         audit.record(actor, "ADJUSTMENT_APPLIED", "approval_request",
                 String.valueOf(approvalRequestId), "PENDING",
@@ -208,6 +228,8 @@ public class ApprovalRequestStore {
         }
         ApprovalRequest request = approvals.findByApprovalRequestId(id)
                 .orElseThrow(() -> CoreException.notFound("APPROVAL_NOT_FOUND", "id=" + id));
+        if (request.getClosureReviewId() != null && (actor == null || actor.isBlank() || "system".equals(actor)))
+            throw CoreException.conflict("MISSING_CHECKER", "closure correction requires an independent checker");
         if (request.getRequestedBy() == null || request.getRequestedBy().isBlank()) {
             throw CoreException.conflict("MISSING_MAKER", "resubmit with a verified maker");
         }

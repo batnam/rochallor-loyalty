@@ -61,7 +61,9 @@ public class WinnerSelectionService {
         }
 
         Instant drawnAt = Instant.now();
-        List<DrawingEntry> ordered = entries.findByDrawingIdOrderByEntryIdAsc(drawingId);
+        // Keep the drawing open until all accepted entries have a terminal financial outcome.
+        if (entries.existsByDrawingIdAndSettlement(drawingId, "PENDING")) return;
+        List<DrawingEntry> ordered = entries.findByDrawingIdAndSettlementOrderByEntryIdAsc(drawingId, "COMMITTED");
 
         if (ordered.isEmpty()) {
             drawing.markVoid();

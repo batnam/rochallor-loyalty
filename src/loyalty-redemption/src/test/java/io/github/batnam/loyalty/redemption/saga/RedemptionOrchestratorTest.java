@@ -73,9 +73,17 @@ class RedemptionOrchestratorTest {
             900, new RedemptionProperties.Outbox(100));
 
     private final VoucherWorkflows workflows = mock(VoucherWorkflows.class);
+    @org.junit.jupiter.api.BeforeEach
+    void deliverCallback() {
+        var inbox = new java.util.HashMap<String, PartnerOutcome>();
+        org.mockito.Mockito.doAnswer(i -> inbox.put(i.getArgument(0), i.getArgument(1)))
+                .when(workflows).receive(anyString(), any());
+        when(workflows.match(anyString(), anyLong())).thenAnswer(i ->
+                java.util.stream.Stream.ofNullable(inbox.remove(i.getArgument(0))).toList());
+    }
     private final RedemptionOrchestrator orchestrator = new RedemptionOrchestrator(
             rewards, new EligibilityEngine(), ledger, registry, sagas, idem, outbox, props,
-            TransactionOperations.withoutTransaction(), null, workflows);
+            TransactionOperations.withoutTransaction(), null, workflows, null);
 
     private RewardView voucherReward() {
         return new RewardView(REWARD, PROGRAM, "THIRD_PARTY_VOUCHER", COST, "{}", 1, true);
@@ -89,7 +97,7 @@ class RedemptionOrchestratorTest {
                 new MemberProjectionResponse(MEMBER, PROGRAM, 100_000, 0, "GOLD", "ACTIVE", Instant.now(), 3, null, "ELIGIBLE", 30));
         when(sagas.usedSlots(MEMBER, REWARD)).thenReturn(0);
         when(ledger.reserve(eq(MEMBER), eq(PROGRAM), eq(COST), eq(REWARD), anyString())).thenReturn(
-                new ReservationResponse(RESERVATION, MEMBER, PROGRAM, COST, "HELD", null, Instant.now(), null));
+                new ReservationResponse(RESERVATION, MEMBER, PROGRAM, COST, "HELD", null, Instant.now().plusSeconds(60), null));
         var saved = new java.util.concurrent.atomic.AtomicReference<RedemptionSaga>();
         when(sagas.save(any(RedemptionSaga.class))).thenAnswer(i -> {
             saved.set(i.getArgument(0));
@@ -310,6 +318,7 @@ class RedemptionOrchestratorTest {
     @Test
     void resumeOnTerminalSagaIsSilentNoOp() {
         RedemptionSaga done = RedemptionSaga.reserved(PROGRAM, MEMBER, REWARD, "THIRD_PARTY_VOUCHER", COST, RESERVATION);
+        ReflectionTestUtils.setField(done, "sagaId", 101L);
         done.beginFulfilling();
         done.commit(900L, "VOUCHER-REF-3");
         when(sagas.findByExternalRef("VOUCHER-REF-3")).thenReturn(Optional.of(done));
@@ -322,9 +331,10 @@ class RedemptionOrchestratorTest {
     }
 
     @Test
-    void resumeForUnknownExternalRefIsIgnored() {
+    void resumeForUnknownExternalRefIsSavedWithoutSettling() {
         when(sagas.findByExternalRef("nope")).thenReturn(Optional.empty());
         orchestrator.resume("nope", new PartnerOutcome(true, "nope", null));
+        verify(workflows).receive(eq("nope"), any());
         verify(ledger, never()).commit(anyLong(), anyString(), any());
     }
 }

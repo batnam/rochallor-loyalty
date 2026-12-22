@@ -37,7 +37,7 @@ public class VoucherPartnerClient implements VoucherProvider {
                 .body(new ProvisionRequest(sku, customerRef))
                 .retrieve()
                 .body(ProvisionResponse.class);
-        if (resp == null || resp.externalRef() == null || resp.externalRef().isBlank() || resp.externalRef().length() > 255) {
+        if (resp == null || !validReference(resp.externalRef())) {
             throw new IllegalStateException("voucher partner returned no correlation reference");
         }
         return resp.externalRef();
@@ -52,7 +52,7 @@ public class VoucherPartnerClient implements VoucherProvider {
         try {
             var status = http.get().uri("/provision/{ref}", ref).retrieve().body(ProvisionStatus.class);
             if (status == null || !ref.equals(status.externalRef())) return Optional.empty();
-            if ("READY".equals(status.status()) && status.voucherCode() != null && !status.voucherCode().isBlank()) {
+            if ("READY".equals(status.status()) && validReference(status.voucherCode())) {
                 return Optional.of(new PartnerOutcome(true, ref, Map.of("voucherCode", status.voucherCode())));
             }
             if ("FAILED".equals(status.status()) && status.voucherCode() == null) {
@@ -62,6 +62,10 @@ public class VoucherPartnerClient implements VoucherProvider {
             // A lookup failure is not a final rejection.
         }
         return Optional.empty();
+    }
+
+    private static boolean validReference(String value) {
+        return value != null && !value.isBlank() && value.codePointCount(0, value.length()) <= 256;
     }
 
     private record ProvisionStatus(String externalRef, String status, String voucherCode) {}

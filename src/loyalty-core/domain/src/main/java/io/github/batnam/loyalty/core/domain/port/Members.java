@@ -29,7 +29,12 @@ public interface Members {
      * Load the Member under a pessimistic row lock and rehydrate the aggregate. Throws if the Member
      * does not exist.
      */
-    Member loadForUpdate(long memberId);
+    default Member loadForUpdate(long memberId) {
+        return loadForUpdate(memberId, false);
+    }
+
+    /** Only debits consuming existing cohorts need to load the FIFO rows. */
+    Member loadForUpdate(long memberId, boolean includeOpenCohorts);
 
     /**
      * Persist the aggregate's state change and drain its pending entries, cohorts, and recorded

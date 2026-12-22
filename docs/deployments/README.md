@@ -42,7 +42,9 @@ from the generated membership ID. Never use a payout account as a customer key.
 
 ### Upgrade and access checks
 
-Compare Flyway history against the [data catalogue](../supporting-artifacts/data-catalogue.md) in each database. The current versions are Core V25, Earning V16, Redemption V9 and Campaign V4. Verify existing grants, partially delivered targets, reward prices and open approvals before enabling new writes.
+Compare Flyway history against the [data catalogue](../supporting-artifacts/data-catalogue.md) in each database. The current versions are Core V28, Earning V16, Redemption V12 and Campaign V5. Drain previous Core writers and in-flight reserve calls and deploy Core V28 everywhere before Redemption V12. Verify existing grants, partially delivered targets, reward prices and open approvals before enabling new writes.
+
+Check Core V26 allocations for open holds and Core V27 reviews for previously posted awards. Preserve unmatched voucher callbacks and pending drawing deliveries in Redemption. Campaign V5 leaves entries in open drawings pending. Reconcile those entries against the original sagas and Core outcomes before winner selection can resume.
 
 | Boundary | Deployment check |
 |---|---|
@@ -84,6 +86,43 @@ and [Bank C](bank-c/profile.json) disable payout unless the runner adds a synthe
 The override supplies service inputs through Spring application JSON. Security modes and channel
 lists describe connector requirements. They do not configure a real gateway. Each base profile selects a default program. The lab runner can provision
 one, three and two programs respectively. Changing a profile alone does not migrate program data or certify a bank connection.
+
+### Optional Earning capacity profile
+
+For a fresh, isolated lab, add `--capacity` when rendering the bank profile. The example
+uses Bank B and its normal secret references. Keep the last override so each Earning
+replica gets a separate loopback port. Docker Compose must support `!override`.
+
+```sh
+python deployment/bank_profile.py docs/deployments/bank-b/profile.json \
+  --bank bank-b --capacity --render > /tmp/bank-b-capacity.json
+docker compose -p capacity-b -f src/docker-compose.yml -f /tmp/bank-b-capacity.json \
+  -f deployment/capacity-ports.yml config --quiet
+docker compose -p capacity-b -f src/docker-compose.yml -f /tmp/bank-b-capacity.json \
+  -f deployment/capacity-ports.yml up -d
+docker compose -p capacity-b -f src/docker-compose.yml -f /tmp/bank-b-capacity.json \
+  -f deployment/capacity-ports.yml port --index 1 loyalty-earning 8082
+```
+
+| Setting | Standard bank profile | Capacity profile |
+|---|---:|---:|
+| Earning replicas | 1 | 4 |
+| `loyalty.earn.translated.v1` partitions | Broker default | 12 |
+| Core and Earning outbox batch size | 100 | 400 |
+| Earning consumer session timeout | 12,000 ms | 6,000 ms |
+| Earning heartbeat interval | Kafka default | 1,500 ms |
+
+The `translated-topic` job creates the topic on the lab broker or verifies that it already
+has 12 partitions. Both Bridge and Earning wait for a successful exit. If the count differs,
+the job stops without altering the topic. Changing partition counts can move a customer's
+events across partitions and break their ordering. Use a new isolated lab or plan a migration
+that drains existing records and verifies consumer offsets before resuming traffic.
+
+The local broker still uses one replica per partition. Killing an Earning worker tests
+consumer reassignment. Measure its effect on end-to-end p95 and consumer lag separately
+from steady traffic. A six-second session timeout alone cannot guarantee recovery within
+ten seconds. To return to one worker, stop the capacity deployment and render the ordinary
+profile without the port override. Keep existing topics and offsets intact.
 
 ## Customer identity and migration
 
@@ -140,7 +179,7 @@ before the first evaluation is excluded. After a snapshot is saved, retries use 
 made before enrollment earns no points in that program even when the bank first sends it after
 enrollment. Duplicate deliveries and refunds cannot create a grant. Earning stores the target
 list and rule versions before delivery. Review gaps in historical data before retrying an unresolved source.
-Lab consumers use a 12-second Kafka session timeout. Unconfigured consumers retain the Kafka default.
+The standard bank profile sets a 12-second Earning session timeout. Unconfigured consumers retain the Kafka default.
 
 The bank overlays enable an additional Flyway location in Campaign and Redemption. On fresh
 catalogues it archives the unchanged demonstration rewards and campaign, and voids the empty

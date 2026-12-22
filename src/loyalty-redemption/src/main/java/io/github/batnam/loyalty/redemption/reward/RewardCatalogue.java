@@ -7,6 +7,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * Reward Catalogue (L3 §4 component 3) — Reward CRUD + the approval gate. Authoring creates a DRAFT;
@@ -93,6 +94,7 @@ public class RewardCatalogue {
         if (!types.existsById(rewardTypeCode)) {
             throw RedemptionException.badRequest("UNKNOWN_REWARD_TYPE", "no such reward type " + rewardTypeCode);
         }
+        if ("SWEEPSTAKES".equals(rewardTypeCode)) validateDrawingParams(fulfillmentParams);
         Reward saved = rewards.save(
                 Reward.draft(programId, rewardTypeCode, name, pointCost, toJson(fulfillmentParams)));
         if (rules != null && !EligibilityRules.NONE.equals(rules)) {
@@ -156,13 +158,19 @@ public class RewardCatalogue {
             if (r.getStatus() == RewardStatus.ARCHIVED) {
                 throw RedemptionException.conflict("ILLEGAL_TRANSITION", "cannot activate an archived reward");
             }
+            if ("SWEEPSTAKES".equals(r.getRewardTypeCode())) {
+                try {
+                    validateDrawingParams(mapper.readValue(r.getFulfillmentParams(), Object.class));
+                } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+                    throw RedemptionException.badRequest("BAD_FULFILLMENT_PARAMS", "invalid drawing parameters");
+                }
+            }
             r.activate();
         } else if (status == RewardStatus.ARCHIVED) {
             r.archive();
         }
-        if (inventoryTotal != null) {
-            inventory.save(RewardInventory.of(rewardId, inventoryTotal));
-        }
+        if (inventoryTotal != null && inventory.resize(rewardId, inventoryTotal) != 1)
+            throw RedemptionException.conflict("INVENTORY_IN_USE", "total is below committed and reserved units");
         Reward saved = rewards.save(r);
         String after = "{\"status\":\"" + saved.getStatus() + "\",\"pointCost\":" + saved.getPointCost() + "}";
         audit.record(actor, "UPDATE", "Reward", String.valueOf(rewardId), before, after);
@@ -174,6 +182,18 @@ public class RewardCatalogue {
     public Reward updateReward(String actor, long rewardId, RewardStatus status, Long pointCost,
                                String bepApprovalRef) {
         return updateReward(actor, rewardId, status, pointCost, null, bepApprovalRef);
+    }
+
+    public static void validateDrawingParams(Object value) {
+        if (!(value instanceof Map<?, ?> params) || !positiveInteger(params.get("drawingId"), Long.MAX_VALUE))
+            throw RedemptionException.badRequest("BAD_FULFILLMENT_PARAMS", "drawingId must be a positive int64");
+        if (params.get("weight") != null && !positiveInteger(params.get("weight"), Integer.MAX_VALUE))
+            throw RedemptionException.badRequest("BAD_FULFILLMENT_PARAMS", "weight must be a positive int32");
+    }
+
+    private static boolean positiveInteger(Object value, long limit) {
+        return (value instanceof Integer || value instanceof Long)
+                && ((Number) value).longValue() > 0 && ((Number) value).longValue() <= limit;
     }
 
     private String toJson(Object value) {

@@ -29,12 +29,13 @@ The frozen program and member set, resolved tier multiplier, rule definitions an
 
 **Bank order**:
 A stable cashback instruction created before dispatch. Lookup reuses its ID. Approval credentials, account values and step-up proofs must stay out of logs and reports.
+Before dispatch, a missing hold can be treated as cancelled only after Core records a durable exclusion for that order ID. The exclusion prevents a delayed reserve from placing a new hold. Once dispatch is claimed, recovery must look up the bank outcome.
 
 **Payment refund**:
 A reversal linked to the original event and a separate refund ID. Core calculates cumulative grant-by-grant clawback, including qualifying points, and records only the outstanding difference. Unclear evidence goes to review. By default the cap remains spent. With `restoreCap`, Earning restores only the amount recovered, once, against the original usage. A recovery floor can leave a recorded shortfall.
 
 **Aggregate Root**:
-The consistency boundary loaded, mutated, and saved as one unit inside a single transaction. **Member is the aggregate root of the points-posting boundary**: it owns its `redeemable_balance` / `qualifying_balance` / `currentTierCode` projections and its open Point Cohorts, it is the only thing that produces new Point Ledger Entries (preserving invariant P5 and Ledger immutability), and it records Domain Events for the outbox rather than publishing them itself. The posting root holds *current state plus the entries appended in this transaction* — never the full Ledger history (which is unbounded; balance and cohorts are projections, not a replay). **Reservation is a separate aggregate** (its own lock and TTL lifecycle); the bridge between them is the **Redeemable Balance** calculation, expressed as a pure function of `redeemable_balance` minus both `HELD` and protected `RECONCILING` amounts.
+The consistency boundary loaded, mutated, and saved as one unit inside a single transaction. **Member is the aggregate root of the points-posting boundary**: it owns its `redeemable_balance` / `qualifying_balance` / `currentTierCode` projections and its open Point Cohorts, it is the only thing that produces new Point Ledger Entries (preserving invariant P5 and Ledger immutability), and it records Domain Events for the outbox rather than publishing them itself. The posting root holds *current state plus the entries appended in this transaction* — never the full Ledger history (which is unbounded; balance and cohorts are projections, not a replay). **Reservation is a separate aggregate** with its own lock and TTL. All writes that change points available to a Member share the Member lock. Commit and release lock the Reservation first and then the Member.
 _Avoid_: treating a Reservation as part of the Member aggregate; loading the whole Point Ledger to mutate a Member.
 
 **Opt-in**:
@@ -44,7 +45,7 @@ Explicit enrollment and acceptance of a Program's current terms. A bank profile 
 A per-Member-per-Program field reserved as an extension point for future BI-driven eligibility evaluation. Defaults to `ELIGIBLE` for all Members in v1. If BI integration is added later (v1.x+), the field will be driven by a batch-fed eligibility feed; ineligible Members may be restricted from earning new points by Program policy, but existing Redeemable Balance and Tier are never affected. Not active in v1.
 
 **T&Cs Version**:
-A monotonically-increasing version number on a Program's Terms & Conditions. Each Member's record stores the `tcs_version_accepted` at the time of opt-in. When the Program's `current_tcs_version` advances, Members are flagged for re-acceptance: a 30-day grace window during which they can still earn but cannot redeem; after grace, all features are restricted until re-acceptance.
+A monotonically-increasing version number on a Program's Terms & Conditions. Opt-in and re-acceptance require the exact current Program version. Core stores it as `tcs_version_accepted`. An invalid future value also requires re-acceptance. When the Program's `current_tcs_version` advances, Members are flagged for re-acceptance: a 30-day grace window during which they can still earn but cannot redeem; after grace, all features are restricted until re-acceptance.
 
 **Point**:
 The unit of loyalty value within a Program, denominated as an integer. A Member's Point holdings are determined by their entries in the Point Ledger. Points are *not* fungible across Programs.
@@ -58,7 +59,7 @@ _Avoid_: "points table", "transactions" (overloaded with banking transactions).
 One immutable row in the Point Ledger. Carries: `memberId`, `programId`, `qualifying_delta` (signed integer, contributes to tier qualification), `redeemable_delta` (signed integer, contributes to spendable balance), `entryType` (e.g. `Earned`, `Redeemed`, `Expired`, `Reversed`, `Adjusted`), `sourceRef` (idempotency key tying the entry back to its originating real-world event), `reason`, `createdAt`. The pair `(sourceRef, entryType)` is unique — replays are silently no-ops. Standard entry-type effects: `Earned`(+N,+N), `Redeemed`(0,−N), `Expired`(−N,−N), `Reversed`(−N,−N), `Adjusted`(configurable per entry).
 
 **Redeemable Balance**:
-The sum of posted redeemable deltas on one member’s ledger. The effective spendable balance subtracts active reservations, including protected cashback holds.
+The sum of posted redeemable deltas on one member’s ledger. The effective spendable balance subtracts active reservations and the unprotected remainder of due cohorts awaiting an expiry posting. A point held past its cohort expiry counts only once.
 
 **Qualifying Balance**:
 A Member's tier progress under the Program's qualifying metric. Core projects it from qualifying deltas. A reversal or expiry uses the original award's qualifying window. A tier boost can add qualifying points in the redemption transaction.
@@ -90,19 +91,19 @@ The component that submits a fulfillment instruction or processes an outcome. Ca
 A member exchanges spendable points for a reward. Reserve first. Commit when fulfilled or release on confirmed failure. A missing cashback response is an unknown outcome.
 
 **Reservation**:
-A point hold in Core. A normal HELD reservation may expire. A protected RECONCILING hold continues to reduce available points until the bank outcome and Core settlement are established. Redemption owns the associated inventory.
+A hold in Core reserves live points in FIFO order by `earned_at` then `cohort_id`. Commit consumes only the original allocation, even if a cohort has since expired. Credits from adjustments can fund a hold without a cohort. A normal `HELD` reservation stops protecting points at `held_until`. A protected `RECONCILING` hold remains active until the bank outcome and Core settlement are established. Release posts any due expiry in the same transaction. Redemption owns the associated inventory.
 
 **Drawing**:
-A time-bounded random-selection event used by `SWEEPSTAKES` Rewards. A Drawing accepts Entries (created when a Member redeems for a sweepstakes Reward), runs a defined selection process at the configured drawing time, and produces Winners. Belongs to the Campaign subsystem.
+A time-bounded random-selection event used by `SWEEPSTAKES` Rewards. A Drawing accepts Entries from the same Program. Each Entry starts pending and counts against the limits until cancelled. Selection waits for all pending outcomes and uses only Entries with confirmed settlement. Belongs to the Campaign subsystem.
 
 **Expiry**:
-The policy by which earned Points lose their value if not redeemed within a Program-defined duration. The platform uses **fixed expiry from earn date with FIFO consumption**: each `Earned` Ledger Entry carries `expires_at = earned_at + programExpiryMonths`, and the value is *snapshotted at earn time* (a program change applies prospectively, and a grant may pin its own term). Shortening an old cohort requires an independent proposal, checker approval, delivery evidence and calendar grace. Redemption consumes oldest eligible cohorts first. A nightly job per Program writes `Expired` Ledger Entries for unconsumed expired cohorts. Re-enrollment processes due expiry under the member lock before returning the balance. An expiry of an earn outside the tier window cannot lower the current window's qualifying total. Default `programExpiryMonths` for the v1 seed Program = 24.
+The policy by which earned Points lose their value if not redeemed within a Program-defined duration. The platform uses **fixed expiry from earn date with FIFO consumption**: each `Earned` Ledger Entry carries `expires_at = earned_at + programExpiryMonths`, and the value is *snapshotted at earn time* (a program change applies prospectively, and a grant may pin its own term). Shortening an old cohort requires an independent proposal, checker approval, delivery evidence and calendar grace. Exactly at `expires_at`, unreserved points stop being spendable. The nightly job posts `Expired` entries only for amounts that are due and unprotected. Later releases can cause another expiry posting for the same cohort. Re-enrollment processes due expiry under the member lock before returning the balance. An expiry of an earn outside the tier window cannot lower the current window's qualifying total. Default `programExpiryMonths` for the v1 seed Program = 24.
 
 **Tier Expiry Override**:
 A duration set by a Core migration. The local ladder gives Bronze the Program default of 24 months, Silver 36 and Gold 60. A policy may specify an expiry for a new grant.
 
 **Point Cohort**:
-The set of Points originating from a single `Earned` Ledger Entry, tracked by an auxiliary `point_cohort` projection used by the FIFO consumption algorithm. Each Cohort tracks `entryId`, `original_amount`, `consumed_amount`, `expires_at`, `expired_amount`. Cohorts are not source-of-truth — they are a projection rebuildable from the Ledger.
+The set of Points originating from a single `Earned` Ledger Entry, tracked by an auxiliary `point_cohort` projection used by the FIFO consumption algorithm. Each Cohort tracks `entryId`, `original_amount`, `consumed_amount`, `expires_at`, `expired_amount`. Preserve the per-reservation allocations in `reservation_cohort` alongside this projection. The Ledger alone records only the total redemption.
 
 **Maker-Checker** (4-eyes):
 One person proposes a change, another decides it. Core verifies the proof in protected deployments and stores the decision. Adjustments, rule activations, reward activations, shared fact upgrades and cohort expiry changes have distinct approval types. A rule activation also pins the reviewed content and approval requirements.
@@ -111,7 +112,7 @@ One person proposes a change, another decides it. Core verifies the proof in pro
 An optional per-Program link between a `RULE_ACTIVATION` case in Core and a provider instance. `OFF` uses Core alone. `OBSERVE` reconciles in the background. `COORDINATE` requires a verified WAIT before the first decision. `PAUSED` blocks new submissions. Existing cases retain their provider and definition version.
 
 **Voucher workflow**:
-A linked third-party voucher order uses `loyalty-voucher`. Redemption records the provider result. Rochallor Engine selects a commit or release task for the Redemption worker. Core can expire the hold independently. The ledger and the order remain authoritative.
+A linked third-party voucher order uses `loyalty-voucher`. Redemption persists the request before reserving points and records callback evidence even when the provider reference arrives later. A released hold cannot authorize provisioning. A confirmed delivery after release goes to review. Rochallor Engine selects a commit or release task for the Redemption worker. Core can expire the hold independently. The ledger and the order remain authoritative.
 
 **Manual Adjustment**:
 An `Adjusted` entry posted after an independent approval. Core links the entry to the request, actors and reason. Include the relevant service case in the reason.
@@ -197,4 +198,4 @@ A versioned, digest-identified WebAssembly package. The [extension lab](docs/sup
 
 ## Account closure
 
-Core marks each affected membership `CLOSED` and records the closure time when supplied. Closing the account does not create a cash-out or forfeiture entry. Returning members need fresh verification. Core expires due cohorts before reactivating the same membership and recalculating its tier.
+Core marks each affected membership `CLOSED` and records the closure time when supplied. An `Earned` posting whose event time falls between the effective closure and its recording creates one `CLOSURE_REVIEW`, regardless of arrival order. Closure leaves the balance unchanged. A correction requires a separate `ADJUSTMENT` linked to that review and an independent checker. Returning members need fresh verification. Core expires due cohorts before reactivating the same membership and recalculating its tier.

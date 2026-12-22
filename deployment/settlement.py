@@ -64,7 +64,15 @@ def compare(bank, zone, cutoff, sagas, statement, unmatchedHolds=()):
         elif receipt and (saga["currency"], saga["amount"]) != (receipt["currency"], receipt["amount"]):
             reason = "VALUE_MISMATCH"
         elif not saga["holdStatus"] or not saga["heldUntil"]:
-            reason = "MISSING_HOLD"
+            fence = saga.get("fence") or {}
+            if not (saga["status"] == "FAILED" and saga["decision"] == "CANCELLED"
+                    and saga.get("unsubmitted") is True and receipt is None and saga["debit"] is None
+                    and saga["holdStatus"] is None and saga["heldUntil"] is None and saga["holdValid"] is False
+                    and fence.get("key") == "cashback:" + key and fence.get("created")
+                    and instant(saga["created"]) <= instant(fence["created"]) <= end):
+                reason = "MISSING_HOLD"
+        elif saga.get("fence"):
+            reason = "HOLD_MISMATCH"
         elif not saga["holdValid"]:
             reason = "HOLD_MISMATCH"
         elif saga["status"] in ("RESERVED", "RECONCILING", "FULFILLING"):
@@ -89,6 +97,8 @@ def compare(bank, zone, cutoff, sagas, statement, unmatchedHolds=()):
         elif (saga["debit"] or 0) != (saga["points"] if paid else 0):
             reason = "POINTS_MISMATCH"
         scope = {"day": day, "order": key, "program": program, "source": source}
+        if saga and saga.get("fence"):
+            scope.update(fence=saga["fence"], unsubmitted=saga.get("unsubmitted"))
         scope.update(expectedMinor=saga and saga["amount"], bookedMinor=receipt and receipt["amount"],
                      currency=data["currency"], bankCurrency=receipt and receipt["currency"],
                      points=saga and saga["points"], debit=saga and saga["debit"],

@@ -17,6 +17,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.time.Instant;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 /**
  * HTTPS ingress for 3rd-party voucher partners. Verifies the HMAC
@@ -63,14 +64,27 @@ public class VoucherWebhookController {
         } catch (Exception parseError) {
             return ResponseEntity.badRequest().build();
         }
-        if (req.jobHandle() == null || req.jobHandle().isBlank() || !VALID_STATUS.contains(req.status())) {
+        if (req == null || req.jobHandle() == null || req.jobHandle().isBlank()
+                || req.status() == null || !VALID_STATUS.contains(req.status())
+                || tooLong(req.jobHandle()) || tooLong(req.voucherCode())) {
             return ResponseEntity.badRequest().build();
         }
 
         FulfillmentResume resume = VoucherWebhookTranslator.translate(req, Instant.now());
-        kafka.send(topics.fulfillmentResume(), resume.externalRef(), mapper.writeValueAsString(resume));
+        String event = mapper.writeValueAsString(resume);
+        try {
+            kafka.send(topics.fulfillmentResume(), resume.externalRef(), event).orTimeout(5, TimeUnit.SECONDS).join();
+        } catch (RuntimeException unavailable) {
+            log.warn("Voucher callback not acknowledged by Kafka cause={}", unavailable.getClass().getSimpleName());
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).build();
+        }
         log.debug("voucher webhook → fulfillment.resume externalRef={} outcome={}", resume.externalRef(), resume.outcome());
 
         return ResponseEntity.accepted().build();
+    }
+
+    // Either value can become the Core and Redemption external reference (varchar(256)).
+    private static boolean tooLong(String value) {
+        return value != null && value.codePointCount(0, value.length()) > 256;
     }
 }

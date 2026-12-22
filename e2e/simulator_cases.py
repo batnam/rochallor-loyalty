@@ -18,7 +18,7 @@ from test_full_flow import active_reward, admin, decide, poll, timestamp
 ROOT = config.REPO_ROOT
 sys.path[:0] = [str(ROOT / "adapters"), str(ROOT / "simulators")]
 from bank_io import file_roundtrip, soap_identity
-from ingress import Journal, import_batch, receive_kafka
+from ingress import Journal, SourceArchive, import_batch, receive_kafka
 
 PROFILE = Path(os.environ["E2E_BANK_PROFILE"])
 BANK = json.loads(PROFILE.read_text())
@@ -258,6 +258,31 @@ def test_bank_journey(http, bus, card_rule, mapper, tmp_path):
               "input": f"simulators/{BANK_ID}/journey.json",
               "accruals": len(grants), "reconciliation": reconciled()}
     Path(os.environ["E2E_SIMULATOR_REPORT"]).write_text(json.dumps(result))
+
+
+def test_archive_recovers_an_unpublished_purchase_once(http, bus, card_rule, mapper, tmp_path):
+    customer = {"bank-a": "99013", "bank-b": "93b13680-c233-409a-a57b-100000000002", "bank-c": "C-00048"}[BANK_ID]
+    headers = {**HEADERS, "X-External-Customer-Id": customer}
+    http.post(MOBILE + "/opt-in", headers=headers, json={"tcsVersion": 1}, timeout=6).raise_for_status()
+    state, source = tmp_path / "delivery", tmp_path / "source"
+    with SourceArchive.create(source, BANK) as archive, Journal(state, mapper, BANK, archive=archive) as journal:
+        start = archive.checkpoint()
+        card = {**IDENTITY, "externalId": customer, "transactionId": "recovered-" + BANK_ID,
+                "currency": DATA["currency"], "amount": "37", "stage": "SETTLED", "occurredAt": timestamp()}
+        assert journal.receive(card, headers={"source": BANK_ID}) == "ACCEPTED"
+        end = archive.checkpoint()
+    state.unlink()
+
+    def publish(event, metadata):
+        bus.produce_json("loyalty.ingress.v2", event["externalId"], event, headers=metadata)
+
+    with SourceArchive(source, BANK) as archive:
+        for _ in range(2):
+            archive.replay(publish, after=start, through=end)
+    poll(lambda: http.get(MOBILE + "/balance", headers=headers, timeout=5).json(),
+         lambda result: result["redeemableBalance"] == result["qualifyingBalance"] == 37,
+         timeout_s=20, what="one recovered purchase")
+    reconciled()
 
 
 def test_other_channels_and_account_closure(http, bus):

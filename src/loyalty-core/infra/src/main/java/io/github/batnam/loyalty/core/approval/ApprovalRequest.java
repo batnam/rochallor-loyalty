@@ -90,6 +90,9 @@ public class ApprovalRequest {
     @Column(name = "ledger_entry_id")
     private Long ledgerEntryId;
 
+    @Column(name = "closure_review_id", updatable = false)
+    private Long closureReviewId;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt = Instant.now();
 
@@ -191,4 +194,6 @@ public class ApprovalRequest {
         }
     }
     public Long getLedgerEntryId() { return ledgerEntryId; }
+    public Long getClosureReviewId() { return closureReviewId; }
+    public void linkClosureReview(long id) { closureReviewId = id; }
 }

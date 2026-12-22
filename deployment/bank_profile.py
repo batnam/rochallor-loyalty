@@ -12,6 +12,19 @@ SCHEMA = Path(__file__).resolve().parents[1] / "docs/deployments/profile.schema.
 VALIDATOR = Draft202012Validator(json.loads(SCHEMA.read_text()), format_checker=FormatChecker())
 SERVICES = ("core", "earning", "redemption", "campaign", "integration-bridge", "admin-bff", "mobile-bff")
 
+# Changing partition count can move a customer's next event ahead of older records.
+# Only create a fresh topic or accept an existing one with the intended partition count.
+CAPACITY_TOPIC = """
+/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists \
+    --topic loyalty.earn.translated.v1 --partitions 12 --replication-factor 1
+/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe \
+    --topic 'loyalty[.]earn[.]translated[.]v1' |
+    awk '{ print } /PartitionCount:[[:space:]]+12[[:space:]]/ { ok=1 } END { exit !ok }' || {
+        echo 'Expected 12 translated partitions. Check the broker or plan an offline migration.' >&2
+        exit 1
+    }
+"""
+
 
 def validate(doc, expected_bank):
     for error in VALIDATOR.iter_errors(doc):
@@ -53,7 +66,7 @@ def validate(doc, expected_bank):
             raise ValueError("secrets.cashbackKey is required")
 
 
-def compile_profile(doc, expected_bank):
+def compile_profile(doc, expected_bank, *, capacity=False):
     validate(doc, expected_bank)
     refs = {key: "${" + value.removeprefix("env:") + ":?missing lab secret}"
             for key, value in doc["secrets"].items()}
@@ -72,7 +85,11 @@ def compile_profile(doc, expected_bank):
             config[service] = {"default-program-id": program["id"], "default-program-code": program["code"]}
         if service == "earning":
             config[service]["event-time-targets"] = True
-            config[service]["session-timeout-ms"] = 12000
+            config[service]["session-timeout-ms"] = 6000 if capacity else 12000
+            if capacity:
+                config[service]["heartbeat-interval-ms"] = 1500
+        if capacity and service in ("core", "earning"):
+            config.setdefault(service, {})["outbox"] = {"relay-batch-size": 400}
         if service in ("mobile-bff", "admin-bff"):
             config[service] = {"security": doc["security"]}
         if service == "integration-bridge":
@@ -92,6 +109,15 @@ def compile_profile(doc, expected_bank):
                 env["PAYMENT_HUB_BASE_URL"] = payout["endpoint"]
         env["SPRING_APPLICATION_JSON"] = json.dumps(config, sort_keys=True, separators=(",", ":"))
         services["loyalty-" + service] = {"environment": env}
+    if capacity:
+        services["translated-topic"] = {
+            "image": "apache/kafka:3.9.0",
+            "depends_on": {"kafka": {"condition": "service_healthy"}},
+            "entrypoint": ["/bin/bash", "-eo", "pipefail", "-c", CAPACITY_TOPIC],
+        }
+        services["loyalty-earning"]["deploy"] = {"replicas": 4}
+        for name in ("loyalty-earning", "loyalty-integration-bridge"):
+            services[name]["depends_on"] = {"translated-topic": {"condition": "service_completed_successfully"}}
     return {"services": services}
 
 
@@ -100,15 +126,19 @@ def main():
     parser.add_argument("profile", type=Path)
     parser.add_argument("--bank", required=True, help="expected deployment ID")
     parser.add_argument("--render", action="store_true", help="print a Compose override to stdout")
+    parser.add_argument("--capacity", action="store_true",
+                        help="four Earning replicas in the lab, use with deployment/capacity-ports.yml")
     args = parser.parse_args()
     try:
         doc = json.loads(args.profile.read_text())
-        result = compile_profile(doc, args.bank)
+        result = compile_profile(doc, args.bank, capacity=args.capacity)
     except (ValueError, OSError) as error:
         parser.error(str(error))
     if not doc["payout"]["enabled"]:
         print("Cashback disabled by payout.enabled in this lab profile.", file=sys.stderr)
     if args.render:
+        if args.capacity:
+            print("Add deployment/capacity-ports.yml last to avoid binding port 8082 four times.", file=sys.stderr)
         print(json.dumps(result, indent=2, sort_keys=True))
 
 

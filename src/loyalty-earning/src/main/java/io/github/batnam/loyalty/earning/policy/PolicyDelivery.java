@@ -8,35 +8,49 @@ import io.github.batnam.loyalty.earning.engine.EarnResult;
 import io.github.batnam.loyalty.earning.engine.IdempotencyKey;
 import io.github.batnam.loyalty.earning.engine.IdempotencyRepository;
 import io.github.batnam.loyalty.earning.event.PointsEarnedEvent;
+import io.github.batnam.loyalty.earning.ledger.LedgerClient;
 import io.github.batnam.loyalty.earning.ledger.LedgerEarnRequest;
 import io.github.batnam.loyalty.earning.outbox.OutboxRelay;
 import io.github.batnam.loyalty.earning.rule.ActiveRule;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionOperations;
 
 import java.io.IOException;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.SequencedMap;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 /** Earning's delivery progress for one event and Program. Core owns the Ledger receipt. */
 @Service
 public class PolicyDelivery {
+    private static final Logger log = LoggerFactory.getLogger(PolicyDelivery.class);
     private final IdempotencyRepository idempotency;
+    private final LedgerClient ledger;
+    private final TransactionOperations transactions;
     private final JdbcTemplate db;
     private final ObjectMapper mapper;
     private final OutboxRelay outbox;
     private final EarningProperties props;
 
     public PolicyDelivery(IdempotencyRepository idempotency, JdbcTemplate db, ObjectMapper mapper,
-                          OutboxRelay outbox, EarningProperties props) {
+                          OutboxRelay outbox, EarningProperties props, LedgerClient ledger,
+                          TransactionOperations transactions) {
+        this.ledger = ledger;
+        this.transactions = transactions;
         this.idempotency = idempotency;
         this.db = db;
         this.mapper = mapper;
@@ -44,13 +58,44 @@ public class PolicyDelivery {
         this.props = props;
     }
 
-    /** Keep the original serialized request for matching a response across retries. */
-    public record Prepared(LedgerEarnRequest request, String snapshot, boolean waiting) {}
+    /** Keep the exact serialized request for acknowledgement, even across worker retries. */
+    public static final class Prepared {
+        private final LedgerEarnRequest request;
+        private final String snapshot;
+        private final boolean waiting;
 
-    public Prepared resume(String snapshot) {
-        if (snapshot == null) return new Prepared(null, null, false);
+        private Prepared(LedgerEarnRequest request, String snapshot, boolean waiting) {
+            this.request = request;
+            this.snapshot = snapshot;
+            this.waiting = waiting;
+        }
+
+        public boolean waiting() { return waiting; }
+    }
+
+    // Defer decoding until send, so a corrupt saved request cannot block other Programs.
+    private static Prepared saved(IdempotencyKey key) {
+        return new Prepared(null, key.getPendingRequest(), false);
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public SequencedMap<Long,Prepared> lockReceipts(String eventId) {
+        idempotency.lockEvent(eventId);
+        var receipts = new LinkedHashMap<Long,Prepared>();
+        for (var key : idempotency.findByEventIdOrderByProgramId(eventId))
+            receipts.put(key.getProgramId(), saved(key));
+        return receipts;
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Optional<Prepared> lockReceipt(String eventId, long program) {
+        idempotency.lockEvent(eventId);
+        return idempotency.findById(new IdempotencyKey.Target(eventId, program)).map(PolicyDelivery::saved);
+    }
+
+    private LedgerEarnRequest read(String snapshot) {
         try {
-            return new Prepared(mapper.readValue(snapshot, LedgerEarnRequest.class), snapshot, false);
+            return mapper.readValue(snapshot, LedgerEarnRequest.class);
         } catch (JsonProcessingException e) {
             throw new IllegalStateException("cannot read capped grants", e);
         }
@@ -86,17 +131,22 @@ public class PolicyDelivery {
         return new Prepared(request, snapshot, false);
     }
 
-    /** Called after the HTTP request, in a separate transaction from preparation. */
-    @Transactional
-    public EarnResult confirm(Prepared prepared, List<Long> entryIds) {
-        var request = prepared.request();
+    /** Only outstanding requests cross the HTTP boundary, between the two local transactions. */
+    public Optional<EarnResult> send(Prepared prepared) {
+        if (prepared.snapshot == null) return Optional.empty();
+        var request = prepared.request == null ? read(prepared.snapshot) : prepared.request;
+        var entryIds = ledger.postEvent(request);
+        return Optional.of(transactions.execute(tx -> confirm(request, prepared.snapshot, entryIds)));
+    }
+
+    private EarnResult confirm(LedgerEarnRequest request, String snapshot, List<Long> entryIds) {
         boolean partial = Boolean.TRUE.equals(request.partial());
         int confirmed = partial ? db.update("""
                 update policy_decision set delivered_partial=partial_request
                  where event_id=? and program_id=? and state='WAITING_FACTS'
                    and partial_request=?::jsonb and delivered_partial is distinct from partial_request
-                """, request.eventId(), request.programId(), prepared.snapshot())
-                : idempotency.delivered(request.eventId(), request.programId(), prepared.snapshot());
+                """, request.eventId(), request.programId(), snapshot)
+                : idempotency.delivered(request.eventId(), request.programId(), snapshot);
         if (confirmed == 0) return EarnResult.replay();
 
         long qualifying = request.qualifyingTotal();
@@ -110,9 +160,17 @@ public class PolicyDelivery {
         return new EarnResult(false, entryIds, qualifying, redeemable);
     }
 
-    @Transactional
-    public List<String> claimPending() {
-        return idempotency.claimPending(props.recovery().batchSize(), props.recovery().retrySeconds());
+    @Scheduled(fixedDelayString = "${earning.delivery-poll:PT10S}")
+    public void retryPending() {
+        var pending = transactions.execute(tx ->
+                idempotency.claimPending(props.recovery().batchSize(), props.recovery().retrySeconds()));
+        for (String snapshot : pending) {
+            try {
+                send(new Prepared(null, snapshot, false));
+            } catch (RuntimeException e) {
+                log.warn("Earn delivery pending cause={}", e.getClass().getSimpleName());
+            }
+        }
     }
 
     // A pending final evaluation supersedes the confirmed partial, even before Core replies.

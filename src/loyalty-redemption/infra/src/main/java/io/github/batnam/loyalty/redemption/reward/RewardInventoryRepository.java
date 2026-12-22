@@ -11,6 +11,20 @@ import org.springframework.data.repository.query.Param;
  */
 public interface RewardInventoryRepository extends JpaRepository<RewardInventory, Long> {
 
+    /** The reward row is locked by the caller, including when adding a cap to an unlimited reward. */
+    @Modifying
+    @Query(value = """
+            INSERT INTO reward_inventory(reward_id, total, remaining)
+            SELECT :rewardId, :total, :total - count(*) FROM redemption_saga
+              WHERE reward_id = :rewardId AND status NOT IN ('RELEASED','FAILED')
+            HAVING count(*) <= :total
+            ON CONFLICT (reward_id) DO UPDATE
+              SET total = excluded.total, remaining = excluded.total - (reward_inventory.total - reward_inventory.remaining),
+                  updated_at = now()
+              WHERE excluded.total >= reward_inventory.total - reward_inventory.remaining
+            """, nativeQuery = true)
+    int resize(@Param("rewardId") long rewardId, @Param("total") long total);
+
     @Modifying
     @Query(value = """
             UPDATE reward_inventory SET remaining = remaining - 1, updated_at = now()

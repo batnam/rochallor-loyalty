@@ -14,7 +14,7 @@ def get(url):
     return response.json()
 
 
-def compare_orders(sagas, holds, statement):
+def compare_orders(sagas, holds, statement, fences=frozenset()):
     issues = []
     orders = {r["orderId"]: r for r in statement if r["customer"] != config.HUB_PROBE_CUSTOMER}
     reservations = {r["reservation_id"]: r for r in holds}
@@ -44,6 +44,11 @@ def compare_orders(sagas, holds, statement):
             continue
         order = saga["order_id"]
         bank = orders.pop(order, None)
+        cancelled_without_hold = (status == "FAILED" and saga["payout_decision"] == "CANCELLED"
+                                  and saga["reservation_id"] is None)
+        if (order in fences) != cancelled_without_hold or (
+                cancelled_without_hold and (saga["ledger_entry_id"] is not None or saga["payment_ref"] is not None)):
+            issues.append(f"saga {sid} invalid pre-dispatch cancellation")
         if status == "FAILED" and saga["payout_decision"] in ("CANCELLED", None):
             if bank:
                 issues.append(f"saga {sid} unexpected bank instruction")
@@ -62,11 +67,25 @@ def compare_orders(sagas, holds, statement):
     return issues
 
 
+def compare_entries(sagas, entries):
+    issues = []
+    paid = {s["saga_id"]: s for s in sagas
+            if s["reward_type_code"] == "SWEEPSTAKES" and s["status"] == "COMMITTED"}
+    for entry in entries:
+        saga = paid.pop(entry["saga_id"], None)
+        if (not saga or entry["settlement"] != "COMMITTED" or saga["external_ref"] != str(entry["entry_id"])
+                or any(saga[key] != entry[key] for key in ("program_id", "member_id", "ledger_entry_id"))):
+            issues.append(f"drawing entry {entry['entry_id']} missing matching debit")
+    if paid or any(s["pending_drawing"] for s in sagas):
+        issues.append("unsettled drawing delivery")
+    return issues
+
+
 def report(snapshot=snapshot):
     sagas = snapshot("redemption", """
         SELECT saga_id, status, reward_type_code, reward_id, member_id, program_id, point_cost,
                order_id, reservation_id, ledger_entry_id, customer_id, payout_amount, payout_currency,
-               payout_decision, payment_ref,
+               payout_decision, payment_ref, external_ref, drawing_params IS NOT NULL AS pending_drawing,
                (SELECT count(*) FROM redemption_idempotency k WHERE k.saga_id=s.saga_id) AS keys,
                ARRAY(SELECT event_type FROM outbox o WHERE o.payload::jsonb->>'redemptionId'=s.saga_id::text
                      ORDER BY o.id) AS events
@@ -86,7 +105,13 @@ def report(snapshot=snapshot):
         for row in statement:
             if row.get("source"):
                 row["customer"] = identities.get((row["source"], row["external_id"]))
-    issues = compare_orders(sagas, holds, statement)
+    fences = snapshot("core", "SELECT substr(idempotency_key, 10) AS order_id FROM cashback_reservation_fence")
+    issues = compare_orders(sagas, holds, statement, {f["order_id"] for f in fences})
+    entries = snapshot("campaign", """
+        SELECT e.entry_id, e.saga_id, e.member_id, d.program_id, e.ledger_entry_id, e.settlement
+          FROM drawing_entry e JOIN drawing d USING (drawing_id) WHERE e.settlement <> 'CANCELLED'
+    """)
+    issues.extend(compare_entries(sagas, entries))
     stock = snapshot("redemption", """
         SELECT i.reward_id FROM reward_inventory i LEFT JOIN redemption_saga s
           ON s.reward_id=i.reward_id AND s.status IN ('RESERVED','RECONCILING','FULFILLING','COMMITTED')
@@ -108,7 +133,9 @@ def report(snapshot=snapshot):
         SELECT b.*, (SELECT tier_code FROM tier t WHERE t.program_id=b.program_id
                       AND t.qualifying_threshold<=b.qualifying ORDER BY t.ordinal DESC LIMIT 1) AS tier,
                booked - (SELECT coalesce(sum(points),0) FROM point_reservation r WHERE r.member_id=b.member_id
-                         AND (status='RECONCILING' OR (status='HELD' AND held_until>now()))) AS available
+                         AND (status='RECONCILING' OR (status='HELD' AND held_until>now())))
+                      - (SELECT coalesce(sum(free),0) FROM free_cohorts(b.member_id, now())
+                         WHERE expires_at <= now()) AS available
         FROM balances b ORDER BY member_id
     """)
     for row in members:
@@ -118,9 +145,16 @@ def report(snapshot=snapshot):
                 or row["available"] != view["effectiveRedeemableBalance"]
                 or row["qualifying"] != view["qualifyingBalance"] or row["tier"] != view["tierCode"]):
             issues.append(f"member {mid} balance or tier")
-    for service in ("core", "redemption", "earning"):
+    for service in ("core", "redemption", "earning", "campaign"):
         if snapshot(service, "SELECT id FROM outbox WHERE status <> 'SENT' LIMIT 1"):
             issues.append(f"{service} outbox backlog")
+        if snapshot(service, f"""
+            SELECT audit_id FROM (
+                SELECT audit_id, prev_hash, lag(row_hash) OVER (ORDER BY audit_id) AS previous
+                FROM {service}_audit_log
+            ) chain WHERE nullif(prev_hash, '') IS DISTINCT FROM previous LIMIT 1
+        """):
+            issues.append(f"{service} audit chain discontinuity")
     deliveries = snapshot("earning", "SELECT event_id, program_id, member_id, pending_request IS NOT NULL AS pending FROM idempotency_key")
     receipts = snapshot("core", "SELECT event_id, program_id, member_id FROM payment_earn")
     if any(row["pending"] for row in deliveries):

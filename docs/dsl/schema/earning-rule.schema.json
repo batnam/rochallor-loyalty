@@ -131,21 +131,25 @@
         "perEventMax": {
           "type": "integer",
           "minimum": 0,
+          "maximum": 2147483647,
           "description": "Max points this rule may award from a single event."
         },
         "perMemberPerDay": {
           "type": "integer",
           "minimum": 0,
+          "maximum": 2147483647,
           "description": "Max points this RULE may award one member per calendar day. Per-rule only; the Program-level Source-Aggregate cap (across a source's rules) is enforced outside the DSL."
         },
         "perMemberPerMonth": {
           "type": "integer",
           "minimum": 0,
+          "maximum": 2147483647,
           "description": "Max points this rule may award one member per calendar month."
         },
         "perMemberPerRule": {
           "type": ["integer", "null"],
           "minimum": 0,
+          "maximum": 2147483647,
           "description": "Lifetime point limit per member for this rule. For a fixed 1000-point welcome award set this to 1000. Null means unlimited."
         }
       }

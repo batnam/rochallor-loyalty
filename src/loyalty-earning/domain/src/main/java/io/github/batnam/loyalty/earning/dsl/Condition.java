@@ -26,7 +26,7 @@ public sealed interface Condition {
     }
 
     record Ne(Object expected) implements Condition {
-        @Override public boolean test(Object v) { return v == null || !equalsCoerced(v, expected); }
+        @Override public boolean test(Object v) { return present(v) && !equalsCoerced(v, expected); }
     }
 
     record In(List<Object> options) implements Condition {
@@ -37,7 +37,7 @@ public sealed interface Condition {
 
     record Nin(List<Object> options) implements Condition {
         @Override public boolean test(Object v) {
-            return v == null || options.stream().noneMatch(o -> equalsCoerced(v, o));
+            return present(v) && options.stream().noneMatch(o -> equalsCoerced(v, o));
         }
     }
 
@@ -64,6 +64,10 @@ public sealed interface Condition {
     }
 
     // --- coercion helpers ----------------------------------------------------
+
+    private static boolean present(Object value) {
+        return value != null && !(value instanceof String text && text.isBlank());
+    }
 
     private static boolean equalsCoerced(Object a, Object b) {
         if (isNumber(a) && isNumber(b)) {

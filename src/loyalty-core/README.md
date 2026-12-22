@@ -26,9 +26,22 @@ reserves against it, both BFFs read balance/tier/ledger from it, and it consumes
 - **Transactional outbox** — `loyalty.ledger.*` / `loyalty.member.*` events are staged in the same
   transaction as the business write and relayed to MSK separately (at-least-once; dedup by `eventId`).
 
+## Upgrading Core to V27
+
+Drain Core writers before running Flyway and resume with the upgraded version. V26 records FIFO
+allocations in `reservation_cohort`. For live legacy holds it reconstructs allocations in reservation
+ID order from remaining credits already posted and eligible at hold creation. V25 did not preserve
+the exact split. Reconcile outstanding holds against the ledger before resuming settlements.
+Keep the allocation table when restoring Core. Old writers cannot maintain it.
+
+V27 opens a `CLOSURE_REVIEW` for each affected historical or incoming award. Check the
+[approval queue](../../docs/USER-GUIDE.md) after upgrading. Backfill leaves balances unchanged.
+Closure receipts deduplicate incoming events by ID. For older closures Core can also identify
+a repeated effective timestamp recorded for the same member.
+
 ## Payment reversals
 
-Use the full Core migration chain through V25 for this release. V9 added the legacy lookup index. Drain legacy writers before accepting amount-bearing refunds.
+V9 added the legacy lookup index. Drain legacy writers before accepting amount-bearing refunds.
 An event ID identifies one source event across its targets. Earning submits grants after caps to `POST /ledger/earn-events`.
 A final receipt proves the evaluation finished, even for zero grants. A partial receipt
 can only gain additional grants. An incoming refund covers posted grants immediately.
@@ -50,7 +63,7 @@ See [policy settings and recovery](../../docs/dsl/business-policies.md).
 Operations can page through `GET /reconciliation/refunds?after=0` by ID. Investigate old `WAITING`
 cases against ingress using the original event ID. Check `REJECTED` reasons and conflicting replays
 against the bank statement. `REVIEW` covers partial refunds with missing evidence, fixed awards
-or amount thresholds, and refunds involving already expired points. Preserve the original rows.
+or amount thresholds, refunds involving expired points, and refunds overlapping a closure debit. Preserve the original rows.
 Do not send an amountless reversal to clear a disputed partial refund.
 
 ## Rule approval and coordination
@@ -95,6 +108,14 @@ cannot make it eligible on replay. An approved pre-enrollment exception must be 
 
 Protected cashback holds remain in available-balance calculations beyond the normal TTL.
 Only the matching order can settle them. Check the independent bank outcome before release.
+
+Redemption uses `POST /reservations/cashback/{orderId}/fence` for an order awaiting its
+first reservation. Core serializes the check with reserve. An existing hold is returned
+unchanged. If none exists, V28 stores the order key and later reserve calls return
+`409 CASHBACK_FENCED`. Retain those keys across restores. Drain all pre-V28 Core instances
+and in-flight reservation calls before enabling Redemption V12. Older Core binaries can
+create holds for orders already cancelled by the new recovery worker.
+
 Core stores the maker, checker and protected proof fingerprint, locks the approved target
 revision and resumes interrupted activations by checking the owner's receipt. Cluster mTLS
 and external audit archival remain deployment responsibilities.

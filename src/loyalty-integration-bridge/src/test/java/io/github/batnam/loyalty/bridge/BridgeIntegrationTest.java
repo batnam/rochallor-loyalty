@@ -2,16 +2,20 @@ package io.github.batnam.loyalty.bridge;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.test.utils.KafkaTestUtils;
@@ -36,6 +40,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.testcontainers.DockerClientFactory.instance;
 
@@ -179,6 +184,41 @@ class BridgeIntegrationTest {
         assertThat(alert.path("anomalyType").asText()).isEqualTo("EARN_VELOCITY_SPIKE");
         assertThat(alert.path("threshold").asDouble()).isEqualTo(3.0);
         assertThat(alert.path("observedRate").asDouble()).isGreaterThan(3.0);
+    }
+
+    @Test
+    void velocityRestoresCommittedHistoryWithoutRepeatingAlerts(@Autowired KafkaListenerEndpointRegistry registry)
+            throws Exception {
+        var container = registry.getListenerContainer("velocity");
+        var earn = new TopicPartition("loyalty.earn.translated.v1", 0);
+        var alerts = new TopicPartition("loyalty.fraud.alert.v1", 0);
+        String key = "100990778";
+        String body = """
+                {"eventId":"restart-%d","customerId":100990778,"occurredAt":"%s","source":"TOPUP"}""";
+        Instant at = Instant.now().minusSeconds(10);
+        try (Admin admin = Admin.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
+            long alertEnd = -1;
+            for (int i : List.of(1, 2, 3, 3, 4, 5)) {
+                long offset = template.send(earn.topic(), earn.partition(), key, body.formatted(i, at))
+                        .get().getRecordMetadata().offset();
+                await().atMost(Duration.ofSeconds(20)).until(() -> {
+                    var committed = admin.listConsumerGroupOffsets("loyalty-integration-bridge-velocity")
+                            .partitionsToOffsetAndMetadata().get().get(earn);
+                    return committed != null && committed.offset() > offset;
+                });
+                if (i == 4) {
+                    var alert = awaitRecordByKey(alerts.topic(), key);
+                    assertThat(alert.path("eventId").asText()).isEqualTo("velocity-spike:100990778:restart-4");
+                    alertEnd = admin.listOffsets(Map.of(alerts, OffsetSpec.latest())).all().get().get(alerts).offset();
+                }
+                if (i == 2 || i == 4) {
+                    container.stop();
+                    container.start();
+                }
+            }
+            assertThat(admin.listOffsets(Map.of(alerts, OffsetSpec.latest())).all().get().get(alerts).offset())
+                    .isEqualTo(alertEnd);
+        }
     }
 
     @Test

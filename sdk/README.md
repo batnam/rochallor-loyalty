@@ -51,6 +51,8 @@ curl --fail -H 'Content-Type: application/json' --data @adapters/samples/card.js
 ```
 
 Expect `event.eventId=purchase-001`, `externalId=00123`, `currency=VND` and `amountMinor=50000`.
+Preserve the original Unicode `transactionId` as `event.eventId` in the JSON body, including on replay.
+The Java SDK accepts up to 220 UTF-16 code units and rejects blank IDs and ISO control characters.
 Register the identity through Mobile opt-in before publishing to `loyalty.ingress.v2`.
 Do not send names, PANs or account data on an event. The partition key must be stable for a
 customer. Propagate the provider name and trace context in the `source` and `traceparent` headers.
@@ -76,6 +78,46 @@ card via `Journal.receive`. The mapper's HTTP result alone is insufficient to ac
 Keep one journal per bank on persistent storage. A single worker calls `Journal.deliver` with a
 publish function accepting the event and the saved headers. Wait for broker acknowledgement before returning. On a timeout, stop the worker and replay
 from the same file. A crash after Kafka acknowledges can repeat a message with its original ID.
+
+### Recover a lost card delivery journal
+
+Provision a separate, protected bank volume for the archive. On the first run only, use
+`with SourceArchive.create(source_path, profile) as source:` in place of the first context
+manager below. Save the initial checkpoint before importing events. Reopen the original file
+on subsequent starts. Use a single writer. Enabling the archive on an existing
+journal copies the queued and delivered events before accepting new ones. The journal then
+requires that same archive. The adapter stores the validated v2 card envelope, source and trace
+headers before it commits the native Kafka offset. A conflict blocks delivery. A source record
+can survive a failed local journal commit, so the next attempt must keep its ID and contents.
+
+```python
+from ingress import Journal, SourceArchive
+
+with SourceArchive(source_path, profile) as source:
+    with Journal(queue_path, mapper_url, profile, archive=source) as journal:
+        journal.receive(card, headers=headers)
+        journal.deliver(publish)
+        # Only after intake stops, all targets settle and reconciliation passes.
+        cut = source.checkpoint()
+```
+
+Retain the cut with the matching database and Kafka backup. Freeze input during recovery.
+If uncertain about the cut, use an earlier reconciled one. Capture the end once and retain it
+across retries. The callback must publish to the recovered bank's `loyalty.ingress.v2` keyed
+by the exact external customer ID and return only after a broker acknowledgement.
+
+```python
+with SourceArchive(source_path, profile) as source:
+    end = source.checkpoint()
+    source.replay(publish, after=cut, through=end)
+```
+
+Replay preserves ID, order, amount, original time and saved headers. It does not reset the
+delivery flags. Check the original receipts, grant counts, ledger, consumer offsets and
+DLQs before reopening intake. This SQLite example covers mapped cards including the file
+and Kafka examples. Place storage outside the primary failure domain and verify an offsite
+restore. Keep separate source records for other channels, bank orders and approval evidence.
+Do not resubmit a payout during event recovery.
 
 `lookup_customer` reads the SOAP response in `adapters/samples/lookup.xml` only for the expected
 reference. `import_batch` accepts a completed UTF-8 CSV such as `adapters/samples/bank-c.csv`.

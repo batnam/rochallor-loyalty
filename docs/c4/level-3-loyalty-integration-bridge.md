@@ -192,7 +192,7 @@ Five v1 consumers handle numeric customer identifiers. V2 resolves the external 
 `loyalty-integration-bridge` deliberately has **no RDS**. The Bridge's state is:
 
 - **Kafka consumer offsets** — owned by MSK, one consumer group per consumer.
-- **Velocity counters** use an in-memory window of 30 days by default. Kafka offsets survive a restart. The service does not automatically rewind the velocity consumer by 30 days. Monitor the resulting gap in fraud detection.
+- **Velocity counters** use an in-memory window of 30 days by default. Retain at least that window on the translated earn topic. The velocity consumer replays committed records to restore counts without emitting past alerts or moving committed offsets backwards. Check retention warnings for gaps.
 - **Immutable startup-loaded config** — the `loyalty.ingress.*` JSON Schemas (`src/main/resources/schema/`) and the bank-uniform `paymentType → earn_source` map, read once at Spring Boot startup, then frozen. Not runtime state in the mutable sense; changing them requires a Pod restart — the deliberate trade-off for not running a config-watcher.
 - **DLQ topics** for messages that fail schema validation, one per ingress channel. Operationally owned, not domain state.
 
@@ -227,7 +227,7 @@ All inbound `loyalty.ingress.*` channels are the **Loyalty-authored contract** (
 
 - **Adapter boundary.** The bank owns the native mapping. This repository provides reference examples and SDK fixtures.
 - **The canonical vocabulary is Loyalty-owned and bank-uniform.** The only producer-vs-canonical mapping the Bridge holds is the `paymentType → earn_source` map (Loyalty-owned config, identical across banks). Bank-native enum values appear only in the adapter. Porting to a different bank changes the adapter, not Loyalty.
-- **Partition movement.** A rebalance can move customer traffic to a process without the previous velocity counts.
+- **Partition movement.** The new owner rebuilds the assigned partition from retained events. Keep customer keys on a stable partition.
 - **Per-ingress-channel DLQ topics** — a non-conforming ingress event surfaces loudly, locally, and doesn't poison the canonical event stream.
 - **Replay.** Preserve the same source event ID through retries. The consumer decides whether delivery is a duplicate or a conflict.
 - **The Bridge never writes to the Ledger and owns no clawback logic** — it publishes `loyalty.payment.reversed.v1` and lets `loyalty-core` write the compensating entries against its own `point_ledger`. Preserves the single-writer invariant on `point_ledger`.

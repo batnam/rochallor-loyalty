@@ -76,6 +76,30 @@ class SettlementTest(unittest.TestCase):
         saga.update(status="RESERVED", decision=None, holdStatus=None, heldUntil=None)
         self.assertEqual(["MISSING_HOLD"], reasons(self.bank[1:]))
 
+    def test_only_confirmed_undispatched_cancellation_can_lack_a_hold(self):
+        fence = {"key": "cashback:o1", "created": "2026-12-18T22:03:00Z"}
+        cancelled = dict(self.sagas[0], status="FAILED", decision="CANCELLED", debit=None,
+                         holdStatus=None, heldUntil=None, holdValid=False, unsubmitted=True, fence=fence)
+
+        def report(order, receipts=()):
+            return compare("bank-b", "UTC", self.cutoff, [order], receipts)
+
+        clean = report(cancelled)
+        self.assertEqual([], clean["issues"])
+        self.assertEqual("o1", clean["settled"][0]["order"])
+        self.assertEqual(fence, clean["settled"][0]["fence"])
+        self.assertEqual(0, clean["totals"][0]["debitedPoints"])
+        for change in ({"fence": None}, {"fence": dict(fence, key="cashback:o2")},
+                       {"fence": dict(fence, created="2026-12-18T21:59:59Z")},
+                       {"fence": dict(fence, created="2026-12-19T01:00:00Z")},
+                       {"unsubmitted": False}, {"debit": 20}, {"status": "RESERVED"},
+                       {"decision": "PAID"}, {"decision": None}, {"holdValid": True},
+                       {"holdStatus": "RELEASED", "holdValid": True, "heldUntil": self.cutoff}):
+            with self.subTest(change=change):
+                self.assertTrue(report({**cancelled, **change})["issues"])
+        for status in ("PAID", "DECLINED", "PENDING"):
+            self.assertTrue(report(cancelled, [dict(self.bank[0], status=status)])["issues"])
+
     def test_latest_open_observation_prevents_closing_from_stale_clean_snapshot(self):
         clean = compare("bank-b", "UTC", self.cutoff, self.sagas, self.bank)
         self.sagas[0]["debit"] = 1

@@ -140,8 +140,7 @@ public class EarnSourceRegistry {
                 .orElseThrow(() -> EarningException.badRequest("EARN_SOURCE_UNKNOWN",
                         "earnSourceId " + earnSourceId + " is not in the catalogue"));
 
-        boolean policy = dslJson.path("dslVersion").asInt() == 2;
-        if (policy) {
+        if (dslJson.path("dslVersion").asInt() == 2) {
             try {
                 dslJson = settings.resolve(programId, campaignId, dslJson);
                 var spec = PolicyCodec.read(dslJson.toString());
@@ -153,10 +152,8 @@ public class EarnSourceRegistry {
             } catch (IllegalArgumentException ex) {
                 throw EarningException.badRequest("DSL_INVALID", ex.getMessage());
             }
-        }
-        List<String> errors = policy ? List.of() : validator.validate(dslJson);
-        if (!errors.isEmpty()) {
-            throw EarningException.badRequest("DSL_INVALID", "DSL failed schema validation: " + errors);
+        } else {
+            validateLegacy(dslJson);
         }
 
         EarningRule rule = rules.save(EarningRule.draft(
@@ -164,6 +161,12 @@ public class EarnSourceRegistry {
         audit.record(actor, "RuleCreated", "earning_rule", String.valueOf(rule.getRuleId()),
                 null, dslJson.toString());
         return rule;
+    }
+
+    private void validateLegacy(JsonNode dslJson) {
+        var errors = validator.validate(dslJson);
+        if (!errors.isEmpty())
+            throw EarningException.badRequest("DSL_INVALID", "DSL failed schema validation: " + errors);
     }
 
     @Transactional
@@ -196,7 +199,9 @@ public class EarnSourceRegistry {
                     }
                     rule.recordActivation(requestId);
                 }
-                if (PolicyCodec.isPolicy(rule.getDslJson())) release(rule, requestId);
+                var dsl = PolicyCodec.tree(rule.getDslJson());
+                if (dsl.path("dslVersion").asInt() == 2) release(rule, requestId);
+                else validateLegacy(dsl);
                 rule.activate();
             }
             case ARCHIVED -> {

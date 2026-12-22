@@ -29,6 +29,7 @@ public class AuditLogWriter {
     @Transactional(propagation = Propagation.MANDATORY)
     public void record(String actor, String action, String entityType, String entityId,
                        String beforeJson, String afterJson) {
+        audit.lockForAppend();
         String prevHash = audit.findTopByOrderByAuditIdDesc()
                 .map(EarningAuditLog::getRowHash)
                 .orElse("");

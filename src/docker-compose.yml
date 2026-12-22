@@ -47,10 +47,14 @@ services:
 
   kafka:
     image: apache/kafka:3.9.0
+    volumes:
+      - kafka-data:/var/lib/kafka/data
     ports:
       # Containers reach the broker at kafka:9092 (INTERNAL); host tools use localhost:29092 (EXTERNAL).
       - "29092:29092"
     environment:
+      CLUSTER_ID: "TAhAM_KaQ1-l7d9w7FzssQ"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
@@ -226,6 +230,7 @@ services:
 
 volumes:
   pgdata:
+  kafka-data:
   workflow-data:
 
 networks:

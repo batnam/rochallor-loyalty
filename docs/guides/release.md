@@ -36,7 +36,7 @@ for port in 8081 8082 8083 8084 8085 8090 8091; do
 done
 ```
 
-Expect seven `UP` results. Also check for healthy `workflow-db` and `rochallor-engine` services and `workflow-init` in `Exited (0)`. The log should confirm `loyalty-rule` v1 and v2 plus `loyalty-voucher` v1. Engine v1.3.1 is pulled from GHCR by digest. The Java worker SDK 1.1.2 is included in Redemption. No Engine source is required.
+Use `docker compose up -d` and check readiness per service. A project-wide `--wait` can report failure when the one-shot `workflow-init` container exits successfully. Expect seven `UP` results. Also check for healthy `workflow-db` and `rochallor-engine` services and `workflow-init` in `Exited (0)`. The log should confirm `loyalty-rule` v1 and v2 plus `loyalty-voucher` v1. Engine v1.3.1 is pulled from GHCR by digest. The Java worker SDK 1.1.2 is included in Redemption. No Engine source is required.
 
 Use [Deploy and operate Rochallor Engine](https://batnam.github.io/rochallor-loyalty/guides/workflow-engine.html) to inspect the private endpoint, recheck definitions or diagnose a pending settlement. On failure inspect `docker compose logs --tail 80` in a private terminal. The base stack uses a single seeded Program. A bank IAM service, Payment Hub, partner voucher service and private module runner require separate setup.
 
@@ -44,13 +44,20 @@ Follow [Run your first points transaction](https://batnam.github.io/rochallor-lo
 
 ## Stop and recover
 
-Run `docker compose down` from the extracted directory. Keep both named volumes if you want to resume. The release uses a version-specific project name. A new version starts with separate storage by default. For an upgrade, rehearse migrations and restore on a copy, preserve event and payout identifiers and reconcile pending orders before switching intake. See the [maintainer guide](https://batnam.github.io/rochallor-loyalty/guides/maintainer.html).
+Run `docker compose down` from the extracted directory. Keep the PostgreSQL, workflow and Kafka data volumes to resume. Avoid `down -v`. The release uses a version-specific project name. A new version starts with separate storage by default. For an upgrade, rehearse migrations and restore on a copy, preserve event and payout identifiers and reconcile pending orders before switching intake. See the [maintainer guide](https://batnam.github.io/rochallor-loyalty/guides/maintainer.html).
 
 ### Replacing an earlier installation
 
 Extract the release into an empty directory. If an earlier build used the same Compose project name, Docker may reuse its volumes. Record the current project and volume names before starting the new stack. Use a separate project and free ports for a clean trial.
 
+Before removing a broker container that used `/tmp/kafka-logs`, pause traffic and preserve
+its logs, KRaft metadata, cluster identity and consumer offsets. Rehearse recovery on a copy.
+A new volume at `/var/lib/kafka/data` starts empty. The Compose cluster ID is for a fresh lab.
+Verify message and offset continuity before allowing producers and consumers to resume.
+
 Before switching deployments, pause new orders and approvals. Back up the four application databases, any existing Engine state and broker positions. Rehearse the migration on a copy. Redemption V9 links new third-party voucher orders to Engine. Older orders keep their original handling. Keep compatible workers running until every linked case has settled or been reconciled. Review the [upgrade and recovery steps](https://batnam.github.io/rochallor-loyalty/guides/workflow-engine.html#upgrade-restart-and-rollback).
+
+Drain older Core writers and outstanding reserve calls. Deploy Core V28 everywhere before installing Redemption V12. Preserve cashback fences across restores and check requeued orders against payout records. Install Campaign V5 before resuming drawing entries. Follow the [upgrade reconciliation checklist](https://batnam.github.io/rochallor-loyalty/guides/consistency.html) before reopening writes.
 
 ## Publish a new version
 

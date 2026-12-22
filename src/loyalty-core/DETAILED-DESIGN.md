@@ -74,7 +74,7 @@ Defined fully in [`CONTEXT.md`](../../docs/domain-context.md); the ones you must
   `sourceRef`, `entryType` ∈ {`Earned`,`Redeemed`,`Expired`,`Reversed`,`Adjusted`}.
 - **Redeemable / Qualifying Balance** — `SUM(redeemable_delta)` / windowed `SUM(qualifying_delta)`;
   denormalized onto `member`.
-- **Reservation** — short-lived hold; `Effective Redeemable Balance = redeemable_balance − SUM(active HELD)`.
+- **Reservation** — holds specific points until commit, release or timeout.
 - **Point Cohort** — per-`Earned`-entry FIFO consumption tracker carrying `expires_at`.
 - **Tier** — a *projection*, recomputed when Qualifying Balance moves; never an aggregate.
 
@@ -91,7 +91,7 @@ The table summarizes the posting path. The [data catalogue](../../docs/supportin
 | Balance Projection | `projection` | `member` (balances) |
 | Tier Projection | `projection` | `member` (tier) |
 | Ledger Service (Write) | `ledger` | `point_ledger` |
-| Reservation Manager | `reservation` | `point_reservation` |
+| Reservation Manager | `reservation` | `point_reservation`, `reservation_cohort` |
 | Cohort Projection | `cohort` | `point_cohort` |
 | Approval Request Store | `approval` | `approval_request` |
 | Expiry Conversions | `approval` | `expiry_conversion`, approved cohort due dates |
@@ -151,9 +151,10 @@ response, `GET /reservations/cashback/{orderId}` finds the original hold. A prot
 Commit or release requires the matching order. The ordinary reservation path below still
 applies to voucher expiry.
 
-`loyalty-redemption`'s Saga. The reserve gate checks the **Effective** balance; the HELD hold does
-**not** mutate `redeemable_balance` (per [`CONTEXT.md` "Reservation"](../../docs/domain-context.md)). Only
-`commit` writes the `Redeemed` entry and consumes cohorts FIFO.
+Reserve checks the [effective balance](../../docs/domain-context.md) under the Member lock.
+It uses a single cutoff for the balance check, FIFO allocation and TTL. The allocation fixes
+the source of each hold. A later credit cannot replace points funded by an adjustment
+or clawed back from the original grant. The posted balance changes on settlement or expiry.
 
 ```mermaid
 sequenceDiagram
@@ -163,25 +164,28 @@ sequenceDiagram
     participant db as core RDS
     Note over redm,db: reserve
     redm->>rm: POST /reservations {points} (Idempotency-Key)
-    rm->>db: effective = redeemable_balance − SUM(active HELD)
+    rm->>db: Member FOR UPDATE, deduct active holds and unreserved due points
     rm->>db: if effective less than points → 409 BALANCE_INSUFFICIENT
-    rm->>db: INSERT point_reservation (HELD, held_until = now +<br/>ttl)
+    rm->>db: INSERT point_reservation and FIFO allocations
     Note over redm,db: commit
     redm->>rm: POST /reservations/{id}/commit {externalRef}
-    rm->>db: reservation FOR UPDATE, HELD? (COMMITTED →<br/>idempotent return)
+    rm->>db: Lock reservation and Member, then check TTL
     rm->>svc: appendRedeemed(points, sourceRef = reservation-{id})
-    svc->>db: INSERT Redeemed (0, −points) + UPDATE balance +<br/>consume cohorts FIFO
+    svc->>db: INSERT Redeemed (0, −points) + UPDATE balance +<br/>consume allocated amounts
     rm->>db: UPDATE reservation = COMMITTED, external_ref
     rm->>db: enqueue loyalty.ledger.v1
     Note over redm,db: release (failure / TTL)
     redm->>rm: POST /reservations/{id}/release
-    rm->>db: UPDATE reservation = RELEASED (no Ledger entry,<br/>balance never moved)
+    rm->>db: Lock reservation and Member, release and post any due expiry
 ```
 
 ### 5.3 Member lifecycle — `loyalty.member.lifecycle.v1` → close
 
 Bridge translates v1 or v2 closure ingress to `loyalty.member.lifecycle.v1`. Core closes
 the customer's memberships and retains historical intervals, including late closures.
+When a closure overlaps a posted award, either arrival order creates a single `CLOSURE_REVIEW`.
+A linked `ADJUSTMENT` needs a maker and an independent checker. Before posting, Core locks
+the Member and rechecks the award against refunds and expiry.
 The identity service must submit fresh evidence at `POST /members/reverification` before
 a new opt-in. Verification alone leaves the membership closed. On return, Core locks
 the member, processes due expiry and recomputes the tier before reporting the balance.
@@ -199,8 +203,10 @@ sequenceDiagram
 
 ### 5.4 Expiry (scheduled) — unconsumed cohorts → `Expired` entries
 
-Nightly, ShedLock so one pod runs; each Program processed under a `pg_try_advisory_xact_lock(programId)`.
-Each expired-but-unconsumed cohort yields one `Expired(−N,−N)` entry, idempotency-keyed by cohort id.
+The nightly job takes a per-program advisory lock. Each posting expires only the
+unprotected remainder and its remaining qualifying amount. A later release may expire
+more points. The source reference includes the cohort ID and, for a partial follow-up,
+the amount already expired.
 
 ```mermaid
 sequenceDiagram
@@ -217,15 +223,16 @@ sequenceDiagram
         alt lock held elsewhere
             proc-->>job: 0 (skip this Program)
         end
-        proc->>db: SELECT cohort WHERE expires_at less than now<br/>ORDER BY earned_at ASC
-        loop each unconsumed expired cohort
-            proc->>db: cohort.expire(remaining)
-            proc->>svc: appendExpired(memberId, programId, remaining,<br/>sourceRef = 'expiry-cohort-{id}')
-            svc->>db: find (sourceRef, Expired) — replay? skip
-            svc->>db: Member FOR UPDATE, INSERT Expired(-N,-N),<br/>UPDATE balance, recompute tier,<br/>enqueue loyalty.ledger.v1
+        proc->>db: Select Member IDs with due cohorts or conversions
+        loop each Member by ID
+            proc->>db: Lock Member and apply due conversions
+            loop each due cohort with free points
+                proc->>db: Expire the unprotected amount
+                proc->>svc: appendExpired with qualifying and redeemable deltas
+                svc->>db: Check replay, post entry, update projections and outbox
+            end
         end
     end
-    Note right of svc: One Expired entry per cohort,<br/>idempotency-keyed by cohort id. Same<br/>single-transaction shape as Earn (§5.1).
 ```
 
 ### 5.5 Reservation TTL sweep (scheduled) — stale HELD → RELEASED
@@ -245,7 +252,7 @@ sequenceDiagram
         sweep->>rm: release(reservationId, 'TTL_EXPIRED')
         rm->>db: reservation FOR UPDATE
         alt still HELD
-            rm->>db: UPDATE reservation = RELEASED<br/>(no Ledger entry, balance never moved)
+            rm->>db: Lock Member, release and post any due expiry
         else committed / released in the race
             rm-->>sweep: CoreException → skip
         end
@@ -327,7 +334,8 @@ V14–V15 track each program's grant, pending refund and sources without targets
 captures approval target versions. V17–V19 cover enrollment cutoffs, recovery
 shortfalls and partial receipts. V20–V22 add fact upgrade approvals, expiry
 conversions and evidence for returning customers. V23–V25 persist the submission key,
-reviewed requirements and rule workflow case alongside its program route. The authoritative definitions are the Flyway scripts
+reviewed requirements and rule workflow case alongside its program route. V26 persists FIFO
+allocations and V27 adds closure receipts and review links. The authoritative definitions are the Flyway scripts
 in `src/main/resources/db/migration`.
 
 Refunds use cumulative fractions of posted grants after caps. Apply only the difference
@@ -375,9 +383,8 @@ See [`README.md`](../../docs/services/loyalty-core.md). `./gradlew test` runs th
 
 ## 11. FAQ — the day-one questions
 
-- **Why doesn't reserve decrement the balance?** A HELD reservation is a hold, not a spend — the
-  glossary defines Effective balance as `balance − active holds`. Only `commit` spends. (The internal
-  OpenAPI prose that says reserve "decrements the projection" is superseded by the glossary + L3 sequence.)
+- **Why doesn't reserve decrement the balance?** The Ledger records completed movements.
+  Effective balance subtracts active holds and any unreserved points due for expiry.
 - **Where does program configuration come from?** Core owns the registry, tiers, terms,
   calendar and expiry. Profiles validate the registry. Changes need a migration.
 - **Can balance go negative?** Yes — a clawback can drive it below zero; the Member can't redeem until

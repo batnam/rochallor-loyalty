@@ -1,0 +1,10 @@
+# Render a separate file per service. Replace markers with Java properties-escaped values.
+security.protocol=SSL
+ssl.endpoint.identification.algorithm=https
+ssl.truststore.type=PKCS12
+ssl.truststore.location=/run/secrets/kafka/broker-ca.p12
+ssl.truststore.password=<broker-truststore-password>
+ssl.keystore.type=PKCS12
+ssl.keystore.location=/run/secrets/kafka/client.p12
+ssl.keystore.password=<client-keystore-password>
+ssl.key.password=<client-key-password>

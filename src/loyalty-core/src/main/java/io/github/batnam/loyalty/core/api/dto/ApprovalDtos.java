@@ -16,14 +16,19 @@ public final class ApprovalDtos {
                          @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
                          Long upgradeId,
                          @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-                         Long cohortId) {
+                         Long cohortId,
+                         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                         Long earnedEntryId,
+                         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                         Long closureReviewId) {
     }
 
     public record CreateApprovalRequest(String type, Change payload,
                                         Long memberId, Long programId, Long qualifyingDelta,
                                         Long redeemableDelta, String reason) {
         public Change change() {
-            return payload != null ? payload : new Change(memberId, programId, qualifyingDelta, redeemableDelta, reason, null, null, null, null);
+            return payload != null ? payload : new Change(memberId, programId, qualifyingDelta, redeemableDelta, reason,
+                    null, null, null, null, null, null);
         }
     }
 
@@ -46,9 +51,11 @@ public final class ApprovalDtos {
                             "RULE_ACTIVATION".equals(a.getRequestType()) ? a.getTargetId() : null,
                             "REWARD_CHANGE".equals(a.getRequestType()) ? a.getTargetId() : null,
                             "FACT_UPGRADE".equals(a.getRequestType()) ? a.getTargetId() : null,
-                            "EXPIRY_CHANGE".equals(a.getRequestType()) ? a.getTargetId() : null),
+                            "EXPIRY_CHANGE".equals(a.getRequestType()) ? a.getTargetId() : null,
+                            "CLOSURE_REVIEW".equals(a.getRequestType()) ? a.getTargetId() : null,
+                            a.getClosureReviewId()),
                     a.getRequestedBy(), a.getStatus() == ApprovalStatus.APPLIED
-                            ? (a.getTargetId() == null ? a.getLedgerEntryId() : a.getTargetId()) : null,
+                            ? (a.getLedgerEntryId() != null ? a.getLedgerEntryId() : a.getTargetId()) : null,
                     a.getCreatedAt(),
                     a.getStatus() == ApprovalStatus.APPLIED ? a.getUpdatedAt() : null, a.getRequirements());
         }

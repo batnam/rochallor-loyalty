@@ -61,7 +61,8 @@ of caps. Validated at save (`DslValidator`, networknt) and evaluated by a **pure
 
 **Predicate operators** (per field, implicit AND; non-wildcard on an absent field never matches):
 `eq` (shorthand: a bare value), `ne`, `in`, `nin`, `gt`, `gte`, `lt`, `lte`, `between [low,high]`, and
-`"*"` wildcard (the catch-all / else row). Numbers coerce to `double` for comparison.
+`"*"` wildcard (the catch-all / else row). Both `ne` and `nin` require a value and
+reject null, empty and whitespace-only fields. Numeric comparisons use decimal values.
 
 **Earn formulas:** `RATE` = `round(amount / perAmount) × points` (amount from the payload `amount`
 field); `FIXED` = flat `points`. `balances` routes the delta to `qualifying` / `redeemable` / both
@@ -73,6 +74,9 @@ field); `FIXED` = flat `points`. `balances` routes the delta to `qualifying` / `
 3. route the points to the row's balance(s);
 4. `hitPolicy`: FIRST stops at the first match, COLLECT sums all matches;
 5. clamp each balance to `caps.perEventMax`.
+
+Each numeric v1 cap must be an integer from 0 through 2,147,483,647. A null
+`perMemberPerRule` means unlimited. Saving a rule, activating an older draft and parsing a stored rule all enforce this range.
 
 > **perEventMax simplification (v1):** the schema calls it "max points from a single event". With the
 > common `balances:[qualifying,redeemable]` this equals clamping the award; when a rule splits balances
@@ -86,6 +90,10 @@ In [DSL v2](../../docs/dsl/business-policies.md), `PolicyEvaluator` evaluates ty
 facts, resolves competing benefits and allocates limited capacity. An approved successor
 preserves the cap epoch unless a reset was approved. Shadow mode records a comparison
 and leaves active v1 rules responsible for actual postings.
+
+`PolicyFacts` derives `hour` and `dayOfWeek` from `occurredAt` in the bank time zone
+for live policies and historical v1 events. A raw event cannot establish historical
+membership. Simulations retain the evidence from saved v2 decisions.
 
 `PolicyFacts` resolves observations for retries and historical simulations. It keeps a saved
 value when the fact definition still matches and the current Program grant, type, unit and
@@ -158,12 +166,14 @@ Store the target list, member multipliers, rule definitions and source caps.
 For each target commit cap use and pending grants together, call Core outside the local
 transaction, then record the acknowledgement in a separate transaction.
 
-On a `PLANNED` retry, `RuleEngine` reads the frozen list and per-program keys under
-the event lock. `TargetSnapshot` keeps the full ordered list for Core, skips confirmed
-programs and identifies saved final requests to resend. Only unresolved targets can
-require membership history or an enrollment check. Recheck the key after that lookup
-under the event lock in case another worker has prepared the grants. A zero-point
-receipt completes an eligible target. Only an entirely excluded set uses `no-targets`.
+On a `PLANNED` retry, `RuleEngine` reads the ordered targets while `PolicyDelivery`
+reads the per-program receipts under the same event lock. Only unresolved targets
+can require membership history or an enrollment check. Recheck the key after that
+lookup under the event lock in case another worker has prepared the grants.
+`PolicyDelivery` skips confirmed receipts and uses the same send and acknowledgement
+path for first delivery, replay and scheduled retry. The original Unicode `eventId`
+travels in the JSON body. A zero-point receipt completes an eligible target.
+Only an entirely excluded set uses `no-targets`.
 
 ## 4. Authoring & dry-run
 

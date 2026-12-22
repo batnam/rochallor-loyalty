@@ -50,6 +50,8 @@ public class JpaRewards implements Rewards {
     @Override
     @Transactional
     public void restoreInventory(long rewardId) {
+        // Serialise with activation of a first inventory limit on a previously unlimited reward.
+        rewards.findByRewardId(rewardId).orElseThrow();
         if (inventory.existsById(rewardId)) {
             inventory.restore(rewardId);
         }

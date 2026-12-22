@@ -7,6 +7,7 @@ import io.github.batnam.loyalty.core.domain.port.Reservations;
 import io.github.batnam.loyalty.core.domain.reservation.Reservation;
 import io.github.batnam.loyalty.core.error.CoreException;
 import io.github.batnam.loyalty.core.event.LedgerEvent;
+import io.github.batnam.loyalty.core.job.ProgramExpiryProcessor;
 import io.github.batnam.loyalty.core.ledger.AppendResult;
 import io.github.batnam.loyalty.core.ledger.EntryType;
 import io.github.batnam.loyalty.core.ledger.LedgerService;
@@ -24,6 +25,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Reservation Manager — orchestrates the two-phase redemption flow (CONTEXT.md "Redemption",
@@ -33,7 +35,7 @@ import java.util.Objects;
  *
  * <p><b>Balance model</b> (CONTEXT.md "Reservation"): a HELD reservation does <i>not</i> mutate
  * {@code member.redeemable_balance}. The reserve gate checks the <i>Effective</i> balance
- * ({@code redeemable_balance − SUM(active HELD)}) under the Member lock; only {@code commit()} writes
+ * under the Member lock and pins eligible cohorts in FIFO order. Only {@code commit()} writes
  * the {@code Redeemed} Ledger entry that decrements the balance.
  */
 @Service
@@ -45,6 +47,7 @@ public class ReservationManager {
     private final MemberRepository members;
     private final ProgramRepository programs;
     private final LedgerService ledger;
+    private final ProgramExpiryProcessor expiry;
     private final OutboxRelay outbox;
     private final int defaultTtlSeconds;
     private final int tcsGraceDays;
@@ -52,7 +55,8 @@ public class ReservationManager {
 
     public ReservationManager(Reservations reservations, MemberRepository members,
                               ProgramRepository programs, LedgerService ledger, OutboxRelay outbox,
-                              CoreProperties props) {
+                              CoreProperties props, ProgramExpiryProcessor expiry) {
+        this.expiry = expiry;
         this.reservations = reservations;
         this.members = members;
         this.programs = programs;
@@ -74,16 +78,35 @@ public class ReservationManager {
     @Transactional
     public Reservation reserveCashback(long memberId, long customerId, long programId, long points,
                                        Long rewardId, Integer ttlSeconds, String orderId) {
+        return reserve(memberId, programId, points, rewardId, ttlSeconds, cashbackKey(orderId), customerId);
+    }
+
+    private static String cashbackKey(String orderId) {
         if (orderId == null || orderId.isBlank() || orderId.length() > 119) {
             throw CoreException.badRequest("INVALID_ORDER", "cashback order ID required");
         }
-        return reserve(memberId, programId, points, rewardId, ttlSeconds, "cashback:" + orderId, customerId);
+        return "cashback:" + orderId;
+    }
+
+    /** A missing hold is final only after the same order can no longer be reserved. */
+    @Transactional
+    public Optional<Reservation> fenceCashback(String orderId) {
+        String key = cashbackKey(orderId);
+        reservations.lockCashbackOrder(key);
+        var existing = reservations.findByIdempotencyKey(key);
+        if (existing.isEmpty()) reservations.fence(key);
+        return existing;
     }
 
     private Reservation reserve(long memberId, long programId, long points, Long rewardId,
                                 Integer ttlSeconds, String idempotencyKey, Long customerId) {
         if (points <= 0 || (ttlSeconds != null && ttlSeconds <= 0)) {
             throw CoreException.badRequest("INVALID_RESERVATION", "points and TTL must be positive");
+        }
+        if (idempotencyKey != null && idempotencyKey.startsWith("cashback:")) {
+            reservations.lockCashbackOrder(idempotencyKey);
+            if (reservations.isFenced(idempotencyKey))
+                throw CoreException.conflict("CASHBACK_FENCED", "cashback was cancelled before reservation");
         }
         // Serialise same-member retries before checking the key or computing available points.
         Member member = members.findByIdForUpdate(memberId)
@@ -111,25 +134,26 @@ public class ReservationManager {
         // cannot redeem — in grace (earn still allowed) and after the window both forbid redeem.
         Program program = programs.findById(programId)
                 .orElseThrow(() -> CoreException.notFound("PROGRAM_NOT_FOUND", "unknown programId=" + programId));
+        Instant now = Instant.now();
         if (TcsGracePolicy.redeemBlocked(member.getTcsVersionAccepted(), program.getCurrentTcsVersion(),
-                program.getTcsVersionEffectiveAt(), Instant.now(), tcsGraceDays)) {
+                program.getTcsVersionEffectiveAt(), now, tcsGraceDays)) {
             throw CoreException.conflict("TCS_REACCEPTANCE_REQUIRED",
                     "member must re-accept T&Cs version " + program.getCurrentTcsVersion()
                             + " before redeeming");
         }
 
-        long heldTotal = reservations.sumActiveHeld(memberId, Instant.now());
-        if (!RedeemableBalance.canRedeem(member.getRedeemableBalance(), heldTotal, points)) {
+        long unavailable = reservations.unavailablePoints(memberId, now);
+        if (!RedeemableBalance.canRedeem(member.getRedeemableBalance(), unavailable, points)) {
             throw CoreException.conflict("BALANCE_INSUFFICIENT",
                     "effective balance "
-                            + RedeemableBalance.effective(member.getRedeemableBalance(), heldTotal)
+                            + RedeemableBalance.effective(member.getRedeemableBalance(), unavailable)
                             + " < requested " + points);
         }
 
         long ttl = ttlSeconds != null ? ttlSeconds : defaultTtlSeconds;
-        Instant heldUntil = Instant.now().plus(ttl, ChronoUnit.SECONDS);
+        Instant heldUntil = now.plus(ttl, ChronoUnit.SECONDS);
         Reservation r = reservations.save(
-                Reservation.hold(memberId, programId, points, rewardId, idempotencyKey, heldUntil));
+                Reservation.hold(memberId, programId, points, rewardId, idempotencyKey, heldUntil, now));
         if (customerId != null) {
             r.protectCashback();
             r = reservations.save(r);
@@ -174,6 +198,7 @@ public class ReservationManager {
         if (!r.isHeld() && !r.isReconciling()) {
             throw CoreException.conflict("RESERVATION_NOT_HELD", "status=" + r.status());
         }
+        members.findByIdForUpdate(r.memberId()).orElseThrow();
         if (r.isHeld() && !r.heldUntil().isAfter(Instant.now())) {
             throw CoreException.conflict("RESERVATION_EXPIRED", "reservation expired before commit");
         }
@@ -181,7 +206,7 @@ public class ReservationManager {
             throw CoreException.badRequest("INVALID_TIER_BOOST", "qualifyingDelta must be positive");
         }
         AppendResult redeemed = ledger.appendRedeemed(
-                r.memberId(), r.programId(), r.points(), "reservation-" + reservationId, r.createdAt());
+                r.memberId(), r.programId(), r.points(), "reservation-" + reservationId, reservations.allocations(reservationId));
         if (qualifyingDelta != null) {
             ledger.appendEarn(r.memberId(), r.programId(), "tierboost-reservation-" + reservationId,
                     qualifyingDelta, 0, "TIER_BOOST", null, Instant.now());
@@ -197,7 +222,7 @@ public class ReservationManager {
         return new CommitResult(r, redeemed.entry().entryId());
     }
 
-    /** Phase 2b — release: restore the hold, no Ledger entry. Idempotent. Also used by the TTL Sweeper. */
+    /** Phase 2b — release the hold and expire any points now due. Idempotent. Also used by the TTL Sweeper. */
     @Transactional
     public Reservation release(long reservationId, String reason) {
         return release(reservationId, reason, null);
@@ -221,8 +246,10 @@ public class ReservationManager {
         if (!r.isHeld() && !r.isReconciling()) {
             throw CoreException.conflict("RESERVATION_NOT_HELD", "status=" + r.status());
         }
+        members.findByIdForUpdate(r.memberId()).orElseThrow();
         r.release();
         reservations.save(r);
+        expiry.expireForMember(r.programId(), r.memberId(), Instant.now());
         outbox.enqueue("ledger", "loyalty.ledger.ReservationReleased", ledgerTopic,
                 String.valueOf(r.memberId()),
                 LedgerEvent.of("ReservationReleased", r.memberId(), r.programId(), reservationId,

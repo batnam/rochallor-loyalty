@@ -12,6 +12,7 @@ import io.github.batnam.loyalty.core.program.ProgramConfigService;
 import io.github.batnam.loyalty.core.program.QualifyingWindow;
 import io.github.batnam.loyalty.core.program.Tier;
 import io.github.batnam.loyalty.core.reservation.ReservationRepository;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -27,7 +28,7 @@ import java.util.List;
  * lookup {@code loyalty-earning} uses to resolve a customer-scoped EarnEvent to a memberId.
  */
 @RestController
-@Transactional(readOnly = true)
+@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
 public class ProjectionController {
 
     private final MemberRepository members;
@@ -61,7 +62,7 @@ public class ProjectionController {
         long qualifying = window.windowedQualifying(m.getMemberId(), m.getProgramId(),
                 program.getQualifyingMetric(), m.getQualifyingBalance(), now);
         long effective = RedeemableBalance.effective(m.getRedeemableBalance(),
-                reservations.sumActiveHeld(m.getMemberId(), now));
+                reservations.unavailablePoints(m.getMemberId(), now));
         Tier current = null;
         Tier next = null;
         for (Tier t : programConfig.tierLadder(m.getProgramId())) {
@@ -75,7 +76,7 @@ public class ProjectionController {
         float progress = next == null ? 100 : Math.max(0, 100f * (qualifying - floor)
                 / Math.max(1, next.getQualifyingThreshold() - floor));
         boolean eligible = m.getStatus() == MemberStatus.ACTIVE && m.getTcsVersionAccepted() != null
-                && m.getTcsVersionAccepted() >= program.getCurrentTcsVersion();
+                && m.getTcsVersionAccepted() == program.getCurrentTcsVersion();
         return new MemberProjectionResponse(m.getMemberId(), m.getProgramId(), program.getProgramCode(),
                 m.getRedeemableBalance(), effective, qualifying, current == null ? null : current.getTierCode(),
                 current == null ? null : current.getOrdinal(), m.getStatus(), m.getTcsVersionAccepted(), eligible ? "ELIGIBLE" : "INELIGIBLE",

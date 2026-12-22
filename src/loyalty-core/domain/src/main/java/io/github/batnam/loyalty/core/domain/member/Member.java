@@ -17,6 +17,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * The Member aggregate root of the points-posting boundary (CONTEXT.md "Aggregate Root", "Member").
@@ -139,6 +140,16 @@ public final class Member {
     public void appendAdjusted(long qualifyingDelta, long redeemableDelta, String reason,
                                Long approvalRequestId, String sourceRef, Instant occurredAt,
                                TierLadder ladder) {
+        appendAdjusted(qualifyingDelta, redeemableDelta, reason, approvalRequestId, sourceRef, occurredAt, ladder, null);
+    }
+
+    public void appendAdjusted(long qualifyingDelta, long redeemableDelta, String reason,
+                               Long approvalRequestId, String sourceRef, Instant occurredAt,
+                               TierLadder ladder, Long originalCohortId) {
+        if (originalCohortId != null && redeemableDelta < 0) {
+            long debit = Math.negateExact(redeemableDelta);
+            consume(debit, occurredAt, Map.of(originalCohortId, debit));
+        }
         this.redeemableBalance = Math.addExact(this.redeemableBalance, redeemableDelta);
         this.qualifyingBalance = Math.addExact(this.qualifyingBalance, qualifyingDelta);
         if (qualifyingDelta != 0) {
@@ -151,29 +162,14 @@ public final class Member {
                 sourceRef, occurredAt));
     }
 
-    /**
-     * Post a {@code Redeemed} entry on reservation commit. Decrements the spendable balance and
-     * consumes the Member's oldest unexpired cohorts FIFO (CONTEXT.md "Expiry"); the Qualifying
-     * Balance and Tier are untouched. If cohorts are exhausted (e.g. from a prior negative balance),
-     * the remainder simply isn't tracked against a cohort — the Ledger stays the source of truth.
-     */
+    /** Direct consumption uses live FIFO. A reservation instead supplies its exact FIFO allocation. */
     public void appendRedeemed(long points, String sourceRef, Instant now) {
-        appendRedeemed(points, sourceRef, now, now);
+        appendRedeemed(points, sourceRef, now, null);
     }
 
-    public void appendRedeemed(long points, String sourceRef, Instant now, Instant heldAt) {
+    public void appendRedeemed(long points, String sourceRef, Instant now, Map<Long, Long> allocation) {
         this.redeemableBalance = Math.subtractExact(this.redeemableBalance, points);
-
-        long remaining = points;
-        for (OpenCohort c : openCohorts) {            // oldest-first
-            if (remaining <= 0) break;
-            if (c.expiresAt().isBefore(heldAt)) continue;
-            long take = Math.min(remaining, c.remaining());
-            if (take <= 0) continue;
-            c.consume(take);
-            touchedCohorts.add(c);
-            remaining -= take;
-        }
+        consume(points, now, allocation);
 
         pendingEntries.add(new NewLedgerEntry(EntryType.Redeemed, 0, -points,
                 sourceRef, null, null, null, null, now));
@@ -204,23 +200,28 @@ public final class Member {
             this.currentTierCode = ladder.tierFor(this.qualifyingBalance).orElse(null);
         }
 
-        long remaining = origRedeemableDelta;
-        for (OpenCohort c : openCohorts) {            // oldest-first
-            if (remaining <= 0) break;
-            if (originalCohortId != null ? c.cohortId() != originalCohortId : c.expiresAt().isBefore(occurredAt)) {
-                continue;
-            }
-            long take = Math.min(remaining, c.remaining());
-            if (take <= 0) continue;
-            c.consume(take);
-            touchedCohorts.add(c);
-            remaining -= take;
-        }
+        consume(origRedeemableDelta, occurredAt, originalCohortId == null ? null
+                : Map.of(originalCohortId, origRedeemableDelta));
 
         pendingEntries.add(new NewLedgerEntry(EntryType.Reversed, -origQualifyingDelta, -origRedeemableDelta,
                 sourceRef, "payment reversal", null, null, null, occurredAt));
         recordedEvents.add(new PointsReversed(memberId, programId, -origQualifyingDelta, -origRedeemableDelta,
                 sourceRef, occurredAt));
+    }
+
+    // A refund can exhaust a pinned source. Its shortfall stays on the ledger, never on another cohort.
+    private void consume(long remaining, Instant at, Map<Long, Long> allocation) {
+        for (OpenCohort c : openCohorts) {
+            if (remaining <= 0) break;
+            long eligible = allocation == null
+                    ? (c.expiresAt().isAfter(at) ? c.remaining() : 0)
+                    : allocation.getOrDefault(c.cohortId(), 0L);
+            long take = Math.min(remaining, Math.min(eligible, c.remaining()));
+            if (take <= 0) continue;
+            c.consume(take);
+            touchedCohorts.add(c);
+            remaining -= take;
+        }
     }
 
     public long memberId() { return memberId; }

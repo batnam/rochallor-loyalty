@@ -13,7 +13,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class PointReservationTest {
 
     private static PointReservation held() {
-        return PointReservation.hold(10L, 1L, 500, 99L, "idem-1", Instant.EPOCH.plusSeconds(900));
+        return PointReservation.hold(10L, 1L, 500, 99L, "idem-1", Instant.EPOCH.plusSeconds(900), Instant.EPOCH);
     }
 
     @Test

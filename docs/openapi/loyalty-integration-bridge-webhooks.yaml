@@ -66,9 +66,11 @@ paths:
                   status: "FAILED"
       responses:
         '202':
-          description: Accepted — translated and queued to `loyalty.fulfillment.resume.v1`. Body empty.
+          description: Kafka acknowledged the event on `loyalty.fulfillment.resume.v1`. Body empty.
+        '503':
+          description: Delivery is uncertain. Retry the same outcome with a fresh timestamp and signature.
         '400':
-          description: Malformed JSON, missing `jobHandle`, or `status` not in `{READY, FAILED}`.
+          description: Malformed JSON, oversized reference or voucher code, missing `jobHandle`, or `status` not in `{READY, FAILED}`.
         '401':
           description: Missing/invalid `X-Signature`, or `X-Timestamp` outside the replay window.
 
@@ -105,6 +107,7 @@ components:
       properties:
         jobHandle:
           type: string
+          maxLength: 256
           description: Provider job reference stored in `redemption_saga.external_ref`.
           example: "JOB-123"
         status:
@@ -113,6 +116,7 @@ components:
           description: Outcome of the partner-side voucher job.
         voucherCode:
           type: string
+          maxLength: 256
           nullable: true
           description: The issued voucher code (present when `status = READY`).
           example: "VCH-999"

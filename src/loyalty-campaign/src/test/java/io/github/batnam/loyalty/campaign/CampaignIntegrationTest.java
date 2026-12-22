@@ -152,14 +152,44 @@ class CampaignIntegrationTest {
     }
 
     private int recordEntry(long drawingId, long memberId, String idempotencyKey, StringBuilder out) {
-        return postJson("/drawings/" + drawingId + "/entries",
-                Map.of("memberId", memberId, "sagaId", 99, "idempotencyKey", idempotencyKey), Map.of(), out);
+        return recordWeightedEntry(drawingId, memberId, idempotencyKey, 1, out);
     }
 
-    private int recordWeightedEntry(long drawingId, long memberId, String idempotencyKey, int weight, StringBuilder out) {
-        return postJson("/drawings/" + drawingId + "/entries",
-                Map.of("memberId", memberId, "sagaId", 99, "idempotencyKey", idempotencyKey, "weight", weight),
-                Map.of(), out);
+    private int recordWeightedEntry(long drawingId, long memberId, String key, int weight, StringBuilder out) {
+        String path = "/drawings/" + drawingId + "/entries";
+        int status = postJson(path, Map.of("programId", 1, "memberId", memberId, "sagaId", 99,
+                "idempotencyKey", key, "weight", weight), Map.of(), out);
+        if (status == 201) {
+            long id = json(out).path("entryId").asLong();
+            assertThat(postJson(path + "/settle", Map.of("programId", 1, "memberId", memberId, "sagaId", 99,
+                    "idempotencyKey", key, "status", "COMMITTED", "entryId", id, "ledgerEntryId", id),
+                    Map.of(), new StringBuilder())).isEqualTo(204);
+        }
+        return status;
+    }
+
+    @Test
+    void entriesRequireMatchingProgramAndConfirmedSettlementBeforeSelection() {
+        long did = drawing(liveCampaign(), "FIRST_N", 1, true, Instant.now().minusSeconds(10));
+        String path = "/drawings/" + did + "/entries";
+        var key = "pending-" + did;
+        assertThat(postJson(path, Map.of("memberId", 455, "sagaId", 88, "programId", 2,
+                "idempotencyKey", key), Map.of(), new StringBuilder())).isEqualTo(409);
+        var body = Map.of("memberId", 455, "sagaId", 88, "programId", 1, "idempotencyKey", key);
+        var response = new StringBuilder();
+        assertThat(postJson(path, body, Map.of(), response)).isEqualTo(201);
+        assertThat(postJson(path, body, Map.of(), new StringBuilder())).isEqualTo(200);
+        winnerSelection.selectWinner(did);
+        assertThat(winnerRecords.findByDrawingIdOrderByWinnerIndexAsc(did)).isEmpty();
+        assertThat(http.get().uri("/members/455/programs/1/drawing-entries")
+                .retrieve().body(String.class)).isEqualTo("[]");
+        assertThat(postJson(path + "/settle", Map.of("programId", 1, "memberId", 455, "sagaId", 88,
+                "idempotencyKey", key, "status", "CANCELLED"), Map.of(), new StringBuilder())).isEqualTo(204);
+        assertThat(postJson(path, body, Map.of(), new StringBuilder())).isEqualTo(409);
+        assertThat(recordEntry(did, 456, "paid-" + did, new StringBuilder())).isEqualTo(201);
+        winnerSelection.selectWinner(did);
+        assertThat(winnerRecords.findByDrawingIdOrderByWinnerIndexAsc(did))
+                .singleElement().satisfies(w -> assertThat(w.getMemberId()).isEqualTo(456));
     }
 
     @Test
@@ -404,5 +434,31 @@ class CampaignIntegrationTest {
                     out.append(new String(res.getBody().readAllBytes()));
                     return res.getStatusCode().value();
                 });
+    }
+
+    @Test
+    void concurrentAuditWritersFollowTheLastCommittedEntry(
+            @Autowired io.github.batnam.loyalty.campaign.audit.AuditLogWriter audit,
+            @Autowired org.springframework.transaction.support.TransactionOperations tx,
+            @Autowired org.springframework.jdbc.core.JdbcTemplate db) throws Exception {
+        db.execute("create schema audit_race");
+        db.execute("create table audit_race.campaign_audit_log (like campaign_audit_log including all)");
+        var start = new java.util.concurrent.CyclicBarrier(6);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(6)) {
+            var writes = java.util.stream.IntStream.range(0, 6).mapToObj(i -> pool.submit(() -> {
+                start.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                tx.executeWithoutResult(status -> {
+                    db.execute("set local search_path to audit_race");
+                    audit.record("writer", "test", "draft", Integer.toString(i), null, null);
+                    if (i == 0) status.setRollbackOnly();
+                });
+                return i;
+            })).toList();
+            for (var write : writes) write.get(15, java.util.concurrent.TimeUnit.SECONDS);
+        }
+        assertThat(db.queryForList("""
+                select prev_hash = lag(row_hash, 1, '') over (order by audit_id) and entity_id <> '0'
+                from audit_race.campaign_audit_log
+                """, Boolean.class)).hasSize(5).containsOnly(true);
     }
 }

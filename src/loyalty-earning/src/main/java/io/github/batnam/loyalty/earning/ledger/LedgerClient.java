@@ -24,13 +24,12 @@ public class LedgerClient {
     }
 
     public void noTargets(NoTargets event) {
-        core.post().uri("/ledger/earn-events/no-targets").header("Idempotency-Key", event.eventId())
+        core.post().uri("/ledger/earn-events/no-targets")
                 .body(event).retrieve().toBodilessEntity();
     }
 
     public List<Long> postEvent(LedgerEarnRequest request) {
         LedgerEntryResponse[] entries = core.post().uri("/ledger/earn-events")
-                .header("Idempotency-Key", request.eventId())
                 .body(request).retrieve().body(LedgerEntryResponse[].class);
         if (entries == null || entries.length != request.grants().size()) {
             throw new IllegalStateException("incomplete ledger response for " + request.eventId());

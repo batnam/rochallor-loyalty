@@ -98,7 +98,10 @@ public final class DslParser {
 
     private static Integer intOrNull(JsonNode node, String field) {
         JsonNode v = node.get(field);
-        return (v == null || v.isNull()) ? null : v.asInt();
+        if (v == null || v.isNull()) return null;
+        if (!v.canConvertToExactIntegral() || !v.canConvertToInt() || v.intValue() < 0)
+            throw new IllegalArgumentException(field + " must be an integer between 0 and " + Integer.MAX_VALUE);
+        return v.intValue();
     }
 
     private static Object value(JsonNode node) {

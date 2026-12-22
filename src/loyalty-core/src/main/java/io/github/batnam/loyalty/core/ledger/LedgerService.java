@@ -14,12 +14,13 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.Map;
 import java.util.Optional;
 
 /**
  * The Ledger Service (Write) — the application orchestrator for every Point Ledger append
- * (Earned / Redeemed / Expired / Adjusted). Onion path: each method probes idempotency via
- * the {@code Ledger} port, then loads → mutates → saves the pure {@link Member} aggregate through the
+ * (Earned / Redeemed / Expired / Adjusted). Onion path: each method locks the Member, checks
+ * idempotency via the {@code Ledger} port, then mutates and saves the pure {@link Member} aggregate through the
  * {@code Members} port within one transaction. The {@code :infra} adapter owns the row lock, the
  * single-writer balance/cohort/tier flush (invariant P5), Ledger immutability, and the outbox drain —
  * this class holds no persistence concerns of its own.
@@ -59,13 +60,13 @@ public class LedgerService {
     public AppendResult appendEarn(long memberId, long programId, String sourceRef,
                                    long qualifyingDelta, long redeemableDelta, String earnSourceCode,
                                    String currency, Instant occurredAt, String tierAtEvent, Integer approvedExpiry) {
+        Member member = memberPort.loadForUpdate(memberId);
         Optional<LedgerEntryView> existing = ledgerPort.findExisting(sourceRef, d(EntryType.Earned));
         if (existing.isPresent()) {
             return new AppendResult(existing.get(), true);
         }
         Instant earnedAt = occurredAt != null ? occurredAt : Instant.now();
 
-        Member member = memberPort.loadForUpdate(memberId);
         int expiryMonths = approvedExpiry != null ? approvedExpiry : programConfig.effectiveExpiryMonths(programId,
                 tierAtEvent != null ? tierAtEvent : member.currentTierCode());
         member.appendEarn(qualifyingDelta, redeemableDelta, sourceRef, earnSourceCode, currency,
@@ -83,13 +84,14 @@ public class LedgerService {
 
     /** Append a {@code Redeemed} entry on reservation commit; the aggregate consumes cohorts FIFO. */
     @Transactional
-    public AppendResult appendRedeemed(long memberId, long programId, long points, String sourceRef, Instant heldAt) {
+    public AppendResult appendRedeemed(long memberId, long programId, long points, String sourceRef,
+                                       Map<Long, Long> allocation) {
+        Member member = memberPort.loadForUpdate(memberId, !allocation.isEmpty());
         Optional<LedgerEntryView> existing = ledgerPort.findExisting(sourceRef, d(EntryType.Redeemed));
         if (existing.isPresent()) {
             return new AppendResult(existing.get(), true);
         }
-        Member member = memberPort.loadForUpdate(memberId);
-        member.appendRedeemed(points, sourceRef, Instant.now(), heldAt);
+        member.appendRedeemed(points, sourceRef, Instant.now(), allocation);
         memberPort.save(member);
         return new AppendResult(requireView(sourceRef, EntryType.Redeemed), false);
     }
@@ -97,11 +99,11 @@ public class LedgerService {
     /** Append an {@code Expired} entry for an unconsumed expired cohort (called by the Expiry Job). */
     @Transactional
     public AppendResult appendExpired(long memberId, long programId, long qualifying, long amount, String sourceRef) {
+        Member member = memberPort.loadForUpdate(memberId);
         Optional<LedgerEntryView> existing = ledgerPort.findExisting(sourceRef, d(EntryType.Expired));
         if (existing.isPresent()) {
             return new AppendResult(existing.get(), true);
         }
-        Member member = memberPort.loadForUpdate(memberId);
         member.appendExpired(qualifying, amount, sourceRef, Instant.now(), tierLadder(programId));
         memberPort.save(member);
         return new AppendResult(requireView(sourceRef, EntryType.Expired), false);
@@ -123,11 +125,11 @@ public class LedgerService {
     @Transactional
     public AppendResult appendReversed(long memberId, long programId, long qualifyingDelta, long redeemableDelta,
                                        String sourceRef, Long cohortId, Instant earnedAt) {
+        Member member = memberPort.loadForUpdate(memberId, redeemableDelta > 0);
         Optional<LedgerEntryView> existing = ledgerPort.findExisting(sourceRef, d(EntryType.Reversed));
         if (existing.isPresent()) {
             return new AppendResult(existing.get(), true);
         }
-        Member member = memberPort.loadForUpdate(memberId);
         member.appendReversed(qualifyingDelta, redeemableDelta, sourceRef, earnedAt, tierLadder(programId), cohortId);
         memberPort.save(member);
         return new AppendResult(requireView(sourceRef, EntryType.Reversed), false);
@@ -137,14 +139,14 @@ public class LedgerService {
     @Transactional
     public AppendResult appendAdjusted(long memberId, long programId, long qualifyingDelta,
                                        long redeemableDelta, String reason, Long approvalRequestId,
-                                       String sourceRef) {
+                                       String sourceRef, Long originalCohortId) {
+        Member member = memberPort.loadForUpdate(memberId, originalCohortId != null);
         Optional<LedgerEntryView> existing = ledgerPort.findExisting(sourceRef, d(EntryType.Adjusted));
         if (existing.isPresent()) {
             return new AppendResult(existing.get(), true);
         }
-        Member member = memberPort.loadForUpdate(memberId);
         member.appendAdjusted(qualifyingDelta, redeemableDelta, reason, approvalRequestId, sourceRef,
-                Instant.now(), tierLadder(programId));
+                Instant.now(), tierLadder(programId), originalCohortId);
         memberPort.save(member);
         return new AppendResult(requireView(sourceRef, EntryType.Adjusted), false);
     }

@@ -30,7 +30,11 @@ public interface SagaRepository extends JpaRepository<RedemptionSaga, Long> {
 
     /** Resume Consumer correlates a partner outcome to its saga by the adapter's external ref. */
     @Lock(LockModeType.PESSIMISTIC_WRITE)
-    Optional<RedemptionSaga> findByExternalRef(String externalRef);
+    @Query("""
+            select s from RedemptionSaga s where s.rewardTypeCode='THIRD_PARTY_VOUCHER'
+                and s.externalRef=:ref and s.status <> 'COMMITTED'
+            """)
+    Optional<RedemptionSaga> findByExternalRef(@Param("ref") String externalRef);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     Optional<RedemptionSaga> findByReservationId(Long reservationId);
@@ -44,4 +48,8 @@ public interface SagaRepository extends JpaRepository<RedemptionSaga, Long> {
              and s.status not in ('RELEASED','FAILED')
             """)
     int usedSlots(@Param("member") long member, @Param("reward") long reward);
+
+    @Query("select s.sagaId from RedemptionSaga s where s.drawingParams is not null "
+            + "and s.updatedAt <= :cutoff order by s.updatedAt, s.sagaId")
+    List<Long> pendingDrawings(@Param("cutoff") Instant cutoff, Limit limit);
 }

@@ -89,6 +89,10 @@ paths:
       operationId: outstandingCashback
       x-internal: true
       summary: Pending cashback cases for Payments Operations, ordered by redemption ID.
+      description: |
+        RESERVED means the bank dispatch has not been claimed. Recovery asks Core to block
+        a late reservation or return the existing hold. RECONCILING requires bank lookup or
+        settlement of the recorded decision. Neither recovery path initiates a payment.
       parameters:
         - { name: after, in: query, schema: { type: integer, format: int64, default: 0 } }
       responses:
@@ -125,7 +129,8 @@ paths:
         partner webhook resumes the Saga via Kafka.
         A cashback request still awaiting Core or bank confirmation returns `202` with
         `RESERVED` or `RECONCILING`. Reusing the key with another target account returns
-        `409`. A definitive decline returns `200` with `FAILED`.
+        `409`. A definitive decline or confirmed pre-dispatch cancellation returns `200`
+        with `FAILED`. Replays retain the original redemption ID.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:

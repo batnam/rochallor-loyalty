@@ -13,18 +13,22 @@ import io.github.batnam.loyalty.redemption.fulfil.AdapterRegistry;
 import io.github.batnam.loyalty.redemption.fulfil.FulfilmentResult;
 import io.github.batnam.loyalty.redemption.fulfil.PartnerOutcome;
 import io.github.batnam.loyalty.redemption.fulfil.RewardType;
+import io.github.batnam.loyalty.redemption.fulfil.client.CampaignClient;
 import io.github.batnam.loyalty.redemption.fulfil.SagaContext;
 import io.github.batnam.loyalty.redemption.ledger.LedgerClient;
 import io.github.batnam.loyalty.redemption.ledger.LedgerDtos.MemberProjectionResponse;
 import io.github.batnam.loyalty.redemption.ledger.LedgerDtos.ReservationResponse;
 import io.github.batnam.loyalty.redemption.outbox.OutboxRelay;
+import io.github.batnam.loyalty.redemption.reward.RewardCatalogue;
 import io.github.batnam.loyalty.redemption.reward.RewardView;
 import io.github.batnam.loyalty.redemption.reward.Rewards;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionOperations;
+import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
 
 import java.util.Map;
@@ -38,7 +42,7 @@ import java.util.UUID;
  * saga from a partner outcome. The Saga is the only writer of {@code redemption_saga}; adapters only
  * return outcomes.
  *
- * <p>Cashback and vouchers persist the request and inventory hold before dispatch. Other adapters retain
+ * <p>Cashback, vouchers and drawings persist the request and inventory hold before dispatch. Other adapters retain
  * their existing in-process transaction.
  */
 @Service
@@ -51,6 +55,7 @@ public class RedemptionOrchestrator implements VoucherSettlement {
     private final TransactionOperations transactions;
     private final CashbackProcessor cashback;
     private final VoucherWorkflows workflows;
+    private final CampaignClient campaign;
     private final Rewards rewards;
     private final EligibilityEngine eligibility;
     private final LedgerClient ledger;
@@ -64,7 +69,8 @@ public class RedemptionOrchestrator implements VoucherSettlement {
                                   LedgerClient ledger, AdapterRegistry adapters, SagaRepository sagas,
                                   RedemptionIdempotencyRepository idempotency, OutboxRelay outbox,
                                   RedemptionProperties props, TransactionOperations transactions,
-                                  CashbackProcessor cashback, VoucherWorkflows workflows) {
+                                  CashbackProcessor cashback, VoucherWorkflows workflows, CampaignClient campaign) {
+        this.campaign = campaign;
         this.workflows = workflows;
         this.transactions = transactions;
         this.cashback = cashback;
@@ -97,13 +103,14 @@ public class RedemptionOrchestrator implements VoucherSettlement {
             return replay(request).map(r -> new Started(r, null)).orElseGet(() -> start(request, projection, stepUpToken));
         });
         RedemptionResult result = started.result();
+        if (started.drawing()) return dispatchDrawing(result.sagaId());
         if (started.voucher() != null) {
-            var response = adapters.resolve(RewardType.THIRD_PARTY_VOUCHER).fulfil(started.voucher());
-            return transactions.execute(tx -> {
-                var saga = sagas.findBySagaId(result.sagaId()).orElseThrow();
-                if (saga.getStatus() == SagaStatus.FULFILLING) applyResult(saga, response);
-                return RedemptionResult.of(saga, false);
-            });
+            try {
+                return dispatchVoucher(started.voucher(), idempotencyKey);
+            } catch (RestClientException unavailable) {
+                log.warn("Voucher outcome pending saga={} cause={}", result.sagaId(), unavailable.getClass().getSimpleName());
+                return intentResult(result.sagaId());
+            }
         }
         if (!result.replayed() && result.status() == SagaStatus.RESERVED) {
             return cashback.dispatch(result.sagaId(), accountNumber);
@@ -123,15 +130,16 @@ public class RedemptionOrchestrator implements VoucherSettlement {
                             request.customerId(), request.account())) {
                 throw RedemptionException.conflict("IDEMPOTENCY_CONFLICT", "key belongs to another redemption");
             }
-            if (original.getCashback() != null && original.getStatus() == SagaStatus.FAILED
-                    && original.getReservationId() == null) {
+            if (reservationRejected(original)) {
                 throw RedemptionException.conflict(original.getFailureReason(), "Core rejected the reservation");
             }
             return RedemptionResult.of(original, true);
         });
     }
 
-    private record Started(RedemptionResult result, SagaContext voucher) {}
+    private record Started(RedemptionResult result, SagaContext voucher, boolean drawing) {
+        Started(RedemptionResult result, SagaContext voucher) { this(result, voucher, false); }
+    }
 
     private Started start(Request request, MemberProjectionResponse projection, String proof) {
         long memberId = request.memberId();
@@ -141,6 +149,9 @@ public class RedemptionOrchestrator implements VoucherSettlement {
         RewardView reward = rewards.find(rewardId)
                 .filter(r -> r.programId() == programId)
                 .orElseThrow(() -> RedemptionException.notFound("REWARD_NOT_FOUND", "reward " + rewardId));
+
+        boolean drawing = RewardType.SWEEPSTAKES.name().equals(reward.rewardTypeCode());
+        if (drawing) RewardCatalogue.validateDrawingParams(parseParams(reward.fulfillmentParams()));
 
         // A legacy request without a quote can only accept the initial catalogue price.
         int quoted = request.rewardRevision() == null ? 1 : request.rewardRevision();
@@ -183,6 +194,20 @@ public class RedemptionOrchestrator implements VoucherSettlement {
             return new Started(RedemptionResult.of(intent, false), null);
         }
 
+        if (drawing || RewardType.THIRD_PARTY_VOUCHER.name().equals(reward.rewardTypeCode())) {
+            // Commit intent, stock and key together before Core can create a hold.
+            RedemptionSaga intent = sagas.save(RedemptionSaga.reserved(programId, memberId, rewardId,
+                    reward.rewardTypeCode(), reward.pointCost(), null));
+            idempotency.save(RedemptionIdempotency.of(idempotencyKey, intent.getSagaId()));
+            if (drawing) {
+                intent.queueDrawing(reward.fulfillmentParams());
+                return new Started(RedemptionResult.of(intent, false), null, true);
+            }
+            var context = new SagaContext(intent.getSagaId(), null, programId, memberId, request.customerId(),
+                    null, rewardId, reward.pointCost(), parseParams(reward.fulfillmentParams()));
+            return new Started(RedemptionResult.of(intent, false), context);
+        }
+
         // Phase 1 — reserve points in core. core is authoritative on balance (409 => restore inventory).
         ReservationResponse reservation;
         try {
@@ -197,6 +222,9 @@ public class RedemptionOrchestrator implements VoucherSettlement {
             throw e;
         }
 
+        if (reservation.reservationId() != null) workflows.lockReservation(reservation.reservationId());
+        if (!reservation.activeFor(memberId, programId, reward.pointCost()))
+            throw RedemptionException.conflict("RESERVATION_NOT_HELD", "reservation has expired or settled");
         RedemptionSaga saga = sagas.save(RedemptionSaga.reserved(programId, memberId, rewardId,
                 reward.rewardTypeCode(), reward.pointCost(), reservation.reservationId()));
         saga.beginFulfilling();
@@ -206,14 +234,149 @@ public class RedemptionOrchestrator implements VoucherSettlement {
                 rewardId, reward.pointCost(), parseParams(reward.fulfillmentParams()));
         idempotency.save(RedemptionIdempotency.of(idempotencyKey, saga.getSagaId()));
         RewardType type = RewardType.valueOf(reward.rewardTypeCode());
-        if (type == RewardType.THIRD_PARTY_VOUCHER) {
-            // This reference and the request key must be visible before the first partner POST.
-            saga.awaitResume("saga-" + saga.getSagaId());
-            workflows.open(saga.getSagaId());
-            return new Started(RedemptionResult.of(saga, false), ctx);
-        }
         applyResult(saga, adapters.resolve(type).fulfil(ctx));
         return new Started(RedemptionResult.of(saga, false), null);
+    }
+
+    @Scheduled(scheduler = "voucherScheduler", fixedDelay = 2000)
+    public void recoverDrawings() {
+        var due = sagas.pendingDrawings(java.time.Instant.now().minusSeconds(5), org.springframework.data.domain.Limit.of(50));
+        for (long id : due) {
+            try {
+                dispatchDrawing(id);
+            } catch (RuntimeException e) {
+                log.warn("Drawing retry pending saga={} cause={}", id, e.getClass().getSimpleName());
+            }
+        }
+    }
+
+    // A lost Campaign or Core response replays the same saga and reservation. Campaign must
+    // receive proof of the committed debit before an entry can take part in a drawing.
+    public RedemptionResult dispatchDrawing(long id) {
+        try {
+            transactions.executeWithoutResult(tx -> {
+                var saga = sagas.findBySagaId(id).orElseThrow();
+                if (saga.getDrawingParams() == null) return;
+                if (saga.getStatus() == SagaStatus.RESERVED
+                        && reserveIntent(saga, idempotency.findBySagaId(id).getIdempotencyKey()) == null) {
+                    saga.finishDrawing();
+                }
+            });
+            // Keep the Core hold linked even if either of the following HTTP responses is lost.
+            transactions.executeWithoutResult(tx -> {
+                var saga = sagas.findBySagaId(id).orElseThrow();
+                if (saga.getDrawingParams() == null || saga.getStatus() != SagaStatus.FULFILLING) return;
+                var ctx = new SagaContext(id, null, saga.getProgramId(), saga.getMemberId(), 0, null,
+                        saga.getRewardId(), saga.getPointCost(), parseParams(saga.getDrawingParams()));
+                var result = adapters.resolve(RewardType.SWEEPSTAKES).fulfil(ctx);
+                applyResult(saga, result);
+                if (result.isFailure()) saga.finishDrawing(); // Campaign definitively refused the entry.
+            });
+            transactions.executeWithoutResult(tx -> {
+                var saga = sagas.findBySagaId(id).orElseThrow();
+                if (saga.getDrawingParams() == null) return;
+                boolean paid = saga.getStatus() == SagaStatus.COMMITTED;
+                if (!paid && saga.getStatus() != SagaStatus.RELEASED) return;
+                long drawing = ((Number) parseParams(saga.getDrawingParams()).get("drawingId")).longValue();
+                campaign.settle(drawing, saga.getProgramId(), saga.getMemberId(), id,
+                        paid ? Long.valueOf(saga.getExternalRef()) : null, saga.getLedgerEntryId());
+                saga.finishDrawing();
+            });
+        } catch (RestClientException unavailable) {
+            log.warn("Drawing delivery pending saga={} cause={}", id, unavailable.getClass().getSimpleName());
+            transactions.executeWithoutResult(tx -> {
+                var saga = sagas.findBySagaId(id).orElseThrow();
+                if (saga.getDrawingParams() != null) saga.queueDrawing(saga.getDrawingParams());
+            });
+        }
+        return intentResult(id);
+    }
+
+    private ReservationResponse reserveIntent(RedemptionSaga saga, String key) {
+        ReservationResponse response;
+        try {
+            response = ledger.reserve(saga.getMemberId(), saga.getProgramId(), saga.getPointCost(), saga.getRewardId(), key);
+        } catch (RestClientResponseException e) {
+            if (e.getStatusCode().value() != 409) throw e;
+            var problem = e.getResponseBodyAs(CoreProblem.class);
+            String reason = problem == null || problem.code() == null ? "RESERVATION_REJECTED" : problem.code();
+            rejectIntent(saga, "BALANCE_INSUFFICIENT".equals(reason) ? "INSUFFICIENT_BALANCE" : reason);
+            return null;
+        }
+        if (response.matches(saga.getMemberId(), saga.getProgramId(), saga.getPointCost())) {
+            workflows.lockReservation(response.reservationId());
+            saga.recordReservation(response.reservationId());
+        }
+        if (!response.activeFor(saga.getMemberId(), saga.getProgramId(), saga.getPointCost())) {
+            rejectIntent(saga, "RESERVATION_NOT_HELD");
+            return null;
+        }
+        saga.beginFulfilling();
+        return response;
+    }
+
+    private RedemptionResult dispatchVoucher(SagaContext context, String key) {
+        long id = context.sagaId();
+        ReservationResponse hold = transactions.execute(tx -> {
+            var saga = sagas.findBySagaId(id).orElseThrow();
+            if (saga.getStatus() != SagaStatus.RESERVED) return null;
+            var response = reserveIntent(saga, key);
+            if (response == null) return null;
+            saga.awaitResume("saga-" + id);
+            workflows.open(id);
+            return response;
+        });
+        if (hold != null && hold.expiresAt().isAfter(java.time.Instant.now())) {
+            var response = adapters.resolve(RewardType.THIRD_PARTY_VOUCHER).fulfil(context);
+            transactions.executeWithoutResult(tx -> {
+                var saga = sagas.findBySagaId(id).orElseThrow();
+                if (response.isPending()) saga.correlateVoucher(response.externalRef());
+                else if (saga.getStatus() == SagaStatus.FULFILLING) applyResult(saga, response);
+            });
+            if (response.isPending()) matchVoucher(response.externalRef());
+        }
+        return intentResult(id);
+    }
+
+    private RedemptionResult intentResult(long id) {
+        return transactions.execute(tx -> {
+            var saga = sagas.findBySagaId(id).orElseThrow();
+            if (reservationRejected(saga))
+                throw RedemptionException.conflict(saga.getFailureReason(), "Core rejected the reservation");
+            return RedemptionResult.of(saga, false);
+        });
+    }
+
+    private boolean reservationRejected(RedemptionSaga saga) {
+        if (saga.getStatus() != SagaStatus.FAILED) return false;
+        if (saga.getCashback() != null) return saga.getReservationId() == null && saga.getCashback().decision() == null;
+        return (RewardType.THIRD_PARTY_VOUCHER.name().equals(saga.getRewardTypeCode())
+                || RewardType.SWEEPSTAKES.name().equals(saga.getRewardTypeCode()))
+                && (saga.getReservationId() == null || "RESERVATION_NOT_HELD".equals(saga.getFailureReason()));
+    }
+
+    private void rejectIntent(RedemptionSaga saga, String reason) {
+        saga.fail(reason);
+        rewards.restoreInventory(saga.getRewardId());
+        emitFailed(saga, reason);
+    }
+
+    @Scheduled(scheduler = "voucherScheduler", fixedDelay = 2000)
+    public void recoverVouchers() {
+        for (var ref : workflows.retryReferences()) {
+            try {
+                matchVoucher(ref);
+            } catch (RuntimeException failure) {
+                log.warn("Voucher matching pending cause={}", failure.getClass().getSimpleName());
+            }
+        }
+        for (var intent : workflows.retryReservations()) {
+            try {
+                dispatchVoucher(intent.context(), intent.key());
+            } catch (RuntimeException failure) {
+                log.warn("Voucher recovery saga={} cause={}", intent.context().sagaId(), failure.getClass().getSimpleName());
+            }
+        }
     }
 
     private void applyResult(RedemptionSaga saga, FulfilmentResult result) {
@@ -228,6 +391,8 @@ public class RedemptionOrchestrator implements VoucherSettlement {
                 ledger.release(saga.getReservationId(), r.ledgerDetail());
                 rewards.restoreInventory(saga.getRewardId());
                 saga.fail(r.failureReason());
+                if (RewardType.THIRD_PARTY_VOUCHER.name().equals(saga.getRewardTypeCode())
+                        && workflows.issued(saga.getSagaId())) saga.recordLateDelivery();
                 emitFailed(saga, r.failureReason());
             }
         }
@@ -237,14 +402,18 @@ public class RedemptionOrchestrator implements VoucherSettlement {
      * Resume a parked (FULFILLING) saga from a partner outcome (L3 §3.3). Looked up by {@code externalRef};
      * a confirmed delivery after release must be reviewed without changing the financial result.
      */
-    @Transactional
     public void resume(String externalRef, PartnerOutcome outcome) {
-        Optional<RedemptionSaga> found = sagas.findByExternalRef(externalRef);
-        if (found.isEmpty()) {
-            log.debug("resume for unknown externalRef={} — ignoring", externalRef);
-            return;
-        }
-        RedemptionSaga saga = found.get();
+        workflows.receive(externalRef, outcome);
+        matchVoucher(externalRef);
+    }
+
+    private void matchVoucher(String ref) {
+        transactions.executeWithoutResult(tx -> sagas.findByExternalRef(ref).ifPresent(saga -> {
+            for (var outcome : workflows.match(ref, saga.getSagaId())) applyEvidence(saga, ref, outcome);
+        }));
+    }
+
+    private void applyEvidence(RedemptionSaga saga, String externalRef, PartnerOutcome outcome) {
         if (saga.getStatus().isTerminal()) {
             if (outcome.success() && RewardType.THIRD_PARTY_VOUCHER.name().equals(saga.getRewardTypeCode())
                     && saga.recordLateDelivery()) {
@@ -288,10 +457,14 @@ public class RedemptionOrchestrator implements VoucherSettlement {
     /** Core already returned the points. Serialise with webhook handling before returning stock. */
     @Transactional
     public void reservationReleased(long reservationId) {
+        workflows.lockReservation(reservationId);
         sagas.findByReservationId(reservationId).ifPresent(saga -> {
             if (saga.getStatus() != SagaStatus.FULFILLING) return;
             saga.release("RESERVATION_TTL_EXPIRED");
-            if (workflows.expire(saga.getSagaId())) saga.recordLateDelivery();
+            if (RewardType.THIRD_PARTY_VOUCHER.name().equals(saga.getRewardTypeCode())
+                    && (workflows.expire(saga.getSagaId()) || workflows.issued(saga.getSagaId()))) {
+                saga.recordLateDelivery();
+            }
             rewards.restoreInventory(saga.getRewardId());
             emitFailed(saga, saga.getFailureReason());
         });

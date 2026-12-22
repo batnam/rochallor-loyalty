@@ -72,7 +72,7 @@ With at least 100 points left under the source cap, the first sample earns `base
 ## Facts and expressions
 
 - Define facts in dependency order. Give each a unique name, positive integer version and type `NUMBER`, `BOOLEAN` or `TEXT`. A policy allows up to 64 facts, 64 groups and 64 benefits. Expressions allow 2,048 characters and a default of 128 tokens, configurable up to 256.
-- Built-ins include `amount`, `currency`, `tier`, `multiplier`, `membershipHours`, `merchantCategory`, `mcc`, `paymentType`, `termMonths`, `dayOfWeek`, `hour`, `channel`, `country` and `merchantId`. Monday is day 1 and Sunday day 7 in the bank's time zone.
+- Built-ins include `amount`, `currency`, `tier`, `multiplier`, `membershipHours`, `merchantCategory`, `mcc`, `paymentType`, `termMonths`, `dayOfWeek`, `hour`, `channel`, `country` and `merchantId`. Monday is day 1 and Sunday day 7 in the bank's time zone. Live evaluation and simulation of v1 history derive `hour` and `dayOfWeek` from `occurredAt`. Membership facts remain unknown without historical evidence.
 - Arithmetic uses decimals. Supported operators are `+`, `-`, `*`, `/`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `!`, `&&`, `||` and parentheses. Use single quotes for strings. Type errors fail validation. Missing inputs or division by zero may yield `UNKNOWN` and hold the affected group.
 - Set each `balance` to `QUALIFYING`, `REDEEMABLE` or `BOTH`. Points round down. Negative awards are rejected. The entire grant must fit its individual `cap`. `maxUses` limits frequency. Lower priority numbers run first and must be unique. Keep benefit keys stable across revisions to carry usage forward.
 

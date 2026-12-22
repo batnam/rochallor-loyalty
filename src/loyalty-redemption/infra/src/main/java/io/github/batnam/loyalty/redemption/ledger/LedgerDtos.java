@@ -16,11 +16,22 @@ public final class LedgerDtos {
     public record ReserveRequest(Long memberId, Long programId, Long points, Long rewardId, Integer ttlSeconds) {
     }
 
+    public record CashbackFence(String orderId, String status, ReservationResponse reservation) {}
+
     /** Response of reserve / commit / release ({@code Reservation}). {@code ledgerEntryId} is the Redeemed
      *  entry id, populated only on commit (null for reserve/release). */
     public record ReservationResponse(Long reservationId, Long memberId, Long programId, long points,
                                       String status, String externalRef, Instant expiresAt,
                                       Long ledgerEntryId) {
+        public boolean matches(long member, long program, long cost) {
+            return reservationId != null && Long.valueOf(member).equals(memberId)
+                    && Long.valueOf(program).equals(programId) && cost == points;
+        }
+
+        public boolean activeFor(long member, long program, long cost) {
+            return matches(member, program, cost)
+                    && "HELD".equals(status) && expiresAt != null && expiresAt.isAfter(Instant.now());
+        }
     }
 
     /** Body of {@code POST /reservations/{id}/commit} (Phase 2). */

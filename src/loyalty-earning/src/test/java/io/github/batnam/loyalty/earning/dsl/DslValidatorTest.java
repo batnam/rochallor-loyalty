@@ -37,6 +37,25 @@ class DslValidatorTest {
     }
 
     @Test
+    void allCapsMustFitANonNegativeIntAtSaveAndWhenReadingStoredRules() throws Exception {
+        String rule = """
+            {"dslVersion":1,"earnSource":"CARD_SPEND",
+             "rows":[{"when":{"amount":"*"},"earn":{"type":"FIXED","points":50}}],
+             "caps":{"%s":%s}}""";
+        for (String name : List.of("perEventMax", "perMemberPerDay", "perMemberPerMonth", "perMemberPerRule")) {
+            var max = MAPPER.readTree(rule.formatted(name, Integer.MAX_VALUE));
+            assertThat(validator.validate(max)).isEmpty();
+            DslParser.parse(max);
+            for (String value : List.of("2147483648", "-1", "1.5")) {
+                var invalid = MAPPER.readTree(rule.formatted(name, value));
+                assertThat(validator.validate(invalid)).isNotEmpty();
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> DslParser.parse(invalid))
+                        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(name);
+            }
+        }
+    }
+
+    @Test
     void rejectsMissingRequiredRows() {
         String dsl = """
             {"dslVersion":1,"earnSource":"CARD_SPEND"}""";

@@ -95,6 +95,7 @@ nav:
     - First points transaction: guides/first-transaction.md
     - Operate a Program: guides/operator.md
     - Deploy and recover services: guides/maintainer.md
+    - Reconcile a loyalty upgrade: guides/consistency.md
     - Connect a bank: guides/integration.md
     - Customize a deployment: guides/customization.md
     - Choose a bank SDK: guides/bank-sdks.md

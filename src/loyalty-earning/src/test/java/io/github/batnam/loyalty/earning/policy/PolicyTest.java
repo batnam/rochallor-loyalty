@@ -20,6 +20,13 @@ class PolicyTest {
                      {"key":"other","group":"offer","priority":2,"when":"true","points":"120","balance":"REDEEMABLE"}]}
         """;
 
+    @Test void eventTimeUsesBankZoneAndRawPayloadCannotSupplyMembershipEvidence() {
+        var at = Instant.parse("2026-05-30T17:00:00Z").atZone(java.time.ZoneId.of("Asia/Ho_Chi_Minh"));
+        var facts = PolicyFacts.eventFacts(Map.of("hour", 17, "tier", "GOLD", "membershipHours", 24), at);
+        assertThat(facts).containsEntry("hour", 0).containsEntry("dayOfWeek", 7)
+                .doesNotContainKeys("tier", "membershipHours", "multiplier");
+    }
+
     @Test void snapshotAffectsActualBestOfWithoutConsumingLosers() throws Exception {
         var policy = new ObjectMapper().readValue(EXAMPLE, Policy.class);
         var facts = Map.of("amount", (Object) 10000, "tier", "GOLD");

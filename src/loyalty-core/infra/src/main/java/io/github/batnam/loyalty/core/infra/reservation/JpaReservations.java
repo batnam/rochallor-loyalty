@@ -9,7 +9,9 @@ import org.springframework.stereotype.Component;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Collectors;
 
 /**
  * JPA-backed adapter for the {@link Reservations} port. New reservations are inserted;
@@ -29,7 +31,8 @@ public class JpaReservations implements Reservations {
     public Reservation save(Reservation r) {
         if (r.isNew()) {
             PointReservation saved = reservations.save(PointReservation.hold(
-                    r.memberId(), r.programId(), r.points(), r.rewardId(), r.idempotencyKey(), r.heldUntil()));
+                    r.memberId(), r.programId(), r.points(), r.rewardId(), r.idempotencyKey(), r.heldUntil(), r.createdAt()));
+            reservations.allocate(saved.getReservationId(), r.memberId(), r.points(), r.createdAt());
             return ReservationMapper.toDomain(saved);
         }
         PointReservation entity = reservations.findById(r.reservationId())
@@ -51,13 +54,28 @@ public class JpaReservations implements Reservations {
     }
 
     @Override
+    public void lockCashbackOrder(String key) { reservations.lockCashbackOrder(key); }
+
+    @Override
+    public boolean isFenced(String key) { return reservations.isFenced(key); }
+
+    @Override
+    public void fence(String key) { reservations.fence(key); }
+
+    @Override
     public Optional<Reservation> findForUpdate(long reservationId) {
         return reservations.findByIdForUpdate(reservationId).map(ReservationMapper::toDomain);
     }
 
     @Override
-    public long sumActiveHeld(long memberId, Instant now) {
-        return reservations.sumActiveHeld(memberId, now);
+    public long unavailablePoints(long memberId, Instant now) {
+        return reservations.unavailablePoints(memberId, now);
+    }
+
+    @Override
+    public Map<Long, Long> allocations(long reservationId) {
+        return reservations.allocations(reservationId).stream().collect(Collectors.toMap(
+                ReservationRepository.Allocation::getCohortId, ReservationRepository.Allocation::getPoints));
     }
 
     @Override

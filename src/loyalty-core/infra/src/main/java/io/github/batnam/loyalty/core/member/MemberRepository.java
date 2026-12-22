@@ -1,6 +1,7 @@
 package io.github.batnam.loyalty.core.member;
 
 import jakarta.persistence.LockModeType;
+import org.springframework.data.domain.Limit;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
@@ -41,7 +42,7 @@ public interface MemberRepository extends JpaRepository<Member, Long> {
             insert into late_member_closure(member_id,closed_from) values(:id,:at)
             on conflict(member_id,closed_from) do nothing
             """, nativeQuery = true)
-    void recordClosure(@Param("id") long id, @Param("at") Instant at);
+    int recordClosure(@Param("id") long id, @Param("at") Instant at);
 
     @Query(value = """
             select tier_code from membership_history where member_id=:id and observed_at<=:at
@@ -105,24 +106,27 @@ public interface MemberRepository extends JpaRepository<Member, Long> {
             """, nativeQuery = true)
     List<EarnTarget> activeAt(@Param("customerId") long customerId, @Param("at") Instant at);
 
-    /** All Members a Customer holds across Programs — used to close them on CUSTOMER_CLOSED. */
     List<Member> findByCustomerId(Long customerId);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select m from Member m where m.customerId = :customerId order by m.memberId")
+    List<Member> findForClosure(@Param("customerId") long customerId);
 
     /** ACTIVE Members of a Program — the set the {@code TierReevaluationJob} re-tiers nightly. */
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select m from Member m where m.programId = :programId and m.status = "
-            + "io.github.batnam.loyalty.core.member.MemberStatus.ACTIVE order by m.memberId")
-    List<Member> findActiveByProgramId(@Param("programId") Long programId);
+            + "io.github.batnam.loyalty.core.member.MemberStatus.ACTIVE and m.memberId > :after order by m.memberId")
+    List<Member> findActiveByProgramId(@Param("programId") Long programId, @Param("after") long after, Limit limit);
 
     /**
      * ACTIVE Members of a Program whose accepted T&Cs version is behind {@code currentVersion} (or
      * never accepted) — the candidate set the {@code TcsGraceJob} sweeps for grace-window expiry.
      */
-    @Query("select m from Member m where m.programId = :programId and m.status = "
+    @Query("select m.memberId from Member m where m.programId = :programId and m.status = "
             + "io.github.batnam.loyalty.core.member.MemberStatus.ACTIVE "
-            + "and (m.tcsVersionAccepted is null or m.tcsVersionAccepted < :currentVersion)")
-    List<Member> findActiveBehindTcs(@Param("programId") Long programId,
-                                     @Param("currentVersion") int currentVersion);
+            + "and (m.tcsVersionAccepted is null or m.tcsVersionAccepted <> :currentVersion)")
+    List<Long> findActiveIdsBehindTcs(@Param("programId") Long programId,
+                                      @Param("currentVersion") int currentVersion);
 
     /**
      * Pessimistic row lock for the write path: a balance-affecting Ledger insert loads the Member

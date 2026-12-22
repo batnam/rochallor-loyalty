@@ -13,7 +13,7 @@ class ReservationTest {
 
     @Test
     void holdStartsHeldAndUnpersisted() {
-        Reservation r = Reservation.hold(1L, 10L, 500, 9L, "idem-1", TTL);
+        Reservation r = Reservation.hold(1L, 10L, 500, 9L, "idem-1", TTL, Instant.EPOCH);
         assertThat(r.isNew()).isTrue();
         assertThat(r.reservationId()).isNull();
         assertThat(r.isHeld()).isTrue();

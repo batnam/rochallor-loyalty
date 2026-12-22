@@ -67,6 +67,13 @@ public class RedemptionSaga {
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt = Instant.now();
 
+    @Column(name = "drawing_params")
+    private String drawingParams;
+
+    public String getDrawingParams() { return drawingParams; }
+    public void queueDrawing(String params) { drawingParams = params; updatedAt = Instant.now(); }
+    public void finishDrawing() { drawingParams = null; }
+
     @Embedded
     private CashbackOrder cashback;
 
@@ -109,6 +116,15 @@ public class RedemptionSaga {
     }
 
     public void beginFulfilling() { transitionTo(SagaStatus.FULFILLING); }
+
+    public void recordReservation(long reservationId) {
+        this.reservationId = reservationId;
+    }
+
+    /** A slow provider may reply after Core has already returned the points. */
+    public void correlateVoucher(String partnerRef) {
+        if (status != SagaStatus.COMMITTED) externalRef = partnerRef;
+    }
 
     /** Park awaiting a partner resume — stays FULFILLING, records the correlation ref. */
     public void awaitResume(String externalRef) {

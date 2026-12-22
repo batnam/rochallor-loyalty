@@ -54,14 +54,14 @@ public class JpaMembers implements Members {
     }
 
     @Override
-    public Member loadForUpdate(long memberId) {
+    public Member loadForUpdate(long memberId, boolean includeOpenCohorts) {
         // Plain IllegalArgumentException (mapped to 400 by the app's ProblemAdvice) keeps the
         // HTTP-aware CoreException — and thus spring-web — off the :infra classpath.
         io.github.batnam.loyalty.core.member.Member entity = members.findByIdForUpdate(memberId)
                 .orElseThrow(() -> new IllegalArgumentException("unknown memberId=" + memberId));
-        // Load the Member's cohorts (oldest first) so FIFO redemption is pure domain logic.
+        if (!includeOpenCohorts) return MemberMapper.toDomain(entity, List.of());
         List<OpenCohort> open = cohorts
-                .findByMemberIdAndProgramIdOrderByEarnedAtAsc(entity.getMemberId(), entity.getProgramId())
+                .findOpen(memberId)
                 .stream()
                 .map(c -> new OpenCohort(c.getCohortId(), c.getOriginalAmount(), c.getConsumedAmount(),
                         c.getExpiredAmount(), c.getEarnedAt(), c.getExpiresAt()))

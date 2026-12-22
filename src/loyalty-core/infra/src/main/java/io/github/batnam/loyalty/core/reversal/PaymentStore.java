@@ -21,9 +21,11 @@ public class PaymentStore {
 
     public record Grant(long entryId, long qualifying, long redeemable, boolean proportional,
                         Long cohortId, long expired, Instant occurredAt, String sourceRef,
-                        boolean floorQualifying, boolean floorRedeemable, boolean restoreCap) {}
+                        boolean floorQualifying, boolean floorRedeemable, boolean restoreCap,
+                        boolean corrected) {}
 
-    public record LegacyGrant(Long cohortId, long expired, String currency, Instant earnedAt, boolean reversed) {}
+    public record LegacyGrant(Long cohortId, long expired, String currency, Instant earnedAt, boolean reversed,
+                              boolean corrected) {}
 
     public boolean hasRecordedEarn(String eventId) {
         return Boolean.TRUE.equals(db.queryForObject("""
@@ -34,11 +36,15 @@ public class PaymentStore {
 
     public LegacyGrant legacyGrant(long entryId) {
         return db.queryForObject("""
-                select c.cohort_id, c.expired_amount, l.currency, coalesce(l.occurred_at, l.created_at),
-                       exists(select 1 from point_ledger r where r.source_ref=l.source_ref and r.entry_type='Reversed')
-                from point_ledger l left join point_cohort c on c.entry_id=l.entry_id where l.entry_id=?
+                select c.cohort_id, c.expired_amount + coalesce(due.free, 0), l.currency, coalesce(l.occurred_at, l.created_at),
+                       exists(select 1 from point_ledger r where r.source_ref=l.source_ref and r.entry_type='Reversed'),
+                       d.entry_id is not null
+                from point_ledger l left join point_cohort c on c.entry_id=l.entry_id
+                left join free_cohorts(l.member_id, statement_timestamp()) due
+                  on due.cohort_id = c.cohort_id and due.expires_at <= statement_timestamp()
+                left join closure_debit d on d.entry_id=l.entry_id where l.entry_id=?
                 """, (rs, n) -> new LegacyGrant(rs.getObject(1, Long.class), rs.getLong(2), rs.getString(3),
-                        rs.getTimestamp(4).toInstant(), rs.getBoolean(5)), entryId);
+                        rs.getTimestamp(4).toInstant(), rs.getBoolean(5), rs.getBoolean(6)), entryId);
     }
 
     public record Refund(long id, String reversalId, String originalId, long customerId, BigDecimal amount,
@@ -78,7 +84,7 @@ public class PaymentStore {
     }
 
     public List<Payment> payments(String eventId) {
-        return db.query("select * from payment_earn where event_id=? order by program_id for update", (rs, n) ->
+        return db.query("select * from payment_earn where event_id=? order by member_id for update", (rs, n) ->
                 new Payment(eventId, rs.getLong("customer_id"), rs.getLong("member_id"), rs.getLong("program_id"),
                         rs.getString("currency"), rs.getObject("amount_minor", Long.class), rs.getLong("refunded_minor"),
                         rs.getBoolean("fully_reversed")), eventId);
@@ -191,14 +197,17 @@ public class PaymentStore {
     public List<Grant> grants(Payment payment) {
         return db.query("""
                 select g.entry_id, l.qualifying_delta, l.redeemable_delta, g.proportional,
-                       c.cohort_id, c.expired_amount, coalesce(l.occurred_at, l.created_at),
-                       l.source_ref, g.floor_qualifying, g.floor_redeemable, g.restore_cap
+                       c.cohort_id, c.expired_amount + coalesce(due.free, 0), coalesce(l.occurred_at, l.created_at),
+                       l.source_ref, g.floor_qualifying, g.floor_redeemable, g.restore_cap, d.entry_id is not null
                 from payment_grant g join point_ledger l on l.entry_id=g.entry_id
                 left join point_cohort c on c.entry_id=g.entry_id
+                left join free_cohorts(l.member_id, statement_timestamp()) due
+                  on due.cohort_id = c.cohort_id and due.expires_at <= statement_timestamp()
+                left join closure_debit d on d.entry_id=g.entry_id
                 where g.event_id=? and g.program_id=? order by g.entry_id
                 """, (rs, n) -> new Grant(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getBoolean(4),
                 rs.getObject(5, Long.class), rs.getLong(6), rs.getTimestamp(7).toInstant(), rs.getString(8),
-                rs.getBoolean(9), rs.getBoolean(10), rs.getBoolean(11)), payment.eventId(), payment.programId());
+                rs.getBoolean(9), rs.getBoolean(10), rs.getBoolean(11), rs.getBoolean(12)), payment.eventId(), payment.programId());
     }
 
     public void shortfall(long refundId, long entryId, long qualifying, long redeemable) {

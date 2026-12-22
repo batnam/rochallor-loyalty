@@ -177,14 +177,14 @@ sequenceDiagram
     api->>resv: commit(reservationId, externalRef, idempKey)
     resv->>db: BEGIN TX
     resv->>resv: Load reservation row<br/>(SELECT … FOR UPDATE)
-    Note right of resv: Reject if status ≠ HELD (idempotent replay:<br/>if COMMITTED with same idempKey → return<br/>success)
+    resv->>db: Lock Member and validate hold or protected order
     resv->>lwrite: appendRedeemedEntry(<br/>memberId, programId,<br/>redeemable_delta = −N,<br/>qualifying_delta = 0,<br/>sourceRef = reservationId,<br/>entryType = Redeemed)
     lwrite->>lwrite: Check (sourceRef, entryType)<br/>uniqueness — silent no-op on replay
     lwrite->>db: INSERT point_ledger
     lwrite->>bproj: applyDelta(memberId, redeemable=−N, qualifying=0)
     bproj->>db: UPDATE member<br/>SET redeemable_balance =<br/>redeemable_balance − N
-    lwrite->>cohort: consumeFIFO(memberId, N)
-    cohort->>db: UPDATE point_cohort<br/>SET consumed_amount += k<br/>for oldest unexpired cohorts
+    lwrite->>cohort: Consume the reservation allocation
+    cohort->>db: UPDATE point_cohort<br/>SET consumed_amount += k<br/>for the original FIFO allocation
     lwrite-->>resv: ledgerEntryId
     resv->>db: UPDATE point_reservation<br/>SET status = COMMITTED,<br/>external_ref = externalRef
     resv->>relay: enqueueEvent(<br/>RedemptionCommitted,<br/>payload)
@@ -223,15 +223,15 @@ flowchart TB
     n_t_outbox[("outbox")]
     n_cron1 -->|"trigger nightly"| n_expj
     n_expj -->|"findExpiringCohorts(now)"| n_cohort
-    n_cohort -->|"SELECT WHERE expires_at less than now<br/>AND consumed_amount less than<br/>original_amount"| n_t_cohort
-    n_expj -->|"appendExpiredEntry(<br/>memberId, −unconsumed,<br/>entryType=Expired)"| n_lwrite
+    n_cohort -->|"Read due, unprotected points<br/>under the Member lock"| n_t_cohort
+    n_expj -->|"appendExpiredEntry(<br/>memberId, −unprotected,<br/>entryType=Expired)"| n_lwrite
     n_lwrite --> n_t_ledger
     n_lwrite -->|"enqueueEvent(PointsExpired)"| n_relay
     n_relay --> n_t_outbox
     n_relay -->|"loyalty.ledger.v1"| n_msk
     n_cron2 -->|"trigger every 60s"| n_sweep
     n_sweep -->|"sweepExpiredHolds()"| n_resv
-    n_resv -->|"UPDATE status = RELEASED<br/>WHERE status=HELD AND held_until<br/>before now"| n_t_resv
+    n_resv -->|"UPDATE status = RELEASED<br/>WHERE status=HELD AND held_until<br/>at or before now"| n_t_resv
     n_resv -->|"enqueueEvent(ReservationReleased)"| n_relay
     n_msk -->|"loyalty.member.lifecycle.v1"| n_lifecycle
     n_lifecycle -->|"closeMember(customerId, reason)"| n_memb
@@ -290,7 +290,7 @@ The 13 components inside `loyalty-core`. Each is a Spring Boot `@Component` / `@
 ## 5. Loyalty-Owned Tables in `loyalty-core RDS`
 
 The [data catalogue](../supporting-artifacts/data-catalogue.md#3-loyalty-core) covers
-the full schema through V25. V23–V25 add bank-scoped submission keys, frozen rule
+the full schema through V27. V23–V25 add bank-scoped submission keys, frozen rule
 requirements and a transactional workflow outbox. Each case keeps its provider,
 business key, definition version, instance and WAIT execution across route changes.
 `MATCHED` records reconciliation. Core remains the authority for the decision.
@@ -302,6 +302,8 @@ These are the tables `loyalty-core` exclusively owns. No other service has direc
 |---|---|---|
 | **`member`** | Master Member record per `(programId, customerId)`. Carries `redeemable_balance`, `qualifying_balance`, `current_tier`, lifecycle status. | PII-free (CustomerId only, per [`CONTEXT.md`](../domain-context.md) "PII Boundary"). Single-writer columns split between Membership Aggregate (lifecycle), Balance Projection (balances), Tier Projection (tier). |
 | **`point_ledger`** | Append-only immutable record of every Point movement. | **Source of truth**. `(sourceRef, entryType)` is unique. No UPDATE or DELETE ever. |
+| **`reservation_cohort`** | FIFO allocations by reservation and cohort. | Holds protect only their recorded allocations from expiry. |
+| **`member_closure_receipt`** | Closure event ID, customer and event time. | Prevents a replay from closing a verified returning member. |
 | **`point_reservation`** | Ordinary `HELD` and protected `RECONCILING` holds, then `COMMITTED` or `RELEASED`. | Expiry sweeps only ordinary holds. Uncertain bank transfers require an explicit settlement decision. |
 | **`point_cohort`** | Per-`Earned`-entry consumption tracker for FIFO expiry. | Rebuildable projection. Loss does not destroy the Ledger. |
 | **`approval_request`** | Maker, checker, target, decision evidence and lifecycle. | `PENDING`, `APPLYING`, `APPLIED`, `REJECTED` or `REVIEW`. Public references use `approval-<id>`. The raw bank proof is never a response field. |

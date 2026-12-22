@@ -1,6 +1,7 @@
 package io.github.batnam.loyalty.core.member;
 
 import io.github.batnam.loyalty.core.config.CoreProperties;
+import io.github.batnam.loyalty.core.domain.member.TcsGracePolicy;
 import io.github.batnam.loyalty.core.error.CoreException;
 import io.github.batnam.loyalty.core.event.MemberEvent;
 import io.github.batnam.loyalty.core.job.ProgramExpiryProcessor;
@@ -26,6 +27,8 @@ public class MembershipAggregate {
 
     private final MemberRepository members;
     private final CustomerIdentities identities;
+    private final CustomerIdentityStore identityStore;
+    private final int graceDays;
     private final ProgramRepository programs;
     private final OutboxRelay outbox;
     private final String memberTopic;
@@ -35,12 +38,15 @@ public class MembershipAggregate {
 
     public MembershipAggregate(MemberRepository members, ProgramRepository programs,
                                OutboxRelay outbox, CoreProperties props, CustomerIdentities identities,
+                               CustomerIdentityStore identityStore,
                                io.github.batnam.loyalty.core.program.TierAuthority tiers, ProgramExpiryProcessor expiry,
                                @org.springframework.beans.factory.annotation.Value("${bank.identity.reverification-key:}") String key) {
         this.expiry = expiry;
         this.tiers = tiers;
         this.verificationKey = key;
         this.identities = identities;
+        this.identityStore = identityStore;
+        this.graceDays = props.tcs().graceDays();
         this.members = members;
         this.programs = programs;
         this.outbox = outbox;
@@ -52,6 +58,7 @@ public class MembershipAggregate {
     public Member optIn(long programId, long customerId, Integer tcsVersionAccepted) {
         identities.lockForEnrollment(customerId);
         identities.requireVerified(customerId);
+        requireCurrentTerms(programId, tcsVersionAccepted);
         Member member = members.findForEnrollment(programId, customerId).orElse(null);
         if (member == null) {
             Member created = members.save(Member.enroll(programId, customerId, tcsVersionAccepted));
@@ -59,7 +66,7 @@ public class MembershipAggregate {
             return created;
         }
         if (member.getStatus() != MemberStatus.ACTIVE) {
-            expiry.expireOnReturn(programId, member.getMemberId(), Instant.now());
+            expiry.expireForMember(programId, member.getMemberId(), Instant.now());
             member.setStatus(MemberStatus.ACTIVE);
             member.setTcsVersionAccepted(tcsVersionAccepted);
             tiers.recompute(member, Instant.now());
@@ -95,13 +102,17 @@ public class MembershipAggregate {
 
     @Transactional
     public void closeForCustomer(long customerId, String reason, java.time.Instant occurredAt) {
-        for (Member member : members.findByCustomerId(customerId)) {
-            if (member.getStatus() == MemberStatus.CLOSED) continue;
-            member.setStatus(MemberStatus.CLOSED);
-            members.save(member);
-            if (occurredAt != null) members.recordClosure(member.getMemberId(), occurredAt);
-            publish("MemberClosed", member, reason);
-            log.debug("closed memberId={} customerId={} reason={}", member.getMemberId(), customerId, reason);
+        // Match enrollment's customer-first lock order, without creating an unknown identity.
+        if (!identityStore.lock(customerId)) return;
+        for (Member member : members.findForClosure(customerId)) {
+            // A replay from before event receipts were introduced must not close a verified return.
+            if (occurredAt != null && members.recordClosure(member.getMemberId(), occurredAt) == 0) continue;
+            if (member.getStatus() != MemberStatus.CLOSED) {
+                member.setStatus(MemberStatus.CLOSED);
+                members.save(member);
+                publish("MemberClosed", member, reason);
+                log.debug("closed memberId={} customerId={} reason={}", member.getMemberId(), customerId, reason);
+            }
         }
     }
 
@@ -111,13 +122,19 @@ public class MembershipAggregate {
      * ACTIVE) is left untouched.
      */
     @Transactional
-    public void suspendForTcs(long memberId) {
+    public boolean suspendForTcs(long memberId) {
         Member member = require(memberId);
-        if (member.getStatus() != MemberStatus.ACTIVE) return;
+        if (member.getStatus() != MemberStatus.ACTIVE) return false;
+        Program program = requireProgram(member.getProgramId());
+        if (TcsGracePolicy.evaluate(member.getTcsVersionAccepted(), program.getCurrentTcsVersion(),
+                program.getTcsVersionEffectiveAt(), Instant.now(), graceDays) != TcsGracePolicy.Status.GRACE_EXPIRED) {
+            return false;
+        }
         member.setStatus(MemberStatus.SUSPENDED_TCS);
         members.save(member);
         publish("MemberSuspendedTcs", member, "tcs-grace-expired");
         log.info("suspended memberId={} — T&Cs grace window elapsed", memberId);
+        return true;
     }
 
     /**
@@ -128,12 +145,9 @@ public class MembershipAggregate {
     @Transactional
     public Member acceptTcs(long memberId, int acceptedVersion) {
         Member member = require(memberId);
+        requireCurrentTerms(member.getProgramId(), acceptedVersion);
         member.setTcsVersionAccepted(acceptedVersion);
-        Program program = programs.findById(member.getProgramId())
-                .orElseThrow(() -> CoreException.notFound("PROGRAM_NOT_FOUND",
-                        "programId=" + member.getProgramId()));
-        boolean reactivated = member.getStatus() == MemberStatus.SUSPENDED_TCS
-                && acceptedVersion >= program.getCurrentTcsVersion();
+        boolean reactivated = member.getStatus() == MemberStatus.SUSPENDED_TCS;
         if (reactivated) {
             member.setStatus(MemberStatus.ACTIVE);
         }
@@ -143,8 +157,19 @@ public class MembershipAggregate {
     }
 
     private Member require(long memberId) {
-        return members.findById(memberId)
+        return members.findByIdForUpdate(memberId)
                 .orElseThrow(() -> CoreException.notFound("MEMBER_NOT_FOUND", "memberId=" + memberId));
+    }
+
+    private void requireCurrentTerms(long programId, Integer accepted) {
+        if (accepted == null || accepted != requireProgram(programId).getCurrentTcsVersion()) {
+            throw CoreException.conflict("TCS_VERSION_MISMATCH", "accept the current program terms");
+        }
+    }
+
+    private Program requireProgram(long programId) {
+        return programs.findById(programId)
+                .orElseThrow(() -> CoreException.notFound("PROGRAM_NOT_FOUND", "programId=" + programId));
     }
 
     private void publish(String eventName, Member m, String detail) {

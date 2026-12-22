@@ -142,6 +142,20 @@ class DslInterpreterTest {
     }
 
     @Test
+    void exclusionsRequireAPresentNonBlankField() {
+        for (String operator : java.util.List.of("{\"ne\":\"5411\"}", "{\"nin\":[\"5411\"]}")) {
+            String dsl = """
+                {"dslVersion":1,"earnSource":"CARD_SPEND",
+                 "rows":[{"when":{"mcc":%s},"earn":{"type":"FIXED","points":50}}]}""".formatted(operator);
+            assertThat(eval(dsl, Map.of()).redeemableDelta()).isZero();
+            assertThat(eval(dsl, java.util.Collections.singletonMap("mcc", null)).redeemableDelta()).isZero();
+            for (String value : java.util.List.of("", "  ", "5411"))
+                assertThat(eval(dsl, Map.of("mcc", value)).redeemableDelta()).isZero();
+            assertThat(eval(dsl, Map.of("mcc", "5812")).redeemableDelta()).isEqualTo(50);
+        }
+    }
+
+    @Test
     void absentFieldNeverMatchesNonWildcardCondition() {
         String dsl = """
             {"dslVersion":1,"earnSource":"S","rows":[{"when":{"mcc":"5411"},"earn":{"type":"FIXED","points":1}}]}""";

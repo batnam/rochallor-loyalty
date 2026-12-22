@@ -25,7 +25,7 @@ class TcsGracePolicyTest {
     void okWhenAcceptedMeetsCurrent() {
         // even long after the effective instant, an up-to-date Member is OK
         assertThat(eval(2, 2, EFFECTIVE.plus(100, ChronoUnit.DAYS))).isEqualTo(Status.OK);
-        assertThat(eval(3, 2, EFFECTIVE.plus(100, ChronoUnit.DAYS))).isEqualTo(Status.OK);
+        assertThat(eval(3, 2, EFFECTIVE.plus(100, ChronoUnit.DAYS))).isEqualTo(Status.GRACE_EXPIRED);
     }
 
     @Test

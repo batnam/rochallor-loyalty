@@ -3,6 +3,8 @@ package io.github.batnam.loyalty.core;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.batnam.loyalty.core.config.BankDeployment;
+import io.github.batnam.loyalty.core.api.ProblemAdvice;
+import io.github.batnam.loyalty.core.api.ReservationController;
 import io.github.batnam.loyalty.core.workflow.RuleWorkflows;
 import io.github.batnam.loyalty.core.member.CustomerIdentityStore;
 import io.github.batnam.loyalty.core.api.dto.EarnEventRequest;
@@ -12,6 +14,7 @@ import io.github.batnam.loyalty.core.reversal.ReversalService;
 import io.github.batnam.loyalty.core.reversal.PaymentStore;
 import io.github.batnam.loyalty.core.approval.ApprovalRequest;
 import io.github.batnam.loyalty.core.approval.ApprovalRequestStore;
+import io.github.batnam.loyalty.core.approval.ApprovalStatus;
 import io.github.batnam.loyalty.core.cohort.CohortRepository;
 import io.github.batnam.loyalty.core.cohort.PointCohort;
 import io.github.batnam.loyalty.core.error.CoreException;
@@ -59,6 +62,9 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup;
 import static org.testcontainers.DockerClientFactory.instance;
 
 /**
@@ -341,6 +347,80 @@ class CoreIntegrationTest {
     }
 
     @Test
+    void cashbackFenceRejectsLateHoldButCannotUndoExistingPayout(@Autowired ReservationController controller)
+            throws Exception {
+        var api = standaloneSetup(controller).setControllerAdvice(new ProblemAdvice()).build();
+        long m = newMember(38501);
+        ledger.appendEarn(m, PROGRAM, "earn:38501", 100, 100, "CARD_SPEND", "USD", Instant.now());
+        String body = """
+                {"memberId":%d,"programId":1,"points":80,"rewardId":9}
+                """.formatted(m);
+        for (int i = 0; i < 2; i++) {
+            var fence = api.perform(post("/reservations/cashback/absent/fence")).andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString();
+            assertThat(mapper.readTree(fence).path("status").asText()).isEqualTo("FENCED");
+            var late = api.perform(post("/reservations/cashback").header("X-Customer-Id", "38501")
+                            .header("X-Cashback-Order", "absent").contentType("application/json").content(body))
+                    .andExpect(status().isConflict()).andReturn().getResponse().getContentAsString();
+            assertThat(late).contains("CASHBACK_FENCED");
+        }
+        assertThatThrownBy(() -> reservations.cashbackHold("absent")).isInstanceOf(CoreException.class);
+        var response = api.perform(post("/reservations/cashback").header("X-Customer-Id", "38501")
+                        .header("X-Cashback-Order", "exists").contentType("application/json").content(body))
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
+        long held = mapper.readTree(response).path("reservationId").asLong();
+        for (String state : List.of("RECONCILING", "COMMITTED")) {
+            var result = api.perform(post("/reservations/cashback/exists/fence")).andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString();
+            var receipt = mapper.readTree(result);
+            assertThat(receipt.path("status").asText()).isEqualTo("EXISTS");
+            assertThat(receipt.path("reservation").path("reservationId").asLong()).isEqualTo(held);
+            assertThat(receipt.path("reservation").path("status").asText()).isEqualTo(state);
+            api.perform(post("/reservations/{id}/commit", held).header("X-Cashback-Order", "exists")
+                    .contentType("application/json").content("{\"externalRef\":\"paid\"}")).andExpect(status().isOk());
+        }
+        assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(20);
+    }
+
+    @Test
+    void cashbackFenceSerializesWithUncommittedReserveInEitherOrder() throws Exception {
+        long m = newMember(38502);
+        ledger.appendEarn(m, PROGRAM, "earn:38502", 100, 100, "CARD_SPEND", "USD", Instant.now());
+        var tx = new org.springframework.transaction.support.TransactionTemplate(txManager);
+        try (var pool = Executors.newSingleThreadExecutor()) {
+            for (boolean fenceFirst : List.of(true, false)) {
+                String key = "race-" + fenceFirst;
+                var pending = tx.execute(status -> {
+                    if (fenceFirst) assertThat(reservations.fenceCashback(key)).isEmpty();
+                    else reservations.reserveCashback(m, 38502, PROGRAM, 80, 9L, 5, key);
+                    var other = pool.submit(() -> {
+                        if (fenceFirst) {
+                            assertThatThrownBy(() -> reservations.reserveCashback(m, 38502, PROGRAM, 80, 9L, 5, key))
+                                    .isInstanceOfSatisfying(CoreException.class,
+                                            e -> assertThat(e.code()).isEqualTo("CASHBACK_FENCED"));
+                        } else {
+                            assertThat(reservations.fenceCashback(key).orElseThrow().isReconciling()).isTrue();
+                        }
+                    });
+                    long until = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+                    while (System.nanoTime() < until) {
+                        if (Boolean.TRUE.equals(em.createNativeQuery("""
+                                select exists(select 1 from pg_stat_activity
+                                    where pg_backend_pid()=any(pg_blocking_pids(pid)))
+                                """).getSingleResult())) return other;
+                    }
+                    throw new AssertionError("cashback order did not serialize");
+                });
+                pending.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            }
+        }
+        long held = reservations.cashbackHold("race-false").reservationId();
+        reservations.release(held, "CANCELLED_BEFORE_PAYOUT", "race-false");
+        assertThat(reservations.fenceCashback("race-false").orElseThrow().isReleased()).isTrue();
+        assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(100);
+    }
+
+    @Test
     void unresolvedPayoutSurvivesExpiryAndOnlyItsOrderCanSettle() {
         long m = newMember(2401);
         ledger.appendEarn(m, PROGRAM, "earn:2401", 100, 100, "CARD_SPEND", "USD", Instant.now());
@@ -358,6 +438,282 @@ class CoreIntegrationTest {
         var settled = reservations.commit(id, "paid", null, "order-1");
         assertThat(reservations.commit(id, "paid", null, "order-1").ledgerEntryId()).isEqualTo(settled.ledgerEntryId());
         assertThat(members.findById(m).orElseThrow().getRedeemableBalance()).isEqualTo(20);
+    }
+
+    @Test
+    void optOutPreservesBalancesAndTierOfAnEarnThatWasInFlight() throws Exception {
+        long member = newMember(2961);
+        try (var pool = Executors.newSingleThreadExecutor()) {
+            var pending = new org.springframework.transaction.support.TransactionTemplate(txManager).execute(status -> {
+                ledger.appendEarn(member, PROGRAM, "opt-out-race:1", 60_000, 70, "CARD_SPEND", "USD", Instant.now());
+                em.flush();
+                var optOut = pool.submit(() -> membership.optOut(member));
+                long until = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+                while (System.nanoTime() < until) {
+                    if (Boolean.TRUE.equals(em.createNativeQuery("""
+                            select exists(select 1 from pg_stat_activity
+                              where pg_backend_pid()=any(pg_blocking_pids(pid)))
+                            """).getSingleResult())) return optOut;
+                }
+                throw new AssertionError("opt-out never waited for the earn transaction");
+            });
+            pending.get(10, java.util.concurrent.TimeUnit.SECONDS);
+        }
+        Member saved = members.findById(member).orElseThrow();
+        assertThat(saved.getStatus()).isEqualTo(MemberStatus.OPTED_OUT);
+        assertThat(saved.getRedeemableBalance()).isEqualTo(70);
+        assertThat(saved.getQualifyingBalance()).isEqualTo(60_000);
+        assertThat(saved.getCurrentTierCode()).isEqualTo("SILVER");
+    }
+
+    @Test
+    void sweepSkipsMemberWhoAcceptedTermsAfterCandidateSelection() {
+        long member = newMember(2962);
+        setProgramTcs(PROGRAM, 2, Instant.now().minus(40, ChronoUnit.DAYS));
+        try {
+            assertThat(members.findActiveIdsBehindTcs(PROGRAM, 2)).contains(member);
+            membership.acceptTcs(member, 2);
+            assertThat(membership.suspendForTcs(member)).isFalse();
+            assertThat(members.findById(member).orElseThrow().getStatus()).isEqualTo(MemberStatus.ACTIVE);
+        } finally {
+            setProgramTcs(PROGRAM, 1, Instant.now());
+        }
+    }
+
+    @Test
+    void lateClosureRequiresAnIndependentAdjustmentForTheAffectedEarn(
+            @Autowired io.github.batnam.loyalty.core.consume.MemberLifecycleConsumer lifecycle) throws Exception {
+        long member = newMember(3891);
+        long other = newMember(3892);
+        Instant closed = databaseTime();
+        var earn = new EarnEventRequest("late-close", 3891, member, PROGRAM, "TOPUP", BigDecimal.TEN, "USD",
+                closed, List.of(new Grant("late-close:1", 30, 50, true)));
+        long earned = posting.post(earn).getFirst().entryId();
+        var message = new ConsumerRecord<>("loyalty.member.lifecycle.v1", 0, 1L, "3891", """
+                {"eventId":"closure-3891","customerId":3891,"lifecycleType":"CUSTOMER_CLOSED","occurredAt":"%s"}
+                """.formatted(closed));
+        lifecycle.onLifecycle(message);
+        lifecycle.onLifecycle(message);
+        posting.post(earn);
+        var reviews = approvals.list(ApprovalStatus.REVIEW, "CLOSURE_REVIEW")
+                .stream().filter(r -> r.getMemberId() == member).toList();
+        assertThat(reviews).hasSize(1);
+        assertThat(reviews.getFirst().getTargetId()).isEqualTo(earned);
+        long review = reviews.getFirst().getApprovalRequestId();
+        assertThatThrownBy(() -> approvals.confirm("checker", review, "direct")).isInstanceOf(CoreException.class);
+        assertThatThrownBy(() -> approvals.create("maker", other, PROGRAM, -30L, -50L, "wrong", review))
+                .isInstanceOf(CoreException.class);
+        assertThatThrownBy(() -> approvals.create("system", member, PROGRAM, -30L, -50L, "automatic", review))
+                .isInstanceOf(CoreException.class);
+        var request = approvals.create("maker", member, PROGRAM, -30L, -50L, "closure case", review);
+        long id = request.getApprovalRequestId();
+        assertThatThrownBy(() -> approvals.create("maker", member, PROGRAM, -30L, -50L, "duplicate", review))
+                .isInstanceOf(CoreException.class);
+        assertThatThrownBy(() -> approvals.confirm("maker", id, "self")).isInstanceOf(CoreException.class);
+        assertThatThrownBy(() -> approvals.confirm("system", id, "auto")).isInstanceOf(CoreException.class);
+        var before = members.findById(member).orElseThrow();
+        assertThat(before.getStatus()).isEqualTo(MemberStatus.CLOSED);
+        assertThat(before.getRedeemableBalance()).isEqualTo(50);
+        assertThat(before.getQualifyingBalance()).isEqualTo(30);
+
+        long adjustment = approvals.confirm("checker", id, "independent").getLedgerEntryId();
+        assertThat(approvals.confirm("checker", id, "independent").getLedgerEntryId()).isEqualTo(adjustment);
+        assertThat(approvals.get(review).getLedgerEntryId()).isEqualTo(adjustment);
+        assertThat(members.findById(member).orElseThrow().getRedeemableBalance()).isZero();
+        assertThat(members.findById(member).orElseThrow().getQualifyingBalance()).isZero();
+        assertThat(cohorts.findByMemberIdAndProgramIdOrderByEarnedAtAsc(member, PROGRAM)
+                .getFirst().remaining()).isZero();
+        reversals.reversePaymentEvent("late-close", "late-close-refund", 3891, BigDecimal.TEN, "USD");
+        assertThat(payments.cases(0)).anyMatch(c -> c.reversalId().equals("late-close-refund")
+                && c.reason().equals("CLOSURE_ADJUSTMENT"));
+        assertThat(members.findById(member).orElseThrow().getRedeemableBalance()).isZero();
+        membership.reverify(3891, "test-review", "proof-3891", Instant.now());
+        membership.optIn(PROGRAM, 3891, 1);
+        lifecycle.onLifecycle(message);
+        membership.closeForCustomer(3891, "CUSTOMER_CLOSED", closed);
+        assertThat(members.findById(member).orElseThrow().getStatus()).isEqualTo(MemberStatus.ACTIVE);
+    }
+
+    @Test
+    void checkerCannotDeductAnAwardAlreadyRefundedOrDueForExpiry() {
+        for (long customer : List.of(3894L, 3895L)) {
+            long member = newMember(customer);
+            String event = "closure-overlap-" + customer;
+            Instant closed = databaseTime();
+            posting.post(new EarnEventRequest(event, customer, member, PROGRAM, "TOPUP", BigDecimal.TEN, "USD",
+                    closed, List.of(new Grant(event + ":1", 30, 50, true))));
+            membership.closeForCustomer(customer, "CUSTOMER_CLOSED", closed);
+            var review = approvals.list(ApprovalStatus.REVIEW, "CLOSURE_REVIEW")
+                    .stream().filter(r -> r.getMemberId() == member).findFirst().orElseThrow();
+            var request = approvals.create("maker", member, PROGRAM, -30L, -50L, "case", review.getApprovalRequestId());
+            if (customer == 3894L) {
+                reversals.reversePaymentEvent(event, "refund-" + event, customer, BigDecimal.TEN, "USD");
+            } else {
+                new org.springframework.transaction.support.TransactionTemplate(txManager)
+                        .executeWithoutResult(tx -> firstCohortFallsDue(member));
+            }
+            assertThatThrownBy(() -> approvals.confirm("checker", request.getApprovalRequestId(), "proof-" + event))
+                    .isInstanceOfSatisfying(CoreException.class, e -> assertThat(e.code()).isEqualTo("STALE_CLOSURE_REVIEW"));
+            assertThat(approvals.get(request.getApprovalRequestId()).isPending()).isTrue();
+            assertThat(projections.projection(member, PROGRAM).effectiveRedeemableBalance()).isZero();
+        }
+    }
+
+    @Test
+    void closureRecordedBeforeDelayedReceiptOnlyFlagsEarnsInTheClosedInterval() {
+        long member = newMember(3893);
+        Instant eligible = databaseTime();
+        Instant closed = databaseTime();
+        Instant impacted = databaseTime();
+        membership.closeForCustomer(3893, "CUSTOMER_CLOSED", closed);
+        ledger.appendEarn(member, PROGRAM, "before-close:1", 0, 5, "TOPUP", "USD", eligible);
+        var entry = ledger.appendEarn(member, PROGRAM, "after-close:1", 10, 0, "TOPUP", "USD", impacted);
+        membership.closeForCustomer(3893, "CUSTOMER_CLOSED", closed);
+        assertThat(approvals.list(ApprovalStatus.REVIEW, "CLOSURE_REVIEW"))
+                .filteredOn(r -> r.getMemberId() == member).extracting(ApprovalRequest::getTargetId)
+                .containsExactly(entry.entry().entryId());
+        assertThat(members.findById(member).orElseThrow().getRedeemableBalance()).isEqualTo(5);
+        assertThat(members.findById(member).orElseThrow().getQualifyingBalance()).isEqualTo(10);
+    }
+
+    private long twoCohorts(long customer) {
+        long m = newMember(customer);
+        ledger.appendEarn(m, PROGRAM, "first:" + m, 100, 100, "TOPUP", "USD", Instant.now().minusSeconds(60));
+        ledger.appendEarn(m, PROGRAM, "second:" + m, 100, 100, "TOPUP", "USD", Instant.now());
+        return m;
+    }
+
+    private void firstCohortFallsDue(long memberId) {
+        em.flush();
+        em.createNativeQuery("""
+                update point_cohort set expires_at = now() - interval '1 second'
+                where cohort_id = (select min(cohort_id) from point_cohort where member_id = :member)
+                """).setParameter("member", memberId).executeUpdate();
+        em.clear();
+    }
+
+    @Test
+    @Transactional
+    void duePointsCannotBeReservedBeforeNightlyExpiry() {
+        long m = twoCohorts(2951);
+        firstCohortFallsDue(m);
+        var projection = projections.projection(m, PROGRAM);
+        assertThat(projection.redeemableBalance()).isEqualTo(200);
+        assertThat(projection.effectiveRedeemableBalance()).isEqualTo(100);
+        assertThatThrownBy(() -> reservations.reserve(m, PROGRAM, 101, null, null, "due"))
+                .isInstanceOfSatisfying(CoreException.class, e -> assertThat(e.code()).isEqualTo("BALANCE_INSUFFICIENT"));
+    }
+
+    @Test
+    @Transactional
+    void expiryProtectsTheOriginalCohortUntilSettlement() {
+        long m = twoCohorts(2952);
+        long hold = reservations.reserve(m, PROGRAM, 70, null, null, "protect").reservationId();
+        firstCohortFallsDue(m);
+        assertThat(projections.projection(m, PROGRAM).effectiveRedeemableBalance()).isEqualTo(100);
+        expiry.expireProgram(PROGRAM, Instant.now());
+        assertThat(projections.projection(m, PROGRAM).redeemableBalance()).isEqualTo(170);
+        reservations.commit(hold, "settled");
+        var ordered = cohorts.findByMemberIdAndProgramIdOrderByEarnedAtAsc(m, PROGRAM);
+        assertThat(ordered.getFirst().getExpiredAmount()).isEqualTo(30);
+        assertThat(ordered.getFirst().getConsumedAmount()).isEqualTo(70);
+        assertThat(ordered.getLast().remaining()).isEqualTo(100);
+        assertThat(projections.projection(m, PROGRAM).effectiveRedeemableBalance()).isEqualTo(100);
+    }
+
+    @Test
+    @Transactional
+    void releasedCashbackExpiresImmediatelyWithoutAnotherBatch() {
+        long m = twoCohorts(2953);
+        long hold = reservations.reserveCashback(m, 2953, PROGRAM, 70, null, 5, "declined").reservationId();
+        firstCohortFallsDue(m);
+        reservations.release(hold, "declined", "declined");
+        reservations.release(hold, "retry", "declined");
+        assertThat(projections.projection(m, PROGRAM).redeemableBalance()).isEqualTo(100);
+        assertThat(cohorts.findByMemberIdAndProgramIdOrderByEarnedAtAsc(m, PROGRAM).getFirst()
+                .getExpiredAmount()).isEqualTo(100);
+    }
+
+    @Test
+    @Transactional
+    void settlingInReverseOrderCannotUseTheFirstHoldsPoints() {
+        long m = twoCohorts(2954);
+        reservations.reserve(m, PROGRAM, 70, null, null, "early");
+        long second = reservations.reserve(m, PROGRAM, 80, null, null, "late").reservationId();
+        em.flush();
+        em.clear();
+        reservations.commit(second, "paid");
+        var ordered = cohorts.findByMemberIdAndProgramIdOrderByEarnedAtAsc(m, PROGRAM);
+        assertThat(ordered.getFirst().getConsumedAmount()).isEqualTo(30);
+        assertThat(ordered.getLast().getConsumedAmount()).isEqualTo(50);
+    }
+
+    @Test
+    @Transactional
+    void settlementOfAdjustedPointsDoesNotDrainALaterEarn() {
+        long m = newMember(2955);
+        ledger.appendAdjusted(m, PROGRAM, 0, 100, "goodwill", 2955L, "goodwill:2955", null);
+        long hold = reservations.reserve(m, PROGRAM, 70, null, null, "adjusted").reservationId();
+        ledger.appendEarn(m, PROGRAM, "later:2955", 0, 100, "TOPUP", "USD", Instant.now());
+        em.flush();
+        em.clear();
+        reservations.commit(hold, "paid");
+        assertThat(cohorts.findByMemberIdAndProgramIdOrderByEarnedAtAsc(m, PROGRAM).getFirst().remaining())
+                .isEqualTo(100);
+    }
+
+    @Test
+    @Transactional
+    void refundOfHeldEarnDoesNotMoveTheHoldToAnotherCohort() {
+        long m = newMember(2956);
+        var grant = new Grant("original2956:1", 0, 100, true, new EarnEventRequest.Recovery(false, false, false), null);
+        posting.post(new EarnEventRequest("original2956", 2956, m, PROGRAM, "TOPUP",
+                BigDecimal.TEN, "USD", Instant.now().minusSeconds(1), List.of(grant)));
+        ledger.appendEarn(m, PROGRAM, "other:2956", 0, 100, "TOPUP", "USD", Instant.now());
+        long hold = reservations.reserve(m, PROGRAM, 70, null, null, "refunded").reservationId();
+        reversals.reversePaymentEvent("original2956", "refund2956", 2956, BigDecimal.TEN, "USD");
+        em.flush();
+        em.clear();
+        reservations.commit(hold, "paid");
+        assertThat(projections.projection(m, PROGRAM).redeemableBalance()).isEqualTo(30);
+        assertThat(cohorts.findByMemberIdAndProgramIdOrderByEarnedAtAsc(m, PROGRAM).getLast().remaining())
+                .isEqualTo(100);
+    }
+
+    @Test
+    void simultaneousHoldsAndSettlementRetriesCannotOverspend() throws Exception {
+        long m = twoCohorts(2958);
+        try (var pool = Executors.newFixedThreadPool(4)) {
+            var start = new java.util.concurrent.CyclicBarrier(4);
+            var attempts = new java.util.ArrayList<java.util.concurrent.Future<Long>>();
+            for (int i = 0; i < 4; i++) {
+                String key = "hold-race-" + i;
+                attempts.add(pool.submit(() -> {
+                    start.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    try {
+                        return reservations.reserve(m, PROGRAM, 100, null, null, key).reservationId();
+                    } catch (CoreException rejected) {
+                        assertThat(rejected.code()).isEqualTo("BALANCE_INSUFFICIENT");
+                        return null;
+                    }
+                }));
+            }
+            var held = new java.util.ArrayList<Long>();
+            for (var attempt : attempts) {
+                Long id = attempt.get(10, java.util.concurrent.TimeUnit.SECONDS);
+                if (id != null) held.add(id);
+            }
+            assertThat(held).hasSize(2);
+            assertThat(projections.projection(m, PROGRAM).effectiveRedeemableBalance()).isZero();
+            for (long id : held) {
+                var first = pool.submit(() -> reservations.commit(id, "paid").ledgerEntryId());
+                var retry = pool.submit(() -> reservations.commit(id, "paid").ledgerEntryId());
+                assertThat(first.get()).isEqualTo(retry.get());
+            }
+        }
+        assertThat(projections.projection(m, PROGRAM).redeemableBalance()).isZero();
+        assertThat(cohorts.findByMemberIdAndProgramIdOrderByEarnedAtAsc(m, PROGRAM))
+                .extracting(PointCohort::remaining).containsExactly(0L, 0L);
     }
 
     @Test
@@ -471,6 +827,23 @@ class CoreIntegrationTest {
         // A fresh in-window earn that crosses the threshold lifts the tier.
         ledger.appendEarn(m, PROGRAM, "earn:2011:new", 50_000, 0, "CARD_SPEND", "USD", Instant.now());
         assertThat(members.findById(m).orElseThrow().getCurrentTierCode()).isEqualTo("SILVER");
+    }
+
+    @Test
+    void tierScanCommitsBoundedBatchesWithoutSkippingMembers(@Autowired org.springframework.jdbc.core.JdbcTemplate db) {
+        db.update("""
+                insert into member (program_id, customer_id, current_tier_code, tcs_version_accepted)
+                select ?, id, 'SILVER', 1 from generate_series(800001,800205) id
+                """, PROGRAM);
+        assertThat(tierReeval.reevaluateProgram(PROGRAM, Instant.now())).isGreaterThanOrEqualTo(205);
+        assertThat(db.queryForObject("""
+                select count(*) from member where customer_id between 800001 and 800205
+                  and current_tier_code = 'SILVER'
+                """, Long.class)).isZero();
+        assertThat(db.queryForObject("""
+                select max(n) from (select count(*) n from member
+                  where customer_id between 800001 and 800205 group by xmin) batches
+                """, Long.class)).isLessThanOrEqualTo(100);
     }
 
     @Test
@@ -824,6 +1197,19 @@ class CoreIntegrationTest {
     }
 
     @Test
+    @Transactional
+    void refundSeesUnpostedExpiryUnderTheMemberLock() {
+        long member = newMember(2957);
+        posting.post(new EarnEventRequest("due2957", 2957, member, PROGRAM, "TOPUP", BigDecimal.TEN, "USD",
+                Instant.now(), List.of(new Grant("due2957:1", 0, 100, true))));
+        firstCohortFallsDue(member);
+        reversals.reversePaymentEvent("due2957", "refund2957", 2957, BigDecimal.TEN, "USD");
+        assertThat(payments.cases(0)).anyMatch(r -> r.reversalId().equals("refund2957")
+                && r.reason().equals("EXPIRED_POINTS"));
+        assertThat(projections.projection(member, PROGRAM).redeemableBalance()).isEqualTo(100);
+    }
+
+    @Test
     void amountlessLegacyReversalCannotDeductExpiredOrUnrelatedPoints() {
         long m = newMember(2504);
         ledger.appendEarn(m, PROGRAM, "legacy:7", 100, 100, "CARD_SPEND", "USD",
@@ -870,6 +1256,21 @@ class CoreIntegrationTest {
         assertThat(members.findById(m).orElseThrow().getQualifyingBalance()).isEqualTo(0);
         // Exactly one Reversed entry for that sourceRef.
         assertThat(ledgerRepo.findBySourceRefAndEntryType("evt-REV-1:ruleA", EntryType.Reversed)).isPresent();
+    }
+
+    @Test
+    void termsMustMatchTheCurrentVersionAndCannotBeAcceptedInAdvance() {
+        for (Integer invalid : java.util.Arrays.asList(null, 0, 99)) {
+            assertThatThrownBy(() -> membership.optIn(PROGRAM, 2970, invalid))
+                    .isInstanceOfSatisfying(CoreException.class, e -> assertThat(e.code()).isEqualTo("TCS_VERSION_MISMATCH"));
+        }
+        assertThat(members.findByProgramIdAndCustomerId(PROGRAM, 2970L)).isEmpty();
+        long member = newMember(2970);
+        assertThatThrownBy(() -> membership.acceptTcs(member, 99)).isInstanceOf(CoreException.class);
+        assertThat(members.findById(member).orElseThrow().getTcsVersionAccepted()).isEqualTo(1);
+        membership.optOut(member);
+        assertThatThrownBy(() -> membership.optIn(PROGRAM, 2970, 99)).isInstanceOf(CoreException.class);
+        assertThat(members.findById(member).orElseThrow().getStatus()).isEqualTo(MemberStatus.OPTED_OUT);
     }
 
     @Test
@@ -1108,5 +1509,31 @@ class CoreIntegrationTest {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    @Test
+    void concurrentAuditWritersFollowTheLastCommittedEntry(
+            @Autowired io.github.batnam.loyalty.core.audit.AuditLogWriter audit,
+            @Autowired org.springframework.transaction.support.TransactionOperations tx,
+            @Autowired org.springframework.jdbc.core.JdbcTemplate db) throws Exception {
+        db.execute("create schema audit_race");
+        db.execute("create table audit_race.core_audit_log (like core_audit_log including all)");
+        var start = new java.util.concurrent.CyclicBarrier(6);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(6)) {
+            var writes = java.util.stream.IntStream.range(0, 6).mapToObj(i -> pool.submit(() -> {
+                start.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                tx.executeWithoutResult(status -> {
+                    db.execute("set local search_path to audit_race");
+                    audit.record("writer", "test", "draft", Integer.toString(i), null, null);
+                    if (i == 0) status.setRollbackOnly();
+                });
+                return i;
+            })).toList();
+            for (var write : writes) write.get(15, java.util.concurrent.TimeUnit.SECONDS);
+        }
+        assertThat(db.queryForList("""
+                select prev_hash = lag(row_hash, 1, '') over (order by audit_id) and entity_id <> '0'
+                from audit_race.core_audit_log
+                """, Boolean.class)).hasSize(5).containsOnly(true);
     }
 }

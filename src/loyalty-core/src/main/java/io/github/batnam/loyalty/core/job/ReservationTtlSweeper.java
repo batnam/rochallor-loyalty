@@ -15,8 +15,8 @@ import java.util.List;
 
 /**
  * Reservation TTL Sweeper (L3 §3.3, component 11). Every 60s, releases HELD reservations whose
- * {@code held_until} has elapsed, through the {@code Reservations} port — it never takes the Member
- * lock. ShedLock-guarded so exactly one pod runs each tick. Batched (LIMIT 500) to keep
+ * {@code held_until} has elapsed, through the Reservation Manager under the Member lock.
+ * ShedLock-guarded so exactly one pod runs each tick. Batched (LIMIT 500) to keep
  * transactions bounded; runs again next tick if more remain.
  */
 @Component

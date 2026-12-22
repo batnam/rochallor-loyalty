@@ -1,0 +1,106 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: One private Multi-AZ PostgreSQL writer and standby per service and bank.
+Parameters:
+  Database:
+    Type: String
+    AllowedValues: [loyalty_core, loyalty_earning, loyalty_redemption, loyalty_campaign, workflow]
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetA:
+    Type: AWS::EC2::Subnet::Id
+    Description: Private data subnet in the first AZ.
+  SubnetB:
+    Type: AWS::EC2::Subnet::Id
+    Description: Private data subnet in a different AZ.
+  ServiceGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Dedicated to this database's service and its migration job.
+  AlertsTopic:
+    Type: String
+    Description: Existing regional SNS topic subscribed by the bank's operations team.
+Rules:
+  SameVpc:
+    Assertions:
+      - Assert:
+          Fn::EachMemberEquals: [{Fn::ValueOfAll: ['AWS::EC2::Subnet::Id', VpcId]}, {Ref: VpcId}]
+      - Assert:
+          Fn::EachMemberEquals: [{Fn::ValueOfAll: ['AWS::EC2::SecurityGroup::Id', VpcId]}, {Ref: VpcId}]
+      - Assert:
+          Fn::Not: [{Fn::Contains: [[{Fn::ValueOf: [SubnetA, AvailabilityZone]}], {Fn::ValueOf: [SubnetB, AvailabilityZone]}]}]
+Resources:
+  PrivateSubnets:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Dedicated PostgreSQL subnets
+      SubnetIds: [{Ref: SubnetA}, {Ref: SubnetB}]
+  Inbound:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: PostgreSQL from the owning service
+      VpcId: {Ref: VpcId}
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: {Ref: ServiceGroup}
+  PostgresParameters:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Family: postgres16
+      Description: Require TLS on all PostgreSQL connections
+      Parameters:
+        rds.force_ssl: '1'
+  Writer:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Engine: postgres
+      EngineVersion: '16'
+      DBName: {Ref: Database}
+      DBInstanceClass: db.m6g.large
+      MultiAZ: true
+      PubliclyAccessible: false
+      DBSubnetGroupName: {Ref: PrivateSubnets}
+      DBParameterGroupName: {Ref: PostgresParameters}
+      VPCSecurityGroups: [{Fn::GetAtt: [Inbound, GroupId]}]
+      MasterUsername: rdsoperator
+      ManageMasterUserPassword: true
+      StorageType: gp3
+      StorageEncrypted: true
+      AllocatedStorage: '100'
+      MaxAllocatedStorage: 1000
+      BackupRetentionPeriod: 14
+      DeleteAutomatedBackups: false
+      CopyTagsToSnapshot: true
+      DeletionProtection: true
+  DatabaseEvents:
+    Type: AWS::RDS::EventSubscription
+    Properties:
+      SnsTopicArn: {Ref: AlertsTopic}
+      SourceType: db-instance
+      SourceIds: [{Ref: Writer}]
+      EventCategories: [availability, failure, failover, low storage]
+  FreeSpace:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions: [{Name: DBInstanceIdentifier, Value: {Ref: Writer}}]
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 3
+      ComparisonOperator: LessThanThreshold
+      Threshold: 10737418240
+      TreatMissingData: breaching
+      AlarmActions: [{Ref: AlertsTopic}]
+Outputs:
+  Address:
+    Value: {Fn::GetAtt: [Writer, Endpoint.Address]}
+  Database:
+    Value: {Ref: Database}
+  JdbcUrl:
+    Value:
+      Fn::Sub: 'jdbc:postgresql://${Writer.Endpoint.Address}:${Writer.Endpoint.Port}/${Database}?sslmode=verify-full&sslrootcert=/run/secrets/rds-ca.pem&connectTimeout=5&tcpKeepAlive=true'
+  OperatorSecretArn:
+    Value: {Fn::GetAtt: [Writer, MasterUserSecret.SecretArn]}

@@ -45,7 +45,8 @@ class ReservationManagerTcsGateTest {
             new CoreProperties.Outbox(100));
 
     private final ReservationManager manager =
-            new ReservationManager(reservations, members, programs, ledger, outbox, props);
+            new ReservationManager(reservations, members, programs, ledger, outbox, props,
+                    mock(io.github.batnam.loyalty.core.job.ProgramExpiryProcessor.class));
 
     private static Member member(Integer accepted) {
         Member m = mock(Member.class);
@@ -98,7 +99,7 @@ class ReservationManagerTcsGateTest {
         Program p = program(2, Instant.now());
         when(members.findByIdForUpdate(1L)).thenReturn(Optional.of(m));
         when(programs.findById(7L)).thenReturn(Optional.of(p));
-        when(reservations.sumActiveHeld(anyLong(), any())).thenReturn(0L);
+        when(reservations.unavailablePoints(anyLong(), any())).thenReturn(0L);
         when(reservations.save(any())).thenAnswer(inv -> inv.getArgument(0));
 
         // No T&Cs throw: passes the gate and reaches the balance check (sufficient balance → success).

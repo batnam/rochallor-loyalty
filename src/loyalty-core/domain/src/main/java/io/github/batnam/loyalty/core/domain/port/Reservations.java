@@ -4,14 +4,10 @@ import io.github.batnam.loyalty.core.domain.reservation.Reservation;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
-/**
- * Domain port for the Reservation aggregate. Its lock is deliberately separate from the
- * Member's: {@link #findForUpdate} locks only the {@code point_reservation} row, and
- * {@link #sumActiveHeld} is an O(1) aggregate — so commit/release/sweep never contend on the Member
- * write lock. Two adapters satisfy it: a JPA-backed one in production and an in-memory fake in tests.
- */
+/** Reservation transitions lock the reservation first, then the Member before changing availability. */
 public interface Reservations {
 
     /** Insert a new HELD reservation, or persist a transition on an existing one. Returns the saved aggregate. */
@@ -20,11 +16,19 @@ public interface Reservations {
     /** The reservation created under {@code idempotencyKey}, if any (the reserve idempotency gate). */
     Optional<Reservation> findByIdempotencyKey(String idempotencyKey);
 
+    /** Serialize reserve and pre-dispatch cancellation even before a reservation exists. */
+    void lockCashbackOrder(String key);
+    boolean isFenced(String key);
+    void fence(String key);
+
     /** Load a reservation under a pessimistic row lock for a commit/release transition. */
     Optional<Reservation> findForUpdate(long reservationId);
 
-    /** Sum of points currently HELD and not yet expired — the deduction in Effective Redeemable Balance. */
-    long sumActiveHeld(long memberId, Instant now);
+    /** Active holds plus any due points still awaiting the expiry posting. */
+    long unavailablePoints(long memberId, Instant now);
+
+    /** The part of this hold backed by each cohort, fixed when it was created. */
+    Map<Long, Long> allocations(long reservationId);
 
     /** Up to {@code limit} HELD reservations whose TTL has elapsed (oldest first), for the sweeper. */
     List<Reservation> findExpiredHeld(Instant now, int limit);

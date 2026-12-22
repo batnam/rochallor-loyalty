@@ -67,9 +67,11 @@ class RuleEngineTest {
             new EarningProperties.Recovery(20,60,500,24));
 
     private final ObjectMapper mapper = new ObjectMapper().registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule());
-    private final RuleEngine engine = new RuleEngine(idem, rules, sourceCaps, new DslInterpreter(),
-            caps, ledger, new PolicyDelivery(idem, mock(org.springframework.jdbc.core.JdbcTemplate.class), mapper, outbox, props),
-            org.springframework.transaction.support.TransactionOperations.withoutTransaction(), mapper,
+    private final org.springframework.transaction.support.TransactionOperations transactions =
+            org.springframework.transaction.support.TransactionOperations.withoutTransaction();
+    private final RuleEngine engine = new RuleEngine(rules, sourceCaps, new DslInterpreter(),
+            caps, ledger, new PolicyDelivery(idem, mock(org.springframework.jdbc.core.JdbcTemplate.class),
+                    mapper, outbox, props, ledger, transactions), transactions, mapper,
             mock(io.github.batnam.loyalty.earning.replay.EarnEventLogRepository.class),
             mock(io.github.batnam.loyalty.earning.policy.PolicyEvaluator.class),
             mock(io.github.batnam.loyalty.earning.member.MemberResolver.class));

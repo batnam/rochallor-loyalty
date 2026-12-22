@@ -4,6 +4,7 @@ import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
+import org.apache.kafka.common.utils.Utils;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -15,7 +16,9 @@ import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.listener.ContainerProperties;
 
+import java.io.IOException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -28,6 +31,7 @@ import java.util.Map;
 public class KafkaConfig {
 
     private final String bootstrapServers;
+    private Map<String, Object> tls = Map.of();
     private final String groupId;
 
     public KafkaConfig(@Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
@@ -36,9 +40,23 @@ public class KafkaConfig {
         this.groupId = groupId;
     }
 
+    @Value("${KAFKA_COMMAND_CONFIG:#{null}}")
+    void clientSettings(String path) throws IOException {
+        if (path == null) return;
+        var settings = Utils.loadProps(path, List.of("security.protocol", "ssl.endpoint.identification.algorithm",
+                "ssl.truststore.type", "ssl.truststore.location", "ssl.truststore.password",
+                "ssl.keystore.type", "ssl.keystore.location", "ssl.keystore.password", "ssl.key.password"));
+        if (!"SSL".equals(settings.getProperty("security.protocol"))
+                || !"https".equalsIgnoreCase(settings.getProperty("ssl.endpoint.identification.algorithm", "https"))
+                || settings.getProperty("ssl.keystore.location", "").isBlank()) {
+            throw new IllegalArgumentException("Kafka requires SSL, hostname verification and a client keystore");
+        }
+        tls = Utils.propsToMap(settings);
+    }
+
     @Bean
     public KafkaTemplate<String, String> kafkaTemplate() {
-        Map<String, Object> props = new HashMap<>();
+        Map<String, Object> props = new HashMap<>(tls);
         props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
         props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
@@ -49,7 +67,7 @@ public class KafkaConfig {
 
     @Bean
     public ConsumerFactory<String, String> consumerFactory() {
-        Map<String, Object> props = new HashMap<>();
+        Map<String, Object> props = new HashMap<>(tls);
         props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         props.put(ConsumerConfig.GROUP_ID_CONFIG, groupId);
         props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);

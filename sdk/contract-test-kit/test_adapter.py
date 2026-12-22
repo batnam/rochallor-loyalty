@@ -25,7 +25,9 @@ def test_declared_capabilities(adapter, required):
     assert required <= set(capabilities)
 
 
-def test_settlement_and_replay(adapter, required, card):
+@pytest.mark.parametrize("transaction_id", ["txn-001", "review-ĐàNẵng"])
+def test_settlement_and_replay(adapter, required, card, transaction_id):
+    card["transactionId"] = transaction_id
     if "card" not in required:
         pytest.skip("card not selected")
     for stage in ("INITIATED", "AUTHORISED", "SETTLED", "AUTHORISED", "SETTLED"):

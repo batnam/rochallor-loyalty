@@ -50,7 +50,7 @@ public class PointReservation {
     @Column(name = "held_until", nullable = false)
     private Instant heldUntil;
 
-    @Column(name = "created_at", nullable = false, updatable = false, insertable = false)
+    @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
     @Column(name = "updated_at", nullable = false)
@@ -60,7 +60,7 @@ public class PointReservation {
     }
 
     public static PointReservation hold(Long memberId, Long programId, long points, Long rewardId,
-                                        String idempotencyKey, Instant heldUntil) {
+                                        String idempotencyKey, Instant heldUntil, Instant createdAt) {
         PointReservation r = new PointReservation();
         r.memberId = memberId;
         r.programId = programId;
@@ -69,7 +69,8 @@ public class PointReservation {
         r.idempotencyKey = idempotencyKey;
         r.heldUntil = heldUntil;
         r.status = ReservationStatus.HELD;
-        r.updatedAt = Instant.now();
+        r.createdAt = createdAt;
+        r.updatedAt = createdAt;
         return r;
     }
 

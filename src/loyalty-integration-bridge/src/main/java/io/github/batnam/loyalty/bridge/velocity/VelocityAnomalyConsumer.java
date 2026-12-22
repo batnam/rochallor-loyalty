@@ -7,17 +7,17 @@ import io.github.batnam.loyalty.bridge.config.BridgeTopics;
 import io.github.batnam.loyalty.bridge.config.VelocityProperties;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.header.Header;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Cross-cutting fraud detector. Tails the Bridge's own
@@ -38,54 +38,55 @@ public class VelocityAnomalyConsumer {
     private static final String[] PROPAGATED_HEADERS = {"traceparent", "source"};
 
     private final VelocityProperties cfg;
-    private final SlidingWindowCounterStore store;
+    private final VelocityPartitions partitions;
     private final ObjectMapper mapper;
     private final KafkaTemplate<String, String> kafka;
     private final BridgeTopics topics;
-    private final Set<Long> alerted = ConcurrentHashMap.newKeySet();
 
     public VelocityAnomalyConsumer(VelocityProperties cfg,
-                                   SlidingWindowCounterStore store,
+                                   VelocityPartitions partitions,
                                    ObjectMapper mapper,
                                    KafkaTemplate<String, String> kafka,
                                    BridgeTopics topics) {
         this.cfg = cfg;
-        this.store = store;
+        this.partitions = partitions;
         this.mapper = mapper;
         this.kafka = kafka;
         this.topics = topics;
     }
 
-    @KafkaListener(
+    @KafkaListener(id = "velocity", containerFactory = "velocityListenerFactory",
             topics = "${bridge.topics.earn-translated}",
             groupId = "${spring.application.name}-velocity")
-    public void onEarn(ConsumerRecord<String, String> record) throws Exception {
+    public void onEarn(ConsumerRecord<String, String> record, Acknowledgment ack) throws Exception {
         if (!cfg.enabled()) {
+            ack.acknowledge();
             return;
         }
+        var partition = partitions.get(new TopicPartition(record.topic(), record.partition()));
+        boolean replay = record.offset() < partition.resumeOffset();
         EarnEvent earn = mapper.readValue(record.value(), EarnEvent.class);
-        if (earn.customerId() == null) {
-            return;
-        }
-        Instant now = Instant.now();
-        Instant eventAt = earn.occurredAt() != null ? earn.occurredAt() : now;
-
-        int count = store.recordAndCount(
-                earn.customerId(), eventAt, Duration.ofDays(cfg.windowDays()), now);
-
-        if (count > cfg.maxEarnsPerWindow()) {
-            if (alerted.add(earn.customerId())) {   // first crossing only
-                emitAlert(earn.customerId(), count, now, record);
+        if (earn.customerId() != null && earn.eventId() != null && !earn.eventId().isBlank() && earn.occurredAt() != null) {
+            Instant now = Instant.now();
+            int count = partition.window().recordAndCount(earn.customerId(), earn.eventId(), earn.occurredAt(),
+                    Duration.ofDays(cfg.windowDays()), now);
+            if (!replay && count == cfg.maxEarnsPerWindow() + 1) {
+                try {
+                    emitAlert(earn, count, now, record);
+                } catch (Exception failure) {
+                    partition.window().undo(earn.customerId(), earn.eventId(), earn.occurredAt());
+                    throw failure;
+                }
             }
-        } else {
-            alerted.remove(earn.customerId());       // reset once back below threshold
         }
+        if (!replay) ack.acknowledge();
     }
 
-    private void emitAlert(long customerId, int count, Instant now, ConsumerRecord<String, String> trigger)
+    private void emitAlert(EarnEvent earn, int count, Instant now, ConsumerRecord<String, String> trigger)
             throws Exception {
+        long customerId = earn.customerId();
         FraudAlert alert = new FraudAlert(
-                "velocity-spike:" + customerId + ":" + now.toEpochMilli(),
+                "velocity-spike:" + customerId + ":" + earn.eventId(),
                 EVENT_TYPE,
                 now,
                 1,
@@ -106,7 +107,7 @@ public class VelocityAnomalyConsumer {
                 out.headers().add(name, h.value());
             }
         }
-        kafka.send(out);
+        kafka.send(out).join();
         log.warn("EARN_VELOCITY_SPIKE customerId={} count={} > threshold={} over {}d",
                 customerId, count, cfg.maxEarnsPerWindow(), cfg.windowDays());
     }

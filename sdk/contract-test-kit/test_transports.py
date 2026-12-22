@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "adapters"))
-from ingress import Journal, import_batch, lookup_customer, receive_kafka
+from ingress import Journal, SourceArchive, import_batch, lookup_customer, receive_kafka
 
 
 def test_soap_lookup_only_uses_a_matching_reference():
@@ -109,3 +109,91 @@ def test_never_checkpoints_a_corrupt_mapping(tmp_path, monkeypatch, profile, mut
         with pytest.raises(ValueError):
             journal.receive(card)
         assert journal.pending() == 0
+
+
+@pytest.fixture
+def card(profile):
+    identity = profile["identity"]
+    customer = {"CIF": "00012", "UUID": "01234567-89ab-4cde-8f01-0123456789ab", "TEXT": "C-00005"}
+    return {"source": identity["source"], "externalId": customer[identity["format"]], "amount": "37",
+            "stage": "SETTLED", "transactionId": "before", "currency": next(iter(profile["currencies"])),
+            "occurredAt": "2026-04-01T00:30:00Z"}
+
+
+def test_restore_after_losing_the_delivery_journal(tmp_path, adapter, profile, card):
+    bank = tmp_path / "bank.sqlite"
+    state = tmp_path / "delivery.sqlite"
+    with SourceArchive.create(bank, profile) as archive, Journal(state, adapter, profile, archive=archive) as journal:
+        journal.receive(card)
+        journal.deliver(Mock())
+        cut = archive.checkpoint()
+        later = {**card, "transactionId": "after"}
+        journal.receive(later, headers={"source": "bank", "traceparent": "t1", "account": "private"})
+        assert journal.receive(later) == "DUPLICATE"
+        assert journal.receive({**later, "amount": "99"}) == "CONFLICT"
+        journal.deliver(Mock())
+        end = archive.checkpoint()
+        journal.receive({**card, "transactionId": "future"})
+
+    state.unlink()
+    with SourceArchive(bank, profile) as archive:
+        with pytest.raises(TimeoutError):
+            archive.replay(Mock(side_effect=TimeoutError), after=cut, through=end)
+        sent = []
+        archive.replay(lambda event, headers: sent.append((event, headers)), after=cut, through=end)
+        assert [e["event"]["eventId"] for e, _ in sent] == ["after"]
+        assert sent[0][0]["event"]["amountMinor"] == 37 * 10**profile["currencies"][card["currency"]]
+        assert sent[0][1] == {"source": "bank", "traceparent": "t1"}
+
+
+def test_pinned_archive_cannot_be_omitted_or_replaced(tmp_path, profile):
+    state = tmp_path / "delivery"
+    other = {**profile, "bankId": "other"}
+    with SourceArchive.create(tmp_path / "archive", profile) as a, SourceArchive.create(tmp_path / "new", profile) as b:
+        with pytest.raises(ValueError):
+            Journal(tmp_path / "other", "", other, archive=a)
+        with Journal(state, "", profile, archive=a):
+            cut = a.checkpoint()
+        for incorrect in (None, b):
+            with pytest.raises(ValueError):
+                Journal(state, "", profile, archive=incorrect)
+        with pytest.raises(ValueError):
+            a.replay(Mock(), after=b.checkpoint(), through=cut)
+        with pytest.raises(ValueError):
+            a.replay(Mock(), after=cut, through=cut[:-1] + "1")
+
+
+def test_archive_conflict_blocks_input_offset_and_publication(tmp_path, adapter, profile, card):
+    consumer, message = Mock(), Mock()
+    message.error.return_value = None
+    message.headers.return_value = []
+    state, bank = tmp_path / "queue", tmp_path / "recovery"
+    with SourceArchive.create(bank, profile) as archive:
+        with Journal(state, adapter, profile, archive=archive) as journal:
+            journal.receive(card)
+    with SourceArchive(bank, profile) as archive, Journal(tmp_path / "fresh", adapter, profile, archive=archive) as journal:
+        message.value.return_value = json.dumps({**card, "amount": "99"}).encode()
+        with pytest.raises(ValueError, match="conflicts"):
+            receive_kafka(journal, consumer, message)
+        consumer.commit.assert_not_called()
+        assert journal.pending() == 0
+
+
+def test_journal_cannot_resume_from_a_stale_archive(tmp_path, adapter, profile, card):
+    path = tmp_path / "bank"
+    state = tmp_path / "state"
+    with Journal(state, adapter, profile) as journal:
+        journal.receive(card)
+        journal.deliver(Mock())
+    with SourceArchive.create(path, profile) as archive:
+        start = archive.checkpoint()
+        with Journal(state, adapter, profile, archive=archive) as journal:
+            published = []
+            archive.replay(lambda event, _: published.append(event["event"]["eventId"]),
+                           after=start, through=archive.checkpoint())
+            assert published == ["before"]
+            old_copy = path.read_bytes()
+            journal.receive({**card, "transactionId": "next"})
+    path.write_bytes(old_copy)
+    with SourceArchive(path, profile) as archive, pytest.raises(ValueError, match="behind"):
+        Journal(state, adapter, profile, archive=archive)

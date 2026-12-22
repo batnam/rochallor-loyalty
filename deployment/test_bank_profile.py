@@ -1,5 +1,6 @@
 """Lab profile compiler tests. Run from the repository root with unittest discovery."""
 import json
+import subprocess
 import unittest
 from copy import deepcopy
 from pathlib import Path
@@ -14,6 +15,50 @@ def profile(bank):
 
 
 class Profiles(unittest.TestCase):
+    def test_capacity_topic_rejects_partition_drift_without_altering_it(self):
+        services = compile_profile(profile("bank-b"), "bank-b", capacity=True)["services"]
+        job = services["translated-topic"]
+        self.assertEqual(job["depends_on"]["kafka"]["condition"], "service_healthy")
+        # Emulate kafka-topics.sh. Any other operation, including --alter, fails the job.
+        broker = """
+        topics() {
+            case "$*" in
+                *"--create --if-not-exists"*"--topic loyalty.earn.translated.v1 --partitions 12 "*) ;;
+                *"--describe"*) echo "Topic: loyalty.earn.translated.v1  PartitionCount: $COUNT  ReplicationFactor: 1" ;;
+                *) return 9 ;;
+            esac
+        }
+        """
+        *command, script = job["entrypoint"]
+        for count in (1, 12, 13, 120):
+            with self.subTest(count=count):
+                result = subprocess.run([*command, broker + script.replace("/opt/kafka/bin/kafka-topics.sh", "topics")],
+                                        env={"COUNT": str(count)}, capture_output=True)
+                self.assertEqual(result.returncode, 0 if count == 12 else 1, result.stderr)
+
+    def test_capacity_is_opt_in_and_only_changes_earning_path(self):
+        for bank in ("bank-a", "bank-b", "bank-c"):
+            with self.subTest(bank=bank):
+                doc = profile(bank)
+                base = compile_profile(doc, bank)["services"]
+                scaled = compile_profile(doc, bank, capacity=True)["services"]
+                self.assertEqual(set(scaled), set(base) | {"translated-topic"})
+                self.assertNotIn("deploy", base["loyalty-earning"])
+                self.assertEqual(scaled["loyalty-earning"]["deploy"], {"replicas": 4})
+                for name in ("loyalty-earning", "loyalty-integration-bridge"):
+                    self.assertEqual(scaled[name]["depends_on"]["translated-topic"]["condition"],
+                                     "service_completed_successfully")
+                for name, service in base.items():
+                    old = json.loads(service["environment"]["SPRING_APPLICATION_JSON"])
+                    settings = json.loads(scaled[name]["environment"]["SPRING_APPLICATION_JSON"])
+                    if name in ("loyalty-earning", "loyalty-core"):
+                        section = name.removeprefix("loyalty-")
+                        self.assertNotIn("outbox", old.get(section, {}))
+                        old.setdefault(section, {})["outbox"] = {"relay-batch-size": 400}
+                    if name == "loyalty-earning":
+                        old["earning"].update({"session-timeout-ms": 6000, "heartbeat-interval-ms": 1500})
+                    self.assertEqual(settings, old)
+
     def test_samples_produce_seven_consistent_inputs(self):
         services = {p.name for p in (ROOT / "src").glob("loyalty-*") if p.is_dir()}
         for bank, currency in (("bank-a", "VND"), ("bank-b", "USD"), ("bank-c", "THB")):

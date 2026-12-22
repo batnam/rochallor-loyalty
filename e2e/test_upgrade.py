@@ -33,6 +33,17 @@ def test_inflight_sagas_and_old_keys_survive_upgrade():
     """).splitlines() == ["a|FULFILLING|old-voucher|12|t|t", "b|COMMITTED|old-payout|13|t|t"]
 
 
+def test_upgrade_defers_unsettled_open_draw_but_preserves_closed_results():
+    assert upgrade("campaign", 4, """
+        INSERT INTO drawing (campaign_id, program_id, entry_window_start, entry_window_end, draw_at, status)
+        VALUES (1,1,now()-interval '2 days',now()-interval '1 day',now(),'CLOSED');
+        INSERT INTO drawing_entry(drawing_id,member_id,saga_id,idempotency_key)
+        VALUES (1,10,20,'open'),(2,11,21,'closed');
+    """, """
+        SELECT idempotency_key,settlement,ledger_entry_id IS NULL FROM drawing_entry ORDER BY entry_id;
+    """).splitlines() == ["open|PENDING|t", "closed|COMMITTED|t"]
+
+
 def test_legacy_balance_and_reversal_survive_upgrade():
     assert upgrade("core", 7, """
         INSERT INTO member(program_id,customer_id) VALUES (1,7);
@@ -43,6 +54,38 @@ def test_legacy_balance_and_reversal_survive_upgrade():
         FROM point_ledger WHERE source_ref='old';
         SELECT source,external_id,customer_id FROM customer_identity;
     """).splitlines() == ["2|0|0|0", "CIF|7|7"]
+
+
+def test_v25_holds_pin_eligible_cohorts_and_late_closure_needs_one_review():
+    assert upgrade("core", 25, """
+        INSERT INTO member(program_id,customer_id,status,redeemable_balance) VALUES (1,52,'CLOSED',230);
+        INSERT INTO point_ledger(member_id,program_id,entry_type,qualifying_delta,redeemable_delta,
+                                 source_ref,occurred_at,created_at)
+        SELECT 1,1,'Earned',0,50,ref,now()-earned*interval '1 hour',now()-posted*interval '1 hour'
+        FROM (VALUES ('expired',9,9),('posted-late',8,1),('newest',5,5),('old-a',6,6),('old-b',6,6))
+             AS grants(ref,earned,posted);
+        INSERT INTO point_cohort(entry_id,member_id,program_id,original_amount,consumed_amount,earned_at,expires_at)
+        SELECT entry_id,1,1,50,CASE WHEN source_ref='old-a' THEN 20 ELSE 0 END,occurred_at,
+               CASE source_ref WHEN 'expired' THEN now()-interval '4 hours'
+                               WHEN 'old-a' THEN now()-interval '1 hour' ELSE now()+interval '1 day' END
+        FROM point_ledger ORDER BY entry_id;
+        INSERT INTO point_ledger(member_id,program_id,entry_type,qualifying_delta,redeemable_delta,source_ref)
+        VALUES (1,1,'Redeemed',0,-20,'spent');
+        INSERT INTO point_reservation(member_id,program_id,points,status,created_at,held_until)
+        VALUES (1,1,10,'HELD',now()-interval '3 hours',now()-interval '1 hour'),
+               (1,1,20,'RELEASED',now()-interval '3 hours',now()+interval '1 hour'),
+               (1,1,50,'RECONCILING',now()-interval '2 hours',now()-interval '1 hour'),
+               (1,1,40,'HELD',now()-interval '90 minutes',now()+interval '1 hour');
+        INSERT INTO late_member_closure(member_id,closed_from)
+        VALUES (1,now()-interval '330 minutes'),(1,now()-interval '315 minutes');
+    """, """
+        SELECT r.reservation_id,l.source_ref,r.points FROM reservation_cohort r
+        JOIN point_cohort c USING(cohort_id) JOIN point_ledger l USING(entry_id)
+        ORDER BY r.reservation_id, c.earned_at, c.cohort_id;
+        SELECT a.status,l.source_ref FROM approval_request a JOIN point_ledger l ON l.entry_id=a.target_id
+        WHERE a.request_type='CLOSURE_REVIEW';
+        SELECT redeemable_balance,(SELECT sum(redeemable_delta) FROM point_ledger) FROM member;
+    """).splitlines() == ["3|old-a|30", "3|old-b|20", "4|old-b|30", "4|newest|10", "REVIEW|newest", "230|230"]
 
 
 def test_delivered_earn_is_not_requeued_on_upgrade():

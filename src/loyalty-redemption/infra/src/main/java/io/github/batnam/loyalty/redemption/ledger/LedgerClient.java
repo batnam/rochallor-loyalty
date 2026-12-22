@@ -2,6 +2,7 @@ package io.github.batnam.loyalty.redemption.ledger;
 
 import io.github.batnam.loyalty.redemption.config.RedemptionProperties;
 import io.github.batnam.loyalty.redemption.saga.CashbackOrder;
+import io.github.batnam.loyalty.redemption.ledger.LedgerDtos.CashbackFence;
 import io.github.batnam.loyalty.redemption.ledger.LedgerDtos.CommitRequest;
 import io.github.batnam.loyalty.redemption.ledger.LedgerDtos.MemberProjectionResponse;
 import io.github.batnam.loyalty.redemption.ledger.LedgerDtos.ReleaseRequest;
@@ -10,6 +11,7 @@ import io.github.batnam.loyalty.redemption.ledger.LedgerDtos.ReserveRequest;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
 
 /**
  * Ledger Client (L3 §4 component 11) — the Anti-Corruption boundary to loyalty-core's two-phase
@@ -44,8 +46,8 @@ public class LedgerClient {
         return resp;
     }
 
-    public ReservationResponse findCashback(String orderId) {
-        return core.get().uri("/reservations/cashback/{id}", orderId).retrieve().body(ReservationResponse.class);
+    public CashbackFence fenceCashback(String orderId) {
+        return core.post().uri("/reservations/cashback/{id}/fence", orderId).retrieve().body(CashbackFence.class);
     }
 
     public ReservationResponse reserveCashback(long memberId, long customerId, long programId, long points,
@@ -74,8 +76,10 @@ public class LedgerClient {
                 .body(new CommitRequest(externalRef, qualifyingDelta))
                 .retrieve()
                 .body(ReservationResponse.class);
-        if (resp == null) {
-            throw new IllegalStateException("loyalty-core commit returned no body for reservation " + reservationId);
+        if (resp == null || !Long.valueOf(reservationId).equals(resp.reservationId())
+                || !"COMMITTED".equals(resp.status()) || resp.ledgerEntryId() == null || resp.ledgerEntryId() <= 0
+                || resp.externalRef() != null && !resp.externalRef().equals(externalRef)) {
+            throw new RestClientException("invalid debit receipt for reservation " + reservationId);
         }
         return resp.ledgerEntryId();
     }

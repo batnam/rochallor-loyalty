@@ -2,7 +2,6 @@ package io.github.batnam.loyalty.core.job;
 
 import io.github.batnam.loyalty.core.config.CoreProperties;
 import io.github.batnam.loyalty.core.domain.member.TcsGracePolicy;
-import io.github.batnam.loyalty.core.member.Member;
 import io.github.batnam.loyalty.core.member.MemberRepository;
 import io.github.batnam.loyalty.core.member.MembershipAggregate;
 import io.github.batnam.loyalty.core.program.Program;
@@ -45,14 +44,11 @@ public class TcsGraceJob {
         Instant now = Instant.now();
         int suspended = 0;
         for (Program p : programs.findAll()) {
-            for (Member m : members.findActiveBehindTcs(p.getProgramId(), p.getCurrentTcsVersion())) {
-                TcsGracePolicy.Status status = TcsGracePolicy.evaluate(
-                        m.getTcsVersionAccepted(), p.getCurrentTcsVersion(),
-                        p.getTcsVersionEffectiveAt(), now, graceDays);
-                if (status == TcsGracePolicy.Status.GRACE_EXPIRED) {
-                    membership.suspendForTcs(m.getMemberId());
-                    suspended++;
-                }
+            // Skip the whole program while even a member with no acceptance is still in grace.
+            if (TcsGracePolicy.evaluate(null, p.getCurrentTcsVersion(), p.getTcsVersionEffectiveAt(),
+                    now, graceDays) != TcsGracePolicy.Status.GRACE_EXPIRED) continue;
+            for (long id : members.findActiveIdsBehindTcs(p.getProgramId(), p.getCurrentTcsVersion())) {
+                if (membership.suspendForTcs(id)) suspended++;
             }
         }
         log.info("tcs-grace job finished — {} member(s) suspended for elapsed T&Cs grace", suspended);

@@ -54,7 +54,7 @@ public final class InMemoryMembers implements Members {
     }
 
     @Override
-    public Member loadForUpdate(long memberId) {
+    public Member loadForUpdate(long memberId, boolean includeOpenCohorts) {
         State s = rows.get(memberId);
         if (s == null) {
             throw new IllegalArgumentException("unknown memberId=" + memberId);

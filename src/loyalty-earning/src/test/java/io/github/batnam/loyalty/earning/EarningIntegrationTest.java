@@ -102,6 +102,9 @@ class EarningIntegrationTest {
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);
         registry.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
+        registry.add("earning.session-timeout-ms", () -> 6000);
+        registry.add("earning.heartbeat-interval-ms", () -> 1500);
+        registry.add("earning.outbox.relay-batch-size", () -> 400);
         registry.add("earning.core.base-url", CORE::baseUrl);
         registry.add("bank.id", () -> "lab");
         registry.add("bank.modules.key", () -> "module-test");
@@ -143,6 +146,7 @@ class EarningIntegrationTest {
     }
 
     @Autowired RuleEngine engine;
+    @Autowired io.github.batnam.loyalty.earning.policy.PolicyDelivery delivery;
     @MockitoSpyBean LedgerClient ledger;
     @Autowired EarnSourceRegistry registry;
     @Autowired EarnSourceRepository earnSources;
@@ -215,6 +219,17 @@ class EarningIntegrationTest {
     @Autowired io.github.batnam.loyalty.earning.config.EarningProperties props;
 
     @Test
+    void capacitySettingsReachTheConsumerAndOutbox(
+            @Autowired org.springframework.kafka.core.ConsumerFactory<String, String> factory) {
+        assertThat(factory.getConfigurationProperties())
+                .containsEntry("session.timeout.ms", 6000)
+                .containsEntry("heartbeat.interval.ms", 1500)
+                .containsEntry("group.id", "loyalty-earning")
+                .containsEntry("enable.auto.commit", false);
+        assertThat(props.outbox().relayBatchSize()).isEqualTo(400);
+    }
+
+    @Test
     void replayOnlyRetriesDelayedProgramEvenWhenTheCustomerLaterJoinsAnother() throws Exception {
         var listener = new io.github.batnam.loyalty.earning.consume.EarnEventConsumer(
                 mapper, replayStore, resolver, engine, props, true);
@@ -239,6 +254,24 @@ class EarningIntegrationTest {
         assertThat(idempotency.findAll()).hasSize(2).allMatch(row -> row.getPendingRequest() == null);
         assertThat(postedGrants()).isEqualTo(1);
         assertThat(replayStore.count()).isOne();
+    }
+
+    @Test
+    void unicodeEventIdsSurviveCoreDeliveryAndReplayWithOrWithoutTargets() throws Exception {
+        activeRule(RATE_RULE);
+        var listener = new io.github.batnam.loyalty.earning.consume.EarnEventConsumer(
+                mapper, replayStore, resolver, engine, props, true);
+        for (boolean eligible : List.of(true, false)) {
+            String id = "review-ĐàNẵng-" + eligible;
+            String body = mapper.writeValueAsString(cardSpend(id, 25000));
+            CORE.stubFor(get(urlPathEqualTo("/members/earn-targets")).willReturn(okJson(eligible
+                    ? "[{\"memberId\":41,\"programId\":1,\"status\":\"ACTIVE\"}]" : "[]")));
+            listener.onEarnEvent(body);
+            listener.onEarnEvent(body);
+            String path = eligible ? "/ledger/earn-events" : "/ledger/earn-events/no-targets";
+            CORE.verify(1, postRequestedFor(urlEqualTo(path)).withRequestBody(matchingJsonPath("$.eventId", equalTo(id))));
+        }
+        assertThat(postedGrants()).isOne();
     }
 
     @Test
@@ -478,6 +511,25 @@ class EarningIntegrationTest {
     }
 
     @Test
+    void overflowingCapCannotBeSavedOrActivatedFromAnOldDraft() throws Exception {
+        var rule = mapper.readTree("""
+                {"dslVersion":1,"earnSource":"CARD_SPEND",
+                 "rows":[{"when":{"amount":"*"},"earn":{"type":"FIXED","points":50}}],
+                 "caps":{"perEventMax":2147483648}}""");
+        var source = cardSpendSourceId();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                registry.createRule("maker", PROGRAM, source, rule, null, null, null))
+                .hasMessageContaining("perEventMax");
+        assertThat(ruleRepo.count()).isZero();
+
+        var old = ruleRepo.save(EarningRule.draft(PROGRAM, source, rule.toString(), null, null, null));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                registry.transitionStatus("checker", old.getRuleId(), RuleStatus.ACTIVE, "approved"))
+                .hasMessageContaining("perEventMax");
+        assertThat(ruleRepo.findById(old.getRuleId()).orElseThrow().getStatus()).isEqualTo(RuleStatus.DRAFT);
+    }
+
+    @Test
     void dryRunReplaysWindowWithNoSideEffects() {
         long ruleId = activeRule(RATE_RULE);
         Instant t = Instant.parse("2026-05-30T09:00:00Z");
@@ -701,6 +753,35 @@ class EarningIntegrationTest {
         assertThat(caps.count()).isZero();
         assertThat(postedGrants()).isZero();
         assertThat(idempotency.count()).isZero();
+    }
+
+    @Test
+    void v1HistoryAndLivePolicyUseTheSameBankCalendarAcrossMidnight() throws Exception {
+        var zone = java.time.ZoneId.of(env.getProperty("bank.zone", "UTC"));
+        var midnight = java.time.LocalDate.of(2026, 5, 31).atStartOfDay(zone).toInstant();
+        for (var at : List.of(midnight.minusSeconds(1), midnight)) {
+            var event = new EarnEvent("old-" + at, "v1", at, 1, CUSTOMER, "CARD_SPEND",
+                    Map.of("amount", 10, "currency", "USD"));
+            replayStore.insertIgnore(event.eventId(), event.source(), CUSTOMER,
+                    mapper.writeValueAsString(event.payload()), at);
+            engine.process(event, MEMBER_REF);
+        }
+        var spec = policy("50").put("limit", 50).put("window", "DAY");
+        ((com.fasterxml.jackson.databind.node.ObjectNode) spec.at("/benefits/0"))
+                .put("when", "(hour == 23 && dayOfWeek == 6) || (hour == 0 && dayOfWeek == 7)");
+        var body = Map.of("policy", mapper.convertValue(spec, Map.class),
+                "from", midnight.minusSeconds(1).toString(), "to", midnight.plusSeconds(1).toString());
+        var report = new StringBuilder();
+        assertThat(statusOf("/programs/1/policies/simulate", body, report)[0]).as(report.toString()).isEqualTo(200);
+        var output = mapper.readTree(report.toString());
+        assertThat(output.get("missing").asInt()).isZero();
+        assertThat(output.get("totalRedeemable").asLong()).isEqualTo(100);
+        assertThat(caps.count()).isZero();
+        assertThat(postedGrants()).isZero();
+
+        release(PROGRAM, spec, midnight.minusSeconds(1));
+        assertThat(award("saturday", midnight.minusSeconds(1), 10)).isEqualTo(50);
+        assertThat(award("sunday", midnight, 10)).isEqualTo(50);
     }
 
     @Test
@@ -1171,12 +1252,15 @@ class EarningIntegrationTest {
         assertThat(outbox.count()).isOne();
     }
 
-    @Test
-    void latePartialConfirmationCannotReopenTheFinalDecision() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void latePartialConfirmationCannotReopenTheFinalDecision(boolean finalPending) throws Exception {
         var event = independentGroups();
         var received = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         org.mockito.Mockito.doAnswer(call -> {
+            assertThat(org.springframework.transaction.support.TransactionSynchronizationManager
+                    .isActualTransactionActive()).isFalse();
             var response = call.callRealMethod();
             received.countDown();
             assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
@@ -1188,11 +1272,25 @@ class EarningIntegrationTest {
             assertGroupProgress(event, 0, true, 1);
             assertThat(outbox.count()).isZero();
             provideScore(event);
-            assertThat(engine.processTargets(event, List.of(), true).getFirst().totalRedeemableDelta()).isEqualTo(80);
+            if (finalPending) {
+                var lost = CORE.stubFor(post(urlEqualTo("/ledger/earn-events")).willReturn(aResponse().withStatus(503)));
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> engine.processTargets(event, List.of(), true))
+                        .isInstanceOf(org.springframework.web.client.RestClientException.class);
+                CORE.removeStub(lost);
+            } else {
+                assertThat(engine.processTargets(event, List.of(), true).getFirst().totalRedeemableDelta()).isEqualTo(80);
+            }
         } finally {
             release.countDown();
         }
         assertThat(partial.get(10, TimeUnit.SECONDS).getFirst().replayed()).isTrue();
+        if (finalPending) {
+            assertGroupProgress(event, 80, true, 1);
+            assertThat(outbox.count()).isZero();
+            new org.springframework.jdbc.core.JdbcTemplate(dataSource).update(
+                    "update idempotency_key set next_attempt=now() where event_id=?", event.eventId());
+            delivery.retryPending();
+        }
         assertGroupProgress(event, 80, false, 0);
         assertThat(engine.processTargets(event, List.of(), true)).isEmpty();
         assertThat(outbox.count()).isOne();
@@ -1667,5 +1765,31 @@ class EarningIntegrationTest {
         assertThat(rows).hasSize(1);
         assertThat(mapper.readTree(rows.getFirst())).isEqualTo(mapper.valueToTree(
                 Map.of("program", 1, "operation", "APPROVE", "reason", "MODULE_FORBIDDEN")));
+    }
+
+    @Test
+    void concurrentAuditWritersFollowTheLastCommittedEntry(
+            @Autowired io.github.batnam.loyalty.earning.audit.AuditLogWriter audit,
+            @Autowired org.springframework.transaction.support.TransactionOperations tx,
+            @Autowired org.springframework.jdbc.core.JdbcTemplate db) throws Exception {
+        db.execute("create schema audit_race");
+        db.execute("create table audit_race.earning_audit_log (like earning_audit_log including all)");
+        var start = new java.util.concurrent.CyclicBarrier(6);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(6)) {
+            var writes = java.util.stream.IntStream.range(0, 6).mapToObj(i -> pool.submit(() -> {
+                start.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                tx.executeWithoutResult(status -> {
+                    db.execute("set local search_path to audit_race");
+                    audit.record("writer", "test", "draft", Integer.toString(i), null, null);
+                    if (i == 0) status.setRollbackOnly();
+                });
+                return i;
+            })).toList();
+            for (var write : writes) write.get(15, java.util.concurrent.TimeUnit.SECONDS);
+        }
+        assertThat(db.queryForList("""
+                select prev_hash = lag(row_hash, 1, '') over (order by audit_id) and entity_id <> '0'
+                from audit_race.earning_audit_log
+                """, Boolean.class)).hasSize(5).containsOnly(true);
     }
 }

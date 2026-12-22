@@ -28,7 +28,7 @@ public final class TcsGracePolicy {
 
     public static Status evaluate(Integer acceptedVersion, int currentVersion,
                                   Instant versionEffectiveAt, Instant now, int graceDays) {
-        boolean behind = acceptedVersion == null || acceptedVersion < currentVersion;
+        boolean behind = acceptedVersion == null || acceptedVersion != currentVersion;
         if (!behind) {
             return Status.OK;
         }

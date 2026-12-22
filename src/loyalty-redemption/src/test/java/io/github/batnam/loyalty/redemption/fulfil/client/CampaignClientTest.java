@@ -53,20 +53,20 @@ class CampaignClientTest {
                 .willReturn(okJson("{\"entryId\":9001,\"drawingId\":77,\"memberId\":42,\"weight\":null}")
                         .withStatus(201)));
 
-        String ref = client().recordEntry(77L, 42L, 555L, "saga-555-drawing-77", null);
+        String ref = client().recordEntry(77L, 1L, 42L, 555L, "saga-555-drawing-77", null);
 
         assertThat(ref).isEqualTo("9001");
         stub.verify(postRequestedFor(urlEqualTo("/drawings/77/entries"))
                 .withRequestBody(equalToJson(
-                        "{\"memberId\":42,\"sagaId\":555,\"idempotencyKey\":\"saga-555-drawing-77\",\"weight\":null}")));
+                        "{\"programId\":1,\"memberId\":42,\"sagaId\":555,\"idempotencyKey\":\"saga-555-drawing-77\",\"weight\":null}")));
     }
 
     @Test
     void forwardsWeightForWeightedDrawings() {
         stub.stubFor(post(urlEqualTo("/drawings/88/entries"))
-                .willReturn(okJson("{\"entryId\":12}")));
+                .willReturn(okJson("{\"entryId\":12,\"drawingId\":88,\"memberId\":7}")));
 
-        client().recordEntry(88L, 7L, 33L, "saga-33-drawing-88", 5);
+        client().recordEntry(88L, 1L, 7L, 33L, "saga-33-drawing-88", 5);
 
         stub.verify(postRequestedFor(urlEqualTo("/drawings/88/entries"))
                 .withRequestBody(equalToJson("{\"weight\":5}", true, true)));

@@ -102,6 +102,13 @@ VND has exponent 0. USD and THB have exponent 2. Use exact decimal conversion. R
 
 ## 4. Deliver, replay and reverse
 
+For recovery after losing the delivery journal, configure the reference
+[source archive](https://github.com/batnam/rochallor-loyalty/blob/main/sdk/README.md#recover-a-lost-card-delivery-journal)
+on independently protected bank storage. Keep the checkpoint from the last reconciled
+backup, pause intake and replay through the last archived event. Preserve source IDs
+even after the original delivery was acknowledged. The card archive cannot reconstruct
+other input channels, payout decisions or missing approvals.
+
 Publish to `loyalty.ingress.v2` using a stable partition key for the external customer within its source. Propagate `source` and `traceparent` in the record headers. Preserve the original instant with an offset. Keep Program selection inside Loyalty. Bridge uses the channel to distinguish `card_spend`, `payment`, `term_deposit`, `reversal` and `customer_lifecycle`. Consult the [channel-specific fields](../asyncapi/loyalty-ingress.yaml) before adding a payment type or lifecycle action.
 
 1. Stage the original activity and headers durably. The reference `adapters/ingress.py` uses a per-bank journal and a single delivery worker. For Kafka intake, disable automatic source commits.

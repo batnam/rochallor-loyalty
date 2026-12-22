@@ -4,6 +4,12 @@
 
 ## 1. Choose the right environment
 
+For sustained load, first review the [capacity profile](../deployments/README.md#optional-earning-capacity-profile)
+and the [24-hour run checklist](https://github.com/batnam/rochallor-loyalty/blob/main/deployment/soak.md).
+Running `python deployment/soak.py --seconds 86400` only prints a plan. See the
+[managed database and Kafka runbook](https://github.com/batnam/rochallor-loyalty/blob/main/deployment/ha/README.md)
+for the separate infrastructure and failover checks.
+
 | Purpose | Entry point | What happens to data |
 |---|---|---|
 | Learn the APIs or debug one purchase | [Base Compose walkthrough](first-transaction.md) | Uses a separate project name. One seeded Program and current membership lookup. Keep its PostgreSQL volume if you need the data. |
@@ -97,7 +103,9 @@ for service in core earning redemption campaign; do
 done
 ```
 
-Compare the installed migrations against the [data catalogue](../supporting-artifacts/data-catalogue.md#10-flyway-migrations) and the exact release. The current base migration heads are Core V25, Earning V16, Redemption V9 and Campaign V4. Profile or test locations can add migrations. On checksum errors, preserve the error and compare the applied file with the release artifact. Never alter a migration that has already run to make the check pass.
+Compare the installed migrations against the [data catalogue](../supporting-artifacts/data-catalogue.md#10-flyway-migrations) and the exact release. The current base migration heads are Core V28, Earning V16, Redemption V12 and Campaign V5. Profile or test locations can add migrations. On checksum errors, preserve the error and compare the applied file with the release artifact. Never alter a migration that has already run to make the check pass.
+
+Follow the [upgrade reconciliation checks](consistency.md) before reopening writes. For a pending drawing entry, match its program, drawing, member, saga and original key to the Redemption order. Verify the Core debit before confirming a commit through [entry settlement](../openapi/internal/loyalty-campaign.yaml). Cancel only after confirming that the reservation was released. A missing HTTP reply alone cannot establish the outcome.
 
 Verify connectivity in increasing order of impact.
 
@@ -181,3 +189,10 @@ E2E_WIREMOCK_MAPPINGS="$PWD/e2e/wiremock/mappings" \
 | Stop or revert | Pause affected traffic on a scope leak, duplicate debit, missing receipt or unexplained mismatch. Keep the current compatible worker for pending requests. Revert binaries only if they can read the current schema and messages. | Original orders reconcile and outstanding items have owners. If compatibility fails, keep writes paused and use a reviewed forward repair. |
 
 On the paused disposable default suite, `python e2e/restore_drill.py` checks four databases in a temporary PostgreSQL container. Back up and restore `workflow-db` separately. Compare instance IDs and states with the linked rule cases and orders before resuming workers. The application drill also excludes broker offsets, ShedLock leases and live cutover. A bank recovery plan also needs those dependencies, external statements and independent authorization to resume.
+
+Drain prior Core writers and deploy V28 to every instance **before** Redemption V12.
+The latter requeues exhausted pre-dispatch cashback orders with no known hold or decision.
+Confirm that the order is fenced in Core, no payout was recorded and inventory returned
+once. Preserve all fences on rollback. Do not let old Core writers bypass them.
+For accepted card events keep an [independent source archive](integration.md#4-deliver-replay-and-reverse)
+and record its checkpoint with the reconciled backup.

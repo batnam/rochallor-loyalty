@@ -61,7 +61,7 @@ public final class CampaignDtos {
 
     // --- entries (T-13) ------------------------------------------------------
 
-    public record DrawingEntryRequest(Long memberId, Long sagaId, String idempotencyKey, Integer weight) {
+    public record DrawingEntryRequest(Long programId, Long memberId, Long sagaId, String idempotencyKey, Integer weight) {
     }
 
     public record DrawingEntryResponse(Long entryId, Long drawingId, Long memberId, Integer weight,

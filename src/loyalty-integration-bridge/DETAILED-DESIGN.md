@@ -163,7 +163,7 @@ flowchart TD
 The Bridge has **no RDS / no database**. Its only "state" is:
 
 1. **Kafka consumer offsets** — owned by the broker (MSK), not by the service.
-2. **Velocity counters** are local to the process. A restart loses counts and the set of recently alerted customers.
+2. **Velocity counters** are local to the process. After restart or rebalance each assigned partition rebuilds its counts from retained translated earns.
 3. **Startup-loaded immutable config** — the JSON Schemas and the `paymentType → earn_source` map, read once at boot and frozen.
 
 Because there is no mutable shared state, you can run as many Bridge Pods as you like and scale horizontally without coordination.
@@ -333,7 +333,9 @@ sequenceDiagram
 
 ### 5.5 Velocity anomaly → `loyalty.fraud.alert.v1`
 
-The `-velocity` consumer group counts translated events per `customerId` in a sliding window. Crossing the threshold raises one `EARN_VELOCITY_SPIKE` alert. The consumer re-arms when the count is at or below the threshold. Kafka resumes from committed offsets after restart. Historical counts from the previous process are lost.
+The `-velocity` consumer group counts distinct event IDs per customer in the interval from `now - windowDays` through `now`. It evicts events in occurrence order. Crossing the threshold raises one `EARN_VELOCITY_SPIKE` alert. A new crossing can occur once the count drops back to the threshold or below.
+
+Keep the translated topic keyed by customer and retain at least one full window. On assignment, the listener seeks back to the window start if the group has already processed it. Earlier committed records restore counts without alerts or offset commits. A retention warning means the broker may have removed part of the window. Check for missing history before relying on the count. Live records advance offsets after Kafka acknowledges any alert. Retries use the same customer and triggering event ID so Core can deduplicate.
 
 ```mermaid
 sequenceDiagram
@@ -346,20 +348,18 @@ sequenceDiagram
     alt velocity disabled OR customerId == null
         c->>c: return (skip)
     else
-        c->>s: recordAndCount(customerId, eventAt,<br/>window = windowDays, now)
-        s-->>c: count within window
-        alt count exceeds maxEarnsPerWindow
-            alt first crossing (alerted.add == true)
-                c->>k: send FraudAlert(EARN_VELOCITY_SPIKE,<br/>observedRate = count, threshold)
-                k->>out: produce (key = customerId)
-            else already alerted
-                c->>c: suppress (hysteresis — one alert per crossing)
-            end
-        else count ≤ threshold
-            c->>c: alerted.remove(customerId) (re-arm)
+        c->>s: Record a distinct event within the window
+        s-->>c: New count or no change
+        alt live record crosses threshold
+            c->>k: send FraudAlert
+            k->>out: produce (key = customerId)
+            out-->>k: broker acknowledgement
+            k-->>c: send completed
+        end
+        opt live record
+            c->>in: commit offset
         end
     end
-    Note right of s: In-memory window resets on restart.<br/>Committed offsets survive.<br/>Alerts can lag until enough new events<br/>arrive.
 ```
 
 > Velocity monitoring consumes Bridge output independently of Earning. It measures translated activity before membership selection or award confirmation.

@@ -39,7 +39,7 @@ public class RedemptionReviewController {
         if (!provider.supportsLookup()) {
             throw RedemptionException.conflict("LOOKUP_DISABLED", "partner does not support status lookup");
         }
-        if (saga.getStatus() == SagaStatus.FULFILLING) {
+        if (saga.getStatus() != SagaStatus.COMMITTED && saga.getExternalRef() != null) {
             String ref = saga.getExternalRef();
             provider.lookup(ref).ifPresent(outcome -> orchestrator.resume(ref, outcome));
         }

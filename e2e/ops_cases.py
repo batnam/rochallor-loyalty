@@ -7,11 +7,11 @@ from pathlib import Path
 import subprocess
 import time
 
-from confluent_kafka import Consumer, Producer
+from confluent_kafka import Consumer, Producer, TopicPartition
 
 import config
 from database import psql
-from simulator_cases import HEADERS, card_rule, reconciled, restart
+from simulator_cases import HEADERS, card_rule, reconciled
 from test_full_flow import timestamp
 
 CUSTOMERS = ("db433e20-b5b3-4e31-8b2b-24dfaf5af1eb", "ef56604d-7b92-43de-a93e-39c281d3aea4")
@@ -78,6 +78,36 @@ def sample(label, rate, count, timeout=90, interrupt=None):
             "drainSeconds": round(max(0, max(completed.values()) - end), 3)}
 
 
+def recreate_broker():
+    """Assert both retained data and a committed group offset survive a new container."""
+    topic = "lab.broker.recreation"
+    client = {"bootstrap.servers": config.KAFKA_BOOTSTRAP}
+    group = {**client, "group.id": "lab-recreation", "enable.auto.commit": False}
+    producer = Producer(client)
+    producer.produce(topic, value=b"before-recreation", partition=0)
+    assert producer.flush(15) == 0
+    consumer = Consumer(group)
+    try:
+        consumer.assign([TopicPartition(topic, 0, 0)])
+        marker = consumer.poll(15)
+        assert marker and not marker.error() and marker.value() == b"before-recreation"
+        consumer.commit(message=marker, asynchronous=False)
+    finally:
+        consumer.close()
+    before = compose("ps", "-q", "kafka")
+    compose("up", "-d", "--no-deps", "--force-recreate", "--wait", "kafka")
+    assert before and compose("ps", "-q", "kafka") != before
+    resumed = Consumer(group)
+    try:
+        offset, = resumed.committed([TopicPartition(topic, 0)], timeout=20)
+        assert offset.offset == marker.offset() + 1
+        resumed.assign([TopicPartition(topic, 0, marker.offset())])
+        retained = resumed.poll(15)
+        assert retained and not retained.error() and retained.value() == marker.value()
+    finally:
+        resumed.close()
+
+
 def test_short_load_and_restart(http, card_rule):
     assert os.environ["E2E_PROJECT"].startswith("loyalty-lab-bank-b-")
     for n, customer in enumerate(CUSTOMERS):
@@ -118,7 +148,7 @@ def test_short_load_and_restart(http, card_rule):
     def interrupt_broker():
         assert psql("core", "SELECT count(*) FROM payment_earn WHERE event_id LIKE 'load-after-%'") == "0"
         rows["pendingEventsBeforeBrokerRestart"] = 10
-        restart("kafka")
+        recreate_broker()
         compose("unpause", "loyalty-earning")
 
     compose("pause", "loyalty-earning")

@@ -67,13 +67,7 @@ public class PolicyEvaluator {
     }
 
     Map<String, Object> facts(EarnEvent event, MemberRef member) {
-        var values = new HashMap<>(event.payload());
-        values.keySet().removeIf(key -> key.startsWith("_source."));
-        values.remove("_module.evidence");
-        values.remove("moduleGroup");
-        var at = event.occurredAt().atZone(zone);
-        values.put("hour", at.getHour());
-        values.put("dayOfWeek", at.getDayOfWeek().getValue());
+        var values = PolicyFacts.eventFacts(event.payload(), event.occurredAt().atZone(zone));
         boolean before = member.activeSince() != null && event.occurredAt().isBefore(member.activeSince());
         values.put("tier", before ? null : member.tierCode());
         values.put("multiplier", before ? null : member.earnMultiplier());

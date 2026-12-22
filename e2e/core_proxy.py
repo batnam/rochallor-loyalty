@@ -7,12 +7,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 faults = {}
 observed = set()
 orders = {}
+delayed = {}
 
 
 class Proxy(BaseHTTPRequestHandler):
     def do_PUT(self):
         _, resource, customer, stage = self.path.split("/")
-        if resource != "fault" or stage not in ("hold", "commit", "identity", "p2", "clear", "activated", "wrong-receipt"):
+        if resource == "fault" and stage == "resume-hold" and customer in delayed:
+            body, headers = delayed.pop(customer)
+            core = HTTPConnection("loyalty-core", 8081, timeout=10)
+            try:
+                core.request("POST", "/reservations/cashback", body, headers)
+                self.send_response(core.getresponse().status)
+                self.end_headers()
+            finally:
+                core.close()
+            return
+        if resource != "fault" or stage not in ("hold", "before-hold", "commit", "identity", "p2", "clear", "activated", "wrong-receipt"):
             return self.send_error(400)
         faults[customer] = stage
         self.send_response(204)
@@ -49,6 +60,11 @@ class Proxy(BaseHTTPRequestHandler):
                 return self.send_error(503)
         headers = {k: v for k, v in self.headers.items()
                    if k.lower() in ("content-type", "x-actor", "x-actor-id", "idempotency-key", "x-customer-id", "x-cashback-order")}
+        customer = self.headers.get("X-Customer-Id")
+        if self.path == "/reservations/cashback" and faults.get(customer) == "before-hold":
+            del faults[customer]
+            delayed[customer] = body, headers
+            return self.send_error(503)
         reward = self.path.startswith("/rewards/")
         rule = self.path.startswith(("/rules/", "/fact-upgrades/"))
         if rule and self.command == "PATCH" and faults.get(self.path.split("/")[-1]) == "wrong-receipt":

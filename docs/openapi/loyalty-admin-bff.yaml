@@ -301,6 +301,8 @@ paths:
         The compatibility fixture also accepts direct draft activation requests.
         Submit a fact upgrade under /programs/{programId}/policies/upgrades/{id}/submit.
         Use /programs/{programId}/expiry-conversions to propose a cohort change.
+        For a late closure correction include payload.closureReviewId on ADJUSTMENT.
+        Use the same member and program as the review and supply a reason.
       requestBody:
         required: true
         content:
@@ -327,6 +329,7 @@ paths:
       tags: [Approvals]
       operationId: listApprovalRequests
       summary: List approval requests visible to the caller, filtered by status and type.
+      description: Filter by status=REVIEW and type=CLOSURE_REVIEW to see affected awards in payload.earnedEntryId.
       parameters:
         - name: status
           in: query
@@ -1112,7 +1115,7 @@ components:
       description: A change submitted to BEP for an independent decision.
       properties:
         requestId: { type: integer, format: int64 }
-        type: { type: string, enum: [ADJUSTMENT, RULE_ACTIVATION, REWARD_CHANGE, FACT_UPGRADE, EXPIRY_CHANGE] }
+        type: { type: string, enum: [ADJUSTMENT, RULE_ACTIVATION, REWARD_CHANGE, FACT_UPGRADE, EXPIRY_CHANGE, CLOSURE_REVIEW] }
         payload: { type: object, additionalProperties: true, description: The proposed change. }
         status: { type: string, enum: [PENDING, APPLYING, REVIEW, APPLIED, REJECTED] }
         requestedBy: { type: string, nullable: true }

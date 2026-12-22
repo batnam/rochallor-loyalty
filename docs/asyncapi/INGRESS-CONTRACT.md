@@ -39,7 +39,7 @@ The platform's `loyalty-integration-bridge` validates every inbound event agains
 ## Webhook-specific obligations (voucher partner)
 
 - Sign `HMAC-SHA256(sharedSecret, "<X-Timestamp>.<raw-body>")`, hex-encoded in `X-Signature`; send the matching `X-Timestamp` (epoch seconds). Requests outside the replay window or with a bad signature are rejected `401` (threat DD-2).
-- `jobHandle` MUST match the provider reference stored in `redemption_saga.external_ref`. Retry with the same handle and outcome.
+- `jobHandle` MUST match the provider reference stored in `redemption_saga.external_ref`. The handle and optional voucher code each allow up to 256 characters. HTTP 202 confirms broker acknowledgement. On timeout or HTTP 503, retry with the same handle and outcome using a fresh timestamp and signature.
 - The Bridge keys [the Kafka message](loyalty-integration-bridge.yaml) by the handle and sets `externalRef` to it. HTTP `status=READY` becomes `outcome=SUCCESS` and `FAILED` becomes `FAILURE`. Optional `voucherCode` and `partnerRef` move into `payload`.
 
 ## Channel quick-reference
