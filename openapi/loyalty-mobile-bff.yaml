@@ -286,8 +286,8 @@ paths:
       operationId: getBalance
       summary: Get the member's balances for a Program.
       description: |
-        `redeemableBalance` is the customer-facing balance; `effectiveRedeemableBalance` deducts
-        active reservations. `qualifyingBalance` powers tier progress and is not shown
+        `redeemableBalance` is the posted balance. `effectiveRedeemableBalance` deducts
+        active reservations and unreserved points due for expiry, even before the nightly job. `qualifyingBalance` powers tier progress and is not shown
         as a raw number in the UI. May be negative after a clawback.
       parameters:
         - { $ref: '#/components/parameters/CustomerIdQuery' }
@@ -583,7 +583,7 @@ components:
         - type: object
           properties:
             redeemableBalance: { type: integer, format: int64, description: Customer-facing spendable balance; may be negative. }
-            effectiveRedeemableBalance: { type: integer, format: int64, description: redeemableBalance minus active reservations. }
+            effectiveRedeemableBalance: { type: integer, format: int64, description: Posted balance minus active holds and unreserved points awaiting expiry. }
             qualifyingBalance: { type: integer, format: int64, description: Tier-progress balance; not rendered as a raw number. }
 
     LedgerEntry:
