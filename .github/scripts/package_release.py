@@ -20,7 +20,7 @@ shutil.copy("docs/guides/release.md", bundle / "README.md")
 (bundle / "docker").mkdir()
 shutil.copy("src/docker/postgres-init.sql", bundle / "docker")
 shutil.copytree("workflows", bundle / "workflows")
-shutil.copy("deployment/rochallor-engine/publish.py", bundle / "docker")
+shutil.copy("deployment/workflows/publish.py", bundle / "docker")
 compose = yaml.safe_load(Path("src/docker-compose.yml").read_text())
 compose["name"] = "rochallor-loyalty-" + version.replace(".", "-")
 compose["services"]["workflow-init"]["volumes"] = ["./workflows:/workflows:ro", "./docker/publish.py:/publish.py:ro"]

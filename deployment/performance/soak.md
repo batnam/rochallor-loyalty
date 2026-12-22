@@ -1,9 +1,9 @@
 # Prepare the 24-hour earn run
 
-The plan needs only Python 3.12. It never connects to a broker, writes a fixture or starts a timer.
+Run the plan from the repository root with Python 3.12. It never connects to a broker, writes a fixture or starts a timer.
 
 ```bash
-python deployment/soak.py --seconds 86400
+python deployment/performance/soak.py --seconds 86400
 ```
 
 At 100 card events per second the test generates 8,640,000 inputs and expects 12,960,000
@@ -16,7 +16,7 @@ existing retention and growth until cleanup. Verify free space and alert deliver
 
 1. Select a dedicated test cluster with synthetic data and no live payout route. Record
    revision, image digests, bank, run owner, stop conditions and a tested recovery point.
-   Verify the [HA checks](ha/README.md) and the [capacity profile](../docs/deployments/README.md#optional-earning-capacity-profile).
+   Verify the [HA checks](../infrastructure/aws/README.md) and the [capacity profile](../../docs/deployments/README.md#optional-earning-capacity-profile).
    Check four healthy Earning instances, twelve assigned translated partitions, one-second
    outbox scheduling and the 400-row batches. Keep the previous deployment available.
 2. Prepare a separate Bank A fixture with two programs (IDs 1 and 2), VND, CIF and
@@ -43,7 +43,7 @@ After the environment is released for testing, use an explicit short trial on th
 fixture. This command writes to the configured Kafka cluster. Leave out `--execute` to plan.
 
 ```bash
-python deployment/soak.py --bootstrap "$TEST_KAFKA" --client-config "$TEST_CLIENT_JSON" \
+python deployment/performance/soak.py --bootstrap "$TEST_KAFKA" --client-config "$TEST_CLIENT_JSON" \
   --first-cif "$FIRST_SYNTHETIC_CIF" --customers 20000 --seconds 60 --execute
 ```
 
@@ -55,7 +55,7 @@ or nonzero exit invalidates the run. Pause on unexplained loss, conflicting data
 resource alarms. Preserve evidence and outstanding IDs. Restart with a new run ID
 rather than stitching partial trials together.
 
-## Acceptance and separate failover rehearsal
+## Acceptance criteria
 
 - Verify all 8,640,000 acknowledgements and 12,960,000 grants. Require zero missing,
   unexpected or duplicate outcomes. Check ID, program, member, amount and ledger balance
@@ -64,13 +64,5 @@ rather than stitching partial trials together.
 - Require notification p95 below 10 s and p99 below 30 s, earn consumer lag below 60 s,
   sync cashback p95 below 1.5 s and adapter failures below 1% per 5-minute window.
   Check system availability against the agreed 99.95% measurement period separately.
-- Schedule failover in a separate approved window. Measure a steady baseline, then lose
-  one Earning instance, one Kafka leader and one RDS writer **one at a time**. Restore
-  replication and reconcile before advancing. Record first successful operations,
-  affected-partition percentiles, HTTP errors, acknowledgements, retry results, lag and
-  how long it takes to catch up. Never issue a second payout to clear an ambiguous result.
-- For cross-region DR, isolate the former writer, restore the correlated database and
-  Kafka cut, replay from the independent bank archive and reconcile in-flight approvals
-  and bank orders. Include detection, infrastructure recovery and routing in RTO.
-  Require RPO at most 15 minutes and RTO at most 60 minutes. Verify a fresh transaction
-  and a safe return path before authorizing normal traffic.
+
+Schedule [failover and disaster recovery](../disaster-recovery/README.md) in a separate approved window.

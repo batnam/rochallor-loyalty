@@ -5,9 +5,9 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from bank_profile import compile_profile
+from deployment.profiles.bank_profile import compile_profile
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def profile(bank):

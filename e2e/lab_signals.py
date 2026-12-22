@@ -9,8 +9,8 @@ import config
 from database import psql
 from reconcile import report
 
-sys.path.insert(0, str(config.REPO_ROOT / "deployment"))
-from signals import alerts
+sys.path.insert(0, str(config.REPO_ROOT))
+from deployment.monitoring.signals import alerts
 
 
 def measure():

@@ -6,17 +6,15 @@ from pathlib import Path
 
 import yaml
 
-if __package__:
-    from .preflight import check_instance
-else:
-    from preflight import check_instance
+from deployment.infrastructure.aws.preflight import check_instance
 
-HERE = Path(__file__).resolve().parent
-SRC = HERE.parents[1] / 'src'
+ROOT = Path(__file__).resolve().parents[2]
+AWS = ROOT / 'deployment/infrastructure/aws'
+SRC = ROOT / 'src'
 
 
 def template(name):
-    return yaml.safe_load((HERE / name).read_text())
+    return yaml.safe_load((AWS / name).read_text())
 
 
 class DataPlaneTest(unittest.TestCase):
@@ -88,7 +86,7 @@ class DataPlaneTest(unittest.TestCase):
                 for file in root.rglob('*'):
                     if file.suffix in {'.java', '.yml'}:
                         names.update(pattern.findall(file.read_text()))
-        self.assertEqual(set(pattern.findall((HERE / 'Topics.java').read_text())), names)
+        self.assertEqual(set(pattern.findall((AWS / 'Topics.java').read_text())), names)
 
     def test_rds_preflight_blocks_wrong_database_or_degraded_standby(self):
         instance = dict(DBName='workflow', DBInstanceStatus='available', Engine='postgres', EngineVersion='16.8',
@@ -106,7 +104,7 @@ class DataPlaneTest(unittest.TestCase):
             check_instance('workflow', instance, [])
 
     def test_tls_file_matches_app_settings(self):
-        keys = set(line.split('=', 1)[0] for line in (HERE / 'client.properties.example').read_text().splitlines()
+        keys = set(line.split('=', 1)[0] for line in (AWS / 'client.properties.example').read_text().splitlines()
                    if '=' in line and not line.startswith('#'))
         self.assertEqual(keys, {'security.protocol', 'ssl.endpoint.identification.algorithm', 'ssl.key.password',
                                 'ssl.truststore.location', 'ssl.truststore.type', 'ssl.truststore.password',

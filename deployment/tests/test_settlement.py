@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from settlement import Cases, compare
+from deployment.reconciliation.settlement import Cases, compare
 
 
 class SettlementTest(unittest.TestCase):

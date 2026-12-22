@@ -1,6 +1,7 @@
 import unittest
-from release import common_images, image_lock
-from bank_profile import SERVICES
+
+from deployment.packaging.release import check_pair, common_images, image_lock, verify_adapter
+from deployment.profiles.bank_profile import SERVICES
 
 
 class ReleaseTest(unittest.TestCase):
@@ -31,8 +32,6 @@ class ReleaseTest(unittest.TestCase):
             image_lock({"commit": None, "images": self.images}, None)
 
     def test_require_distinct_successful_control_and_journey_runs(self):
-        from release import check_pair
-
         shared = {"bank": "bank-a", "programs": 1, "adapterVersion": "sdk", "profileSha256": "one",
                   "reconciliation": {"orders": 1}}
         journey = {**shared, "suite": "journey", "runId": "j", "orders": 1, "points": [500, 800],
@@ -51,7 +50,6 @@ class ReleaseTest(unittest.TestCase):
         import tarfile
         import tempfile
         from pathlib import Path
-        from release import verify_adapter
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -63,8 +63,8 @@ The explicit bank ID protects against rendering a profile into the wrong deploym
 
 ```sh
 python -m pip install -r deployment/requirements.txt
-python -m unittest discover -s deployment -v
-python deployment/bank_profile.py docs/deployments/bank-a/profile.json --bank bank-a --render > /tmp/bank-a.json
+python -m unittest discover -s deployment/tests -v
+python deployment/profiles/bank_profile.py docs/deployments/bank-a/profile.json --bank bank-a --render > /tmp/bank-a.json
 docker compose -f src/docker-compose.yml -f /tmp/bank-a.json config --quiet
 ```
 
@@ -94,14 +94,14 @@ uses Bank B and its normal secret references. Keep the last override so each Ear
 replica gets a separate loopback port. Docker Compose must support `!override`.
 
 ```sh
-python deployment/bank_profile.py docs/deployments/bank-b/profile.json \
+python deployment/profiles/bank_profile.py docs/deployments/bank-b/profile.json \
   --bank bank-b --capacity --render > /tmp/bank-b-capacity.json
 docker compose -p capacity-b -f src/docker-compose.yml -f /tmp/bank-b-capacity.json \
-  -f deployment/capacity-ports.yml config --quiet
+  -f deployment/compose/capacity-ports.yml config --quiet
 docker compose -p capacity-b -f src/docker-compose.yml -f /tmp/bank-b-capacity.json \
-  -f deployment/capacity-ports.yml up -d
+  -f deployment/compose/capacity-ports.yml up -d
 docker compose -p capacity-b -f src/docker-compose.yml -f /tmp/bank-b-capacity.json \
-  -f deployment/capacity-ports.yml port --index 1 loyalty-earning 8082
+  -f deployment/compose/capacity-ports.yml port --index 1 loyalty-earning 8082
 ```
 
 | Setting | Standard bank profile | Capacity profile |
@@ -225,7 +225,7 @@ python e2e/run_profiles.py --with-sdk --reports reports/profiles
 python e2e/run_profiles.py --multiprogram --image-lock reports/profiles/bank-a.json --reports reports/banks
 python e2e/run_profiles.py --controls --image-lock reports/profiles/bank-a.json --reports reports/controls
 python e2e/run_profiles.py --ops-smoke --image-lock reports/profiles/bank-a.json --reports reports/load
-python deployment/release.py --reports reports/banks --controls reports/controls --include-images deployment/build/lab
+python deployment/packaging/release.py --reports reports/banks --controls reports/controls --include-images deployment/build/lab
 ```
 
 For a first transaction, run the multiprogram command with `--bank bank-a` and check the Bank A
@@ -264,7 +264,7 @@ A lab bundle has no production approval.
 For the ordinary local suite, use `E2E_KEEP_STACK=1 python -m pytest e2e` on a disposable host.
 This suite recreates the fixed `rochallor-loyalty-e2e` project. Stop writers after it finishes.
 Run `python e2e/lab_signals.py` for local routing and `python e2e/reconcile.py` for evidence.
-The thresholds and owners are in `deployment/signals.py`. These commands do not page people.
+The thresholds and owners are in `deployment/monitoring/signals.py`. These commands do not page people.
 
 | Signal | Initial check and recovery |
 |---|---|
@@ -277,7 +277,7 @@ The thresholds and owners are in `deployment/signals.py`. These commands do not 
 On a configured bank lab, run `e2e/settlement_export.py --bank BANK --zone ZONE` with
 the project's matching E2E environment and save the result outside the repository. The export
 checks Core's deployment identity. Compare the frozen extract with
-`python deployment/settlement.py extract.json --cases cases.db --owner operator`. Keep the
+`python deployment/reconciliation/settlement.py extract.json --cases cases.db --owner operator`. Keep the
 SQLite history and each original snapshot. After correction, use a new clean extract, a
 different owner and `--close CASE_ID --evidence REFERENCE`. This records review only.
 Never edit past ledger rows.

@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from jsonschema import Draft202012Validator, FormatChecker
 
-SCHEMA = Path(__file__).resolve().parents[1] / "docs/deployments/profile.schema.json"
+SCHEMA = Path(__file__).resolve().parents[2] / "docs/deployments/profile.schema.json"
 VALIDATOR = Draft202012Validator(json.loads(SCHEMA.read_text()), format_checker=FormatChecker())
 SERVICES = ("core", "earning", "redemption", "campaign", "integration-bridge", "admin-bff", "mobile-bff")
 
@@ -127,7 +127,7 @@ def main():
     parser.add_argument("--bank", required=True, help="expected deployment ID")
     parser.add_argument("--render", action="store_true", help="print a Compose override to stdout")
     parser.add_argument("--capacity", action="store_true",
-                        help="four Earning replicas in the lab, use with deployment/capacity-ports.yml")
+                        help="four Earning replicas in the lab, use with deployment/compose/capacity-ports.yml")
     args = parser.parse_args()
     try:
         doc = json.loads(args.profile.read_text())
@@ -138,7 +138,7 @@ def main():
         print("Cashback disabled by payout.enabled in this lab profile.", file=sys.stderr)
     if args.render:
         if args.capacity:
-            print("Add deployment/capacity-ports.yml last to avoid binding port 8082 four times.", file=sys.stderr)
+            print("Add deployment/compose/capacity-ports.yml last to avoid binding port 8082 four times.", file=sys.stderr)
         print(json.dumps(result, indent=2, sort_keys=True))
 
 

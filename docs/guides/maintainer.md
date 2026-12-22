@@ -5,10 +5,10 @@
 ## 1. Choose the right environment
 
 For sustained load, first review the [capacity profile](../deployments/README.md#optional-earning-capacity-profile)
-and the [24-hour run checklist](https://github.com/batnam/rochallor-loyalty/blob/main/deployment/soak.md).
-Running `python deployment/soak.py --seconds 86400` only prints a plan. See the
-[managed database and Kafka runbook](https://github.com/batnam/rochallor-loyalty/blob/main/deployment/ha/README.md)
-for the separate infrastructure and failover checks.
+and the [24-hour run checklist](https://github.com/batnam/rochallor-loyalty/blob/main/deployment/performance/soak.md).
+Running `python deployment/performance/soak.py --seconds 86400` only prints a plan. See the
+[managed database and Kafka runbook](https://github.com/batnam/rochallor-loyalty/blob/main/deployment/infrastructure/aws/README.md)
+and the separate [failover and recovery plan](https://github.com/batnam/rochallor-loyalty/blob/main/deployment/disaster-recovery/README.md).
 
 | Purpose | Entry point | What happens to data |
 |---|---|---|
@@ -32,7 +32,7 @@ WORK=$(mktemp -d)
 python3.12 -m venv "$WORK/venv"
 source "$WORK/venv/bin/activate"
 python -m pip install -r deployment/requirements.txt -r e2e/requirements.txt
-python -m unittest discover -s deployment -v
+python -m unittest discover -s deployment/tests -v
 ```
 
 Start with the profile closest to your integration. The default profiles select a single default Program. The multi-Program runner provisions additional Programs in its own fixtures.
@@ -48,7 +48,7 @@ Validate and render A. The explicit `--bank` must match the file. Use a private 
 ```bash
 BANK=bank-a
 PROFILE="docs/deployments/$BANK/profile.json"
-python deployment/bank_profile.py "$PROFILE" --bank "$BANK" --render > "$WORK/$BANK.json"
+python deployment/profiles/bank_profile.py "$PROFILE" --bank "$BANK" --render > "$WORK/$BANK.json"
 jq -r '.services["loyalty-earning"].environment.SPRING_APPLICATION_JSON' \
   "$WORK/$BANK.json" | jq '.earning'
 jq -r '.secrets[] | sub("^env:";"")' "$PROFILE"
@@ -150,7 +150,7 @@ Inspect these logs in a restricted console. Share only redacted excerpts. Restor
 
 ## 6. Monitor and reconcile
 
-The sample thresholds in `deployment/signals.py` are lab triggers. Choose production thresholds with the service owners. The lab exporter reports alerts locally.
+The sample thresholds in `deployment/monitoring/signals.py` are lab triggers. Choose production thresholds with the service owners. The lab exporter reports alerts locally.
 
 | Trigger at or above | Owner | First response |
 |---|---|---|

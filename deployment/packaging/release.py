@@ -6,11 +6,15 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 
-from bank_profile import SERVICES, validate
+ROOT = Path(__file__).resolve().parents[2]
+if not __package__:  # Direct invocation from the lab runbook or CI.
+    sys.path.insert(0, str(ROOT))
 
-ROOT = Path(__file__).resolve().parents[1]
+from deployment.profiles.bank_profile import SERVICES, validate
+
 COUNTS = {"bank-a": 1, "bank-b": 3, "bank-c": 2}
 
 

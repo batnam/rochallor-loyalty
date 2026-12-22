@@ -82,8 +82,8 @@ jobs:
 
       - name: Check evidence and assemble the lab manifest
         run: |
-          python3 -m unittest discover -s deployment
-          python3 deployment/release.py --reports reports/banks --controls reports/controls "$RUNNER_TEMP/lab"
+          python3 -m unittest discover -s deployment/tests
+          python3 deployment/packaging/release.py --reports reports/banks --controls reports/controls "$RUNNER_TEMP/lab"
           cp "$RUNNER_TEMP/lab/manifest.json" reports/
 
       - uses: actions/upload-artifact@v4

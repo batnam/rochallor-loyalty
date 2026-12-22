@@ -30,7 +30,7 @@ flowchart TB
 |---|---|
 | `rochallor-engine` | [Engine v1.3.1](https://github.com/batnam/rochallor-engine/releases/tag/engine-v1.3.1). Compose pulls `ghcr.io/batnam/rochallor-engine:v1.3.1` pinned to the multi-platform digest in [src/docker-compose.yml](https://github.com/batnam/rochallor-loyalty/blob/main/src/docker-compose.yml). |
 | `workflow-db` | Engine's PostgreSQL database `workflow` on the private `workflow-storage` network, with the named volume `workflow-data`. Only Engine connects to it in the running stack. The four Loyalty databases remain on `postgres`. |
-| `workflow-init` | [Publisher](https://github.com/batnam/rochallor-loyalty/blob/main/deployment/rochallor-engine/publish.py) on Python 3.12. Reads the [workflow files](https://github.com/batnam/rochallor-loyalty/tree/main/workflows) mounted read-only, checks each deployed version and exits. |
+| `workflow-init` | [Publisher](https://github.com/batnam/rochallor-loyalty/blob/main/deployment/workflows/publish.py) on Python 3.12. Reads the [workflow files](https://github.com/batnam/rochallor-loyalty/tree/main/workflows) mounted read-only, checks each deployed version and exits. |
 | Core | `WorkflowRelay` uses the `WorkflowEngine` port and `RochallorEngineAdapter` to find, start, inspect and signal rule instances over REST. |
 | Redemption | `RochallorVoucherAdapter` uses REST for instance operations and the [Java worker SDK 1.1.3](https://github.com/batnam/rochallor-engine/releases/tag/sdk-java-v1.1.3) for polling, handling and acknowledging jobs. The worker runs inside Redemption. |
 

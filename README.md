@@ -193,6 +193,7 @@ cd src/loyalty-core
 | [OpenAPI — Mobile BFF](docs/openapi/loyalty-mobile-bff.yaml) | 21 operations, including seven v2 customer routes available with bank IAM |
 | [OpenAPI — Admin BFF](docs/openapi/loyalty-admin-bff.yaml) | 38 operations, including policy, module and workflow controls |
 | [Bank profiles and operations](docs/deployments/README.md) | Lab setup, eligibility, identity, controls, reconciliation, failure drills and packaging |
+| [Deployment tools](https://github.com/batnam/rochallor-loyalty/tree/main/deployment) | Profile compiler, Compose overrides, AWS templates, load test and recovery plans |
 | [Bank adapter API](docs/openapi/bank-adapter.yaml) | Reference payout and lookup contracts |
 | [OpenAPI — Internal](https://github.com/batnam/rochallor-loyalty/tree/main/docs/openapi/internal) | 4 service specifications |
 | [AsyncAPI — Ingress](docs/asyncapi/loyalty-ingress.yaml) | Bank-side Kafka event contracts |

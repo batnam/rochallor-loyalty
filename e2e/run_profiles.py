@@ -14,8 +14,8 @@ from pathlib import Path
 
 import config
 
-sys.path.insert(0, str(config.REPO_ROOT / "deployment"))
-from release import COUNTS, expanded_profile, image_lock as checked_images, revision, verify_adapter
+sys.path.insert(0, str(config.REPO_ROOT))
+from deployment.packaging.release import COUNTS, expanded_profile, image_lock as checked_images, revision, verify_adapter
 
 
 def simulator_overlay(overlay, mode):
@@ -136,7 +136,7 @@ def run_matrix(banks, with_sdk=False, simulate=False, reports=None, multiple=Fal
                     profile = fixture
                     doc = json.loads(profile.read_text())
             compiled = subprocess.check_output([
-                sys.executable, config.REPO_ROOT / "deployment/bank_profile.py", profile, "--bank", bank, "--render"])
+                sys.executable, config.REPO_ROOT / "deployment/profiles/bank_profile.py", profile, "--bank", bank, "--render"])
             override = Path(tmp) / "profile.json"
             overlay = json.loads(compiled)
             if multiple:

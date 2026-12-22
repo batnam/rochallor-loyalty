@@ -117,7 +117,7 @@ services:
         condition: service_healthy
     volumes:
       - ../workflows:/workflows:ro
-      - ../deployment/rochallor-engine/publish.py:/publish.py:ro
+      - ../deployment/workflows/publish.py:/publish.py:ro
     command: ["python", "/publish.py"]
     restart: "no"
 

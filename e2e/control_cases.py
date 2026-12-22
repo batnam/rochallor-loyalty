@@ -163,8 +163,8 @@ def test_activation_recovery_and_single_use_step_up(http, tmp_path):
     assert http.get(MOBILE + "/balance", headers=user, timeout=5).json()["redeemableBalance"] == 400
     final = reconciled()
     from settlement_export import capture
-    sys.path.insert(0, str(config.REPO_ROOT / "deployment"))
-    from settlement import compare
+    sys.path.insert(0, str(config.REPO_ROOT))
+    from deployment.reconciliation.settlement import compare
 
     with pytest.raises(ValueError, match="bank and zone"):
         capture("wrong-bank", BANK["zone"])

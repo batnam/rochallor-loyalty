@@ -1,6 +1,6 @@
 # Private PostgreSQL and Kafka failover on AWS
 
-These opt-in CloudFormation stacks follow the [service boundaries](../../docs/c4/level-2-containers.md). Each bank runs five independent PostgreSQL writers. The bank platform team owns MSK. Use its existing cluster when it meets the checks below. Use `msk.yaml` only to provision a new cluster. The local Compose stack and `--capacity` profile are disposable labs.
+These opt-in CloudFormation stacks follow the [service boundaries](../../../docs/c4/level-2-containers.md). Each bank runs five independent PostgreSQL writers. The bank platform team owns MSK. Use its existing cluster when it meets the checks below. Use `msk.yaml` only to provision a new cluster. The local Compose stack and `--capacity` profile are disposable labs.
 
 ## Before any change
 
@@ -22,7 +22,7 @@ Use `postgres.yaml` once per row with the indicated `Database`, the owning `Serv
 
 1. For existing RDS instances use the current infrastructure owner to convert eligible writers in place after backup. Check replication state and pending modifications. A new stack starts **empty**. A move from another host requires a tested data migration including all sequences and Flyway history before starting services.
 2. Retrieve the managed operator secret using `OperatorSecretArn` only from a controlled database administration job. Provision a distinct login for each workload in its own database. Restrict schema and data access to that database. Provide the schema owner to Flyway via `SPRING_FLYWAY_USER` and `SPRING_FLYWAY_PASSWORD` if the runtime login lacks migration privileges. Account for Engine's own schema migrations. Inject workload secrets through the bank secret store and rotate them separately from the managed operator password.
-3. Mount the current RDS CA bundle at `/run/secrets/rds-ca.pem`. Use the stack's `JdbcUrl` output as `DB_URL`. For Engine inject `postgresql://USER:PASSWORD@WRITER_DNS:5432/workflow?sslmode=verify-full&sslrootcert=/run/secrets/rds-ca.pem` with URL-encoded credentials. Preserve [Engine routing and publisher settings](../../docs/guides/workflow-engine.md). Set the JVM security property `networkaddress.cache.ttl` to 30 seconds. Allow connections to be re-established after [DNS failover](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZ.Failover.html). Retry ambiguous writes only with their original business identities.
+3. Mount the current RDS CA bundle at `/run/secrets/rds-ca.pem`. Use the stack's `JdbcUrl` output as `DB_URL`. For Engine inject `postgresql://USER:PASSWORD@WRITER_DNS:5432/workflow?sslmode=verify-full&sslrootcert=/run/secrets/rds-ca.pem` with URL-encoded credentials. Preserve [Engine routing and publisher settings](../../../docs/guides/workflow-engine.md). Set the JVM security property `networkaddress.cache.ttl` to 30 seconds. Allow connections to be re-established after [DNS failover](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZ.Failover.html). Retry ambiguous writes only with their original business identities.
 4. Before opening traffic run `python3 preflight.py /path/to/bank-exports` on **fresh** JSON exports from the same bank environment. Supply one RDS `DescribeDBInstances` response per database as `DATABASE.json` and a full `DescribeDBParameters` response per referenced group as `GROUP.parameters.json`. The check reads local files. Confirm from each actual workload session that the following returns its expected database and user, a writable server and TLS. Check the latest restorable time and test the backup separately.
 
 ```sql
@@ -66,14 +66,17 @@ Never expand a live keyed translated stream in place. A partition-count change c
 
 RDS publishes failover, availability, failure and low-storage events to SNS. Alarms cover free storage, [offline Kafka partitions and sustained under-replication](https://docs.aws.amazon.com/msk/latest/developerguide/metrics-details.html). Verify SNS delivery. Monitor under-minimum ISR, storage, consumer lag, oldest unsent outbox, unavailable connections, waiting approvals and unresolved payouts. In an isolated bank rehearsal fail over each writer and interrupt one broker. Validate reconnects, group progress, unchanged balances after replay, new earning, a pending approval and a payout against the bank statement. Record actual loss and recovery times. Multi-AZ does not provide cross-region recovery.
 
+For the rehearsal sequence and recovery targets, follow the [failover and recovery plan](../../disaster-recovery/README.md).
+
 ## Offline validation
 
-Run from this directory with Python 3.12, PyYAML, cfn-lint, JDK 25 and the Kafka distribution's libraries. These checks make no deployment calls.
+Run from the repository root with Python 3.12, PyYAML, cfn-lint, JDK 25 and the Kafka distribution's libraries. These checks make no deployment calls.
 
 ```sh
-python3 -m unittest -v test_ha
+python3 -m unittest -v deployment.tests.test_ha
+cd deployment/infrastructure/aws
 cfn-lint --regions ap-southeast-1 --template postgres.yaml msk.yaml
 out=$(mktemp -d)
-javac -cp "$KAFKA_HOME/libs/*" -d "$out" Topics.java TopicsTest.java
+javac -cp "$KAFKA_HOME/libs/*" -d "$out" Topics.java ../../tests/TopicsTest.java
 java -cp "$out:$KAFKA_HOME/libs/*" TopicsTest
 ```

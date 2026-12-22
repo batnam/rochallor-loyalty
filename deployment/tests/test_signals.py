@@ -1,5 +1,5 @@
 import unittest
-from signals import LIMITS, alerts
+from deployment.monitoring.signals import LIMITS, alerts
 
 
 class AlertTest(unittest.TestCase):
